@@ -831,11 +831,19 @@ class HtmlBuilder(Exporter):
         if self.image_mode not in ("embed", "folder"):
             # 只留外链 / 丢掉图片时根本不用下载，省掉整趟网络。
             return
-        wanted: list[str] = []
+        # 按出现顺序去重。超出缓存容量的图片留到流式写出时处理，避免预取后立即丢弃。
+        capacity = self.MAX_CACHE_ENTRIES - len(self._image_cache)
+        if capacity <= 0:
+            return
+        wanted: dict[str, None] = {}
         for post in posts:
             for url in iter_post_image_urls(self._client, post):
                 if url and url not in self._image_cache:
-                    wanted.append(url)
+                    wanted[url] = None
+                    if len(wanted) == capacity:
+                        break
+            if len(wanted) == capacity:
+                break
         if not wanted:
             return
 

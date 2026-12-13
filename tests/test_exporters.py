@@ -1037,6 +1037,19 @@ def test_preload_reports_progress_for_many_images(out_dir):
     assert numbers == sorted(numbers)
 
 
+def test_html_preload_respects_cache_capacity_and_deduplicates_urls():
+    client = FakeClient(images={"a": SAMPLE_JPEG, "b": SAMPLE_JPEG})
+    posts = [make_post(7000 + i, "图片", img=name, ext=".jpg") for i, name in enumerate("aab")]
+    thread = ThreadData(thread_id=7000, title="测试串", po_hash="", posts=posts)
+    builder = HtmlBuilder(client)
+    builder.MAX_CACHE_ENTRIES = 1
+    builder._preload_images(thread, posts)
+    assert len(client.downloaded) == 1
+    builder.build(thread, "all")
+    assert len(client.downloaded) == 2
+    assert len(builder._image_cache) == 1
+
+
 def test_download_images_accepts_any_iterable_and_keeps_every_url():
     """签名收的是 Iterable：生成器传进来也不能在 len() / map 上炸掉。"""
     from xdao.exporters._shared import download_images

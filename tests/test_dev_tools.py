@@ -257,7 +257,7 @@ def test_the_repository_ships_a_narrow_ruff_config() -> None:
     found = re.search(r"^select\s*=\s*\[(.*?)\]", text, re.MULTILINE)
     assert found, "ruff.toml 里应当写明选哪些规则（`select = [...]`）"
     rules = {item.strip().strip('"\'') for item in found.group(1).split(",") if item.strip()}
-    assert rules == {"E4", "E7", "E9", "F", "B"}, (
+    assert rules == {"E4", "E7", "E9", "F", "B", "PLE", "YTT"}, (
         f"规则集变了：现在是 {sorted(rules)}。"
         "这几组是「一定是错」的（重复定义、未用导入、zip 少了 strict、raise 丢上下文）；"
         "要扩大范围就得先清掉历史文件里的告警，否则 CI 一推上去就红。"

@@ -1114,6 +1114,29 @@ def test_open_folder_asks_for_a_directory_first(app: gui.App, monkeypatch) -> No
 # ---------------------------------------------------------------------------
 
 
+def test_poll_export_yields_to_tk_and_preserves_log_order(app: gui.App, monkeypatch) -> None:
+    from xdao.ui.export import EVENT_BATCH_SIZE
+
+    scheduled = []
+    monkeypatch.setattr(app.root, "after", lambda delay, callback: scheduled.append((delay, callback)))
+    app._exporting = True
+    try:
+        for number in range(EVENT_BATCH_SIZE + 1):
+            app._export_queue.put(("log", f"日志 {number:03d}"))
+        app._poll_export()
+        assert app._export_queue.qsize() == 1
+        delay, resume = scheduled.pop()
+        assert 0 < delay < 50
+        resume()
+        assert app._export_queue.empty()
+        records = app.log_text.get("1.0", "end-1c").splitlines()
+        assert [line[-3:] for line in records if "日志 " in line] == [
+            f"{number:03d}" for number in range(EVENT_BATCH_SIZE + 1)
+        ]
+    finally:
+        app._exporting = False
+
+
 def test_poll_export_shows_progress_and_writes_logs(app: gui.App) -> None:
     """导出线程只往队列里塞消息，界面靠这条循环把它们落到进度条与日志上。
 

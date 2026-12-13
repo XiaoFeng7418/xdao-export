@@ -227,14 +227,11 @@ def build_window(width: int, height: int, *, demo: str | None = None):
     if demo:
         # 只替换磁盘和后台工作，所有控件、日志与进度都走实际界面代码。
         class Preview(gui.App):
-            def _schedule_maintenance(self):
-                pass
-
             def refresh_cache_info(self):
                 self.cache_info_var.set(r"缓存：3 个串 · 42 张图片 · 8.6 MB · D:\阅读\X岛备份\.cache")
 
         settings = gui.AppSettings(theme_name=demo, output_dir=r"D:\阅读\X岛备份", ui_font_scale=1.3)
-        app = Preview(root, settings=settings)
+        app = Preview(root, settings=settings, maintenance=False)
         app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001\n50000002\n50000003")
         app.clear_log()
         for message in (

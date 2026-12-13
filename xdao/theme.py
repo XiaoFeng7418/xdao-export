@@ -18,6 +18,7 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
 from .theme_rules import (
     FONT_SCALE_CHOICES,
@@ -965,7 +966,9 @@ def _style_buttons(style: ttk.Style, pal: Palette) -> None:
         )
 
 
-def _indicator_png(size: int, *, radio: bool, selected: bool, active: bool, disabled: bool,
+# 仅缓存不可变的 PNG 字节，PhotoImage 始终由各自的 Tcl 解释器持有。
+@lru_cache(maxsize=128)
+def _indicator_png(size: int, *, spacing: int, radio: bool, selected: bool, active: bool, disabled: bool,
                    pal: Palette) -> bytes:
     """画小型透明指示器；3 倍采样让圆角和勾号在各种系统 DPI 下保持清晰。"""
     fill = pal.accent if selected else pal.surface_sunken
@@ -979,7 +982,7 @@ def _indicator_png(size: int, *, radio: bool, selected: bool, active: bool, disa
               for name, value in (("fill", fill), ("border", border), ("mark", mark))}
     center = size / 2
     radius = min(2.5 * size / 12, center)
-    image_width = size + gap(2)
+    image_width = size + spacing
 
     def inside(x: float, y: float, inset: float) -> bool:
         if radio:
@@ -1046,7 +1049,7 @@ def _style_indicators(root: tk.Misc, style: ttk.Style, pal: Palette) -> None:
         for state, (selected, active, disabled) in states.items():
             key = (kind, state)
             data = _indicator_png(
-                indicator_size(), radio=kind == "Radio", selected=selected,
+                indicator_size(), spacing=gap(2), radio=kind == "Radio", selected=selected,
                 active=active, disabled=disabled, pal=pal,
             )
             if key in images:
