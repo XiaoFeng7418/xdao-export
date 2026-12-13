@@ -80,7 +80,7 @@ USER_STORY = re.compile(
     + "|等" + "我" + r"(?!们)"
     + "|下次" + r"[^。\n]{0,8}复验"
 )
-USER_STORY_FILES = re.compile(r"^(?:docs/RELEASE_NOTES_v[0-9.]+\.md|packaging/使用说明\.txt)$")
+USER_STORY_FILES = re.compile(r"^(?:docs/releases/RELEASE_NOTES_v[0-9.]+\.md|packaging/使用说明\.txt)$")
 
 BARE_ID = re.compile(r"(?<![0-9A-Za-z_])(\d{8})(?![0-9A-Za-z_])")
 DATE = re.compile(r"20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")

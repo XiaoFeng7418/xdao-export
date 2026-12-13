@@ -43,7 +43,7 @@ LEGACY_CRLF_IN_INDEX = (
     "HANDOFF.md",
     "MAINTENANCE.md",
     "README.md",
-    "docs/RELEASE_NOTES_v0.4.0.md",
+    "docs/releases/RELEASE_NOTES_v0.4.0.md",
 )
 
 

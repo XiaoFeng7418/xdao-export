@@ -36,8 +36,8 @@ from xdao.exporters import EXPORTERS  # noqa: E402
 
 # 描述的固定部分（模板），``{formats}`` 由格式注册表填。
 DESCRIPTION_TEMPLATE = (
-    "把 X 岛（nmbxd1.com）与 B 岛（bog.ac）的公开串完整导出为 {formats} 的 Windows 小工具，"
-    "带现代两栏界面，支持断点续传、图片缓存与串更新监控，也能当命令行工具用"
+    "将 X 岛（nmbxd1.com）与 B 岛（bog.ac）公开串保存为 {formats}，随时离线阅读。"
+    "支持图片缓存、断点续传和串更新监控，提供 Windows 免安装版与 Python 命令行。"
 )
 
 # 格式键 → 描述里用的名字（顺序即 EXPORTERS 的顺序）
@@ -59,13 +59,15 @@ FORMAT_TOPICS = {
 # 与格式无关、一直要有的话题
 BASE_TOPICS = [
     "backup",
+    "cli",
     "desktop-app",
     "exporter",
     "gui",
     "bog-ac",
     "nmbxd1",
     "python",
-    "scraper",
+    "offline-reading",
+    "portable",
     "tkinter",
     "windows",
     "xdao",

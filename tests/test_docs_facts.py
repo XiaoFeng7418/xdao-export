@@ -151,6 +151,17 @@ def test_the_readme_test_count_line_matches_the_collected_total() -> None:
     )
 
 
+def test_release_index_lists_each_version_once_in_descending_order() -> None:
+    notes = ROOT / "docs" / "releases"
+    assert not list((ROOT / "docs").glob("RELEASE_NOTES_v*.md"))
+    versions = [p.stem.removeprefix("RELEASE_NOTES_v") for p in notes.glob("RELEASE_NOTES_v*.md")]
+    assert versions, "未找到历史发布说明"
+    versions.sort(key=lambda v: tuple(map(int, v.split("."))), reverse=True)
+    index = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    links = re.findall(r"\[v([0-9.]+)\]\((docs/releases/[^)]+)\)", index)
+    assert links == [(v, f"docs/releases/RELEASE_NOTES_v{v}.md") for v in versions]
+
+
 if __name__ == "__main__":  # pragma: no cover - 手动跑时给个人看的汇总
     for name, count in sorted(_documented_table().items()):
         print(f"{name}  表里 {count}  实际 {_collected_counts().get(name, '—')}")

@@ -1,9 +1,18 @@
 # 仓库维护规范
 
-> 本文档说明 `XiaoFeng7418/xdao-export` 的日常维护怎么做。
-> 继续维护维护时先读它，再读 [HANDOFF.md](HANDOFF.md) 的技术维护说明部分。
+> 功能已成熟稳定，现已完成 2026 现代化重构并按需维护。
+> 开发前先读本页与 [HANDOFF.md](HANDOFF.md)，历史变动见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 最近一次改动（v0.24.0）
+## 当前源码版维护要点
+
+- `xdao/gui.py` 与 `xdao/browser_login.py` 保留对外名称及兼容入口。布局与控制器在 `xdao/ui/`，浏览器发现和生命周期在 `xdao/browser/`。检查原模块上的 monkeypatch、源码断言与导入路径。
+- 主线程用 `self.root.after(...)` 分批消费队列，后台线程不调用 Tk。颜色从当前 `_PAL` 取值。按 940×680 最小窗口及 Windows CI 的 1024×768 屏幕检查滚动、焦点和切换主题后的文字。
+- Windows 下用 `python tools/gui_shot.py docs/screenshot.png --demo=light --width 1320 --height 900` 生成浅色图。深色改用 `docs/screenshot-dark.png` 和 `--demo=dark`。核对颜色、边界与隐私后再提交。
+- `python tools/repo_check.py` 只检查本地 HEAD、工作区和发布材料。传 `--repo XiaoFeng7418/xdao-export` 才检查 GitHub 默认分支与 Release。功能分支和默认分支可能有差异。
+- 发布说明放在 `docs/releases/`，每次发布在 `CHANGELOG.md` 按版本降序增加对应链接。维护两份首页的下载文件名与链接，更新测试表和统计。`tests/test_docs_facts.py` 同时核对索引与测试收集数。
+- 运行时依旧只使用标准库和 Tk。Ruff 目标版本为 Python 3.10，规则以 `ruff.toml` 为准，含 PLE 与 YTT。
+
+## 历史改动（v0.24.0）
 
 - **B 岛公开串**：`xdao/sites/` 实现 X 岛与 bog.ac 适配器，站点边界统一负责 URL 解析、分页抓取、通用帖子转换、图片地址和页数估算。B 岛按 `reply_count` / 20 估算页数，读取 `/api/threads/{id}/{page}`；毫秒时间戳固定按 UTC+8 格式化。
 - **多图与兼容**：通用 `Post` 保留 `img` / `ext`，并扩展 `images` / `emoji`；共享导出底座处理多图模式和图片预取，X 岛空 emoji 时保持旧文本格式。
@@ -11,7 +20,7 @@
 - **登录边界**：B 岛公开串允许未登录导出；不实现 B 岛账号、Cookie 或浏览器登录。
 - **冻结包**：`tools/build_zip.py` 由 PyInstaller 从 `main.py` 递归分析导入；`xdao.cache` 显式导入 `xdao.sites`，其包初始化显式导入两个适配器模块，因此站点代码在冻结依赖图中。运行时仍无新增第三方依赖。
 
-## 最近一次改动（v0.23.0）
+## 历史改动（v0.23.0）
 
 - **界面**：主窗口采用左侧输入与导出选项、右侧进度与日志的双栏布局；统一主窗口与
   设置、登录、串监控等对话框的深浅配色、控件间距与键盘焦点提示，可在顶栏切换界面字号。
@@ -204,7 +213,7 @@ $py = '<项目 Python>\python.exe'
 
 # 1) 改版本号：四处一起改 —— xdao/__init__.py 的注释与 __version__、README.md 的
 #    「最新版」那句与附件名、packaging/使用说明.txt 第 1 行与「本版版本号」、
-#    docs/RELEASE_NOTES_vX.Y.Z.md（新写一份）。然后跑测试：
+#    docs/releases/RELEASE_NOTES_vX.Y.Z.md（新写一份）。然后跑测试：
 #    tests/test_version_consistency.py 会把这四处逐一对一遍，漏改一处就红。
 & $py -X utf8 -m pytest -q
 
@@ -235,7 +244,7 @@ $pypi = '<项目 Python>\python.exe'
 
 # 6) 发布
 & $py -X utf8 tools/make_release.py --repo XiaoFeng7418/xdao-export --tag vX.Y.Z `
-    --name "vX.Y.Z：..." --notes-file docs/RELEASE_NOTES_vX.Y.Z.md `
+    --name "vX.Y.Z：..." --notes-file docs/releases/RELEASE_NOTES_vX.Y.Z.md `
     --asset '<盘符>\xdao-export-vX.Y.Z-win64.zip' `
     --asset '<盘符>\xdao-export-vX.Y.Z-win64.zip.sha256'
 #    附件不在就直接不建 Release（先验再动）；发完会再核一遍附件在不在，缺了或者
@@ -261,7 +270,7 @@ Expand-Archive <临时目录>\xdao-export-vX.Y.Z-win64.zip -DestinationPath <临
 ```
 
 上面第 8 步值得单独跑：它验的是**用户那台机器上已经装着的旧版**能不能看见新包，
-`repo_check` 只验远端仓库与附件、验不到这条路。2026-10-02 实测：v0.13.17 的打包 exe 跑
+`repo_check --repo` 只验远端仓库与附件及本地同步状态、验不到这条路。2026-10-02 实测：v0.13.17 的打包 exe 跑
 `--check-update-json` 得到「最新版本 v0.13.18」、升级包地址指向
 `xdao-export-v0.13.18-win64.zip`、附件大小 12040398 字节，与刚上传的完全一致；同一时刻源码版
 （0.13.18）回「已是最新版本（0.13.18）」。
@@ -287,7 +296,7 @@ Expand-Archive <临时目录>\xdao-export-vX.Y.Z-win64.zip -DestinationPath <临
 ```
 
 v0.13.10 的说明漏了这一段，体检里那条就成了「发布说明没有说明该下哪个附件」；补上后用
-`gh release edit vX.Y.Z --notes-file docs/RELEASE_NOTES_vX.Y.Z.md` 更新已发布的正文。
+`gh release edit vX.Y.Z --notes-file docs/releases/RELEASE_NOTES_vX.Y.Z.md` 更新已发布的正文。
 
 ## GitHub 提交与推送说明
 
@@ -313,7 +322,7 @@ v0.13.10 的说明漏了这一段，体检里那条就成了「发布说明没�
 8. **公开材料里不许出现真实盘符/目录名/串标题**。
    写文档、发布说明、报错示例、提交信息时一律用占位写法：`<盘符>\X岛`、`<盘符>\串`、
    `%LOCALAPPDATA%\xdao-export\导出`、`Desktop\某目录\`。注意公开的地方不只是仓库文件，
-   **还包括 GitHub 的 Release 说明正文**（它由 `docs/RELEASE_NOTES_*.md` 上传而来），
+   **还包括 GitHub 的 Release 说明正文**（它由 `docs/releases/RELEASE_NOTES_*.md` 上传而来），
    以及打包进 zip 的 `诊断写入.ps1` / `使用说明.txt`。
    工具脚本里的可执行文件路径也要避免写死：使用命令搜索路径或参数配置，
    如 `tools/make_release.py` 的 `gh_token()`（`XDAO_GH` / `GITHUB_TOKEN`）。
@@ -335,7 +344,7 @@ v0.13.10 的说明漏了这一段，体检里那条就成了「发布说明没�
    **2026-10-01 再收紧一层：连真实串号也不写。** 例子一律用 X岛官方的测试串
    `50000001`（`tests/test_live_notify.py` 里就是这么标的），或者 7 位那批明显编的
    （`7001234`、`7012345`）；不要拿某个真实长串当例子。这次全量自检翻出来的地方：
-   `README.md` 的命令行示例（10 处）、`HANDOFF.md`、`docs/RELEASE_NOTES_v0.3.0.md` /
+   `README.md` 的命令行示例（10 处）、`HANDOFF.md`、`docs/releases/RELEASE_NOTES_v0.3.0.md` /
    `v0.3.1.md` / `v0.4.0.md`、`tests/test_gui_entry.py` 与 `tests/test_window.py` 里的串网址；
    同时将个人目录与解释器路径替换为通用占位符（`<工作目录>` / `<项目 Python>`）。**已发布的 Release 正文要单独同步**
    （`gh release edit <tag> --notes-file …`）—— 正文是上传那一刻的快照，改仓库文件不会
@@ -356,7 +365,7 @@ v0.13.10 的说明漏了这一段，体检里那条就成了「发布说明没�
    **版本号也有机器把关**（2026-10-02 补上）：`tests/test_version_consistency.py` 拿
    `xdao.__version__` 当唯一事实来源，把四处**纯文本**逐一对一遍 —— `xdao/__init__.py`
    那句注释；`README.md` 的「最新版 **vX**」与附件表里的 zip 名；`packaging/使用说明.txt`
-   的第 1 行与最上面那条「- 本版版本号：」；`docs/RELEASE_NOTES_vX.md` 得存在、标题是
+   的第 1 行与最上面那条「- 本版版本号：」；`docs/releases/RELEASE_NOTES_vX.md` 得存在、标题是
    `# vX…`、并且写明附件叫什么。CI 里那个 job 只比 tag 与 `__version__`，文档侧以前没人管。
    **文档里写死的用例数也有机器把关**（2026-10-02 补上）：`tests/test_docs_facts.py` 拿
    `pytest --collect-only -q` 的真实收集数核两处 —— `HANDOFF.md` 那张测试表（每个
@@ -384,7 +393,7 @@ v0.13.10 的说明漏了这一段，体检里那条就成了「发布说明没�
    `i/` 与 `w/`：只有「内容确实变了」时才要求两者同款，所以 git 自己归一化得掉的情形（索引 LF、
    工作区 CRLF 的 `.py`）不报；`attr` 里带 `eol=crlf` 的那两个 Windows 文件反过来要求工作区必须是
    CRLF。四个早年进库的历史文件（`README.md`/`HANDOFF.md`/`MAINTENANCE.md`/
-   `docs/RELEASE_NOTES_v0.4.0.md`）索引里就是 CRLF，在 `LEGACY_CRLF_IN_INDEX` 里单列，
+   `docs/releases/RELEASE_NOTES_v0.4.0.md`）索引里就是 CRLF，在 `LEGACY_CRLF_IN_INDEX` 里单列，
    **名单不许变长**（新内容按 `.gitattributes` 一律以 LF 入库）。
    **体检工具自己也有用例兜着**（2026-10-02 补上）：`tests/test_repo_check.py` 给
    `tools/repo_check.py` 喂一份假 API（`gh_token` / `request_json` / `local_commits` / `local_tree` /
@@ -1358,8 +1367,8 @@ epo_check.py 早在
 - **v0.14.0**（新功能：导出范围＝页数上限 + 串号截止；另修两处：日志里的中文资料目录乱码、「写不进去」的说明按实测改正）：
   **一、新功能（导出范围）。** `xdao/cache.py`：提出 `SAFETY_MAX_PAGES = 5000`（原先是写死在签名里的安全阀），新增 `filter_until_thread_id(threads, until_thread_id) -> (要导的, 跳过的)`（`None`＝不截止；解析不出串号的条目一律保留）；`CachedThreadFetcher.fetch(..., max_pages=SAFETY_MAX_PAGES)` 的语义改成**总页数上限（含第 1 页）**，`0`＝不限（仍保留安全阀），`_assemble(...)` 的 `capped = page_count > last_page`、`truncated = bool(missing) or capped`，撞上限的文案改成「这次只抓到第 N 页（这次要抓的范围比这长）…」；缓存早退判据改成 `len(cached_pages) == cache.pages == requested_pages`，缓存里存着超上限的页时不再早退，落到抓取路径按上限裁剪。`xdao/settings.py` 加 `max_pages`(0=不限) 与 `until_thread_id`(""=不截止) 两个字段与容错函数 `_max_pages` / `_until_thread_id`（后者复用 `cache.parse_thread_id` 判好坏）。`xdao/gui.py`：「①输入串网址」卡里并排加了两个输入（文案 `最多页数 [ ] 页    串号截止 [ ] （含它）`、行内说明 `留空或 0 = 不限；串号截止含它本身，它后面的串跳过。`）、`_describe_export_range()`（日志 `导出范围：最多 3 页；导到串号 7003 为止（含它），跳过它之后的 1 个串。`）、`App.max_pages_limit()` / `App.until_thread_id()`；`start()` 先过滤（被挡光时警告并直接返回，不去抓）再 `fetcher.fetch(url, max_pages=…)`。`main.py` 加 `--max-pages`(type=`_page_limit`) 与 `--until`，`_effective_max_pages` / `_effective_until`；`run_cli()` 在建目录、连网络**之前**过滤，被挡光就打印人话并返回 0（不建目录、不联网、不写日志）。**没有接进 `--watch`**：`xdao/watcher.py` 的 `check_once()` 没有页数参数，要接得同时改监控列表持久化，属于另一个改动面（`--until` 会截断监控列表本身，`--max-pages` 对监控轮次无效）。
   **二、语义变更（要知道）。** `fetch(max_pages=1)` 现在的意思是「只抓第 1 页」（原先源码里是 `index > max_pages`，少算一页）；这正是「用户上限＝最多抓 N 页」要的语义。
-  **三、两处修正。** ①`xdao/browser_login.py` 新增 `_PS_UTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"`，4 处 `subprocess.run(["powershell", …])` 改成 `_PS_UTF8 + script` —— 中文 Windows 上 powershell 5.1 的 stdout 是 GBK，按 UTF-8 解码会把 `<工作目录>\…` 变成乱码 `D:\С����\…`（v0.13.51 详单里「罐路径」段的乱码就是这么来的）；`tests/test_browser_login.py` 同用例加断言钉住这句。②「写不进去」的说明按 2026-10-11 的实测改成**三类成因**并写明怎么一眼分清：`README.md`、`packaging/使用说明.txt`、`xdao/preflight.py`、`xdao/gui.py`、`xdao/paths.py`、`诊断写入.ps1` 全部同步；`docs/RELEASE_NOTES_v0.5.2 / v0.5.3 / v0.13.6 / v0.13.29.md` 各加一行标注清楚的「更正（v0.14.0）」（历史记录本体不动）。
-  **四点五、CI 上才暴露的一处（教训）。** v0.14.0 的 CI `tests` 三个 job 全红，`build` 是绿的：`tests/test_public_material.py` 报 `docs/RELEASE_NOTES_v0.14.0.md:20` 里有本机目录名 —— 那行写的是「带中文的资料目录会变成乱码」的举例。**本地跑这条用例时它是绿的，因为那道守卫只扫 git 索引里的文件，而这份发布说明当时还没 `git add`**。已用「带中文的目录名」这种客观写法替掉并另补一个文档提交；线上 Release 正文用 `gh release edit v0.14.0 --notes-file …` 重推过（`_scratch\check_one_release_body.py v0.14.0` 核对：线上 1795 字符 / 仓库 1795 字符，一致）。**规矩：跑公开材料守卫之前先 `git add`（或先 `git add -N`），只扫 HEAD 的 `git grep` 会漏掉新文件。**
+  **三、两处修正。** ①`xdao/browser_login.py` 新增 `_PS_UTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"`，4 处 `subprocess.run(["powershell", …])` 改成 `_PS_UTF8 + script` —— 中文 Windows 上 powershell 5.1 的 stdout 是 GBK，按 UTF-8 解码会把 `<工作目录>\…` 变成乱码 `D:\С����\…`（v0.13.51 详单里「罐路径」段的乱码就是这么来的）；`tests/test_browser_login.py` 同用例加断言钉住这句。②「写不进去」的说明按 2026-10-11 的实测改成**三类成因**并写明怎么一眼分清：`README.md`、`packaging/使用说明.txt`、`xdao/preflight.py`、`xdao/gui.py`、`xdao/paths.py`、`诊断写入.ps1` 全部同步；`docs/releases/RELEASE_NOTES_v0.5.2 / v0.5.3 / v0.13.6 / v0.13.29.md` 各加一行标注清楚的「更正（v0.14.0）」（历史记录本体不动）。
+  **四点五、CI 上才暴露的一处（教训）。** v0.14.0 的 CI `tests` 三个 job 全红，`build` 是绿的：`tests/test_public_material.py` 报 `docs/releases/RELEASE_NOTES_v0.14.0.md:20` 里有本机目录名 —— 那行写的是「带中文的资料目录会变成乱码」的举例。**本地跑这条用例时它是绿的，因为那道守卫只扫 git 索引里的文件，而这份发布说明当时还没 `git add`**。已用「带中文的目录名」这种客观写法替掉并另补一个文档提交；线上 Release 正文用 `gh release edit v0.14.0 --notes-file …` 重推过（`_scratch\check_one_release_body.py v0.14.0` 核对：线上 1795 字符 / 仓库 1795 字符，一致）。**规矩：跑公开材料守卫之前先 `git add`（或先 `git add -N`），只扫 HEAD 的 `git grep` 会漏掉新文件。**
   **四、用例与基线。** `tests/test_cache.py` 48→59、`tests/test_cli.py` 48→57、`tests/test_gui_entry.py` 62→70、`tests/test_settings.py` 26→46。收集 **1927 项**、本机 **1920 passed / 7 skipped**。
 - **v0.13.53**（保存失败不再谎报成功；实测确认「程序放在受限目录里」会连配置一起写不进去）：
   **一、症状。** v0.13.52 真机：日志 `[13:23:03] 登录成功，饼干已保存。`，而 `%APPDATA%\xdao-export\config.json` 的修改时间停在 2026/10/1 9:18、里面 `userhash` 是空的 —— 重启程序又要重新登录；同目录 `.cache`(13:10)、`update-check.json`(13:04) 却写成功过，只有这次登录的写盘没落地。
@@ -1617,7 +1626,7 @@ epo_check.py 早在
   **三、改了哪些字。** ``cdp.py``（``read_storage_cookies`` 与 ``read_all_cookies`` 两处 docstring，并集理由改成
   「不赌版本差异」）、``browser_login.py``（``read_site_cookies`` 与 ``jar_forensics`` docstring）、
   ``tests/test_browser_login.py``（两条用例文档字符串）、``packaging/使用说明.txt``（v0.13.42 段）、
-  ``docs/RELEASE_NOTES_v0.13.42.md``（加「v0.13.44 更正」一行）与本文件 v0.13.42 条目；线上 v0.13.42 那页 Release
+  ``docs/releases/RELEASE_NOTES_v0.13.42.md``（加「v0.13.44 更正」一行）与本文件 v0.13.42 条目；线上 v0.13.42 那页 Release
   正文随后用 ``gh release edit`` 重新同步，再用 ``_scratch/check_release_bodies.py`` 核对逐字一致。
   **功能、界面、导出结果与 0.13.43 完全一样。** 收集仍 **1820 项**，本机 **1813 passed / 7 skipped**。
 - **v0.13.43**（最后一批「复述来源」的句子扫干净，只改文字）：按「## 注释与文档的写法」那条规矩
@@ -2232,8 +2241,8 @@ epo_check.py 早在
   （探针要先清饼干才稳定碰到后者），两条路代码都走通 —— 这也解释了实际运行中偶尔出现以下情况的原因：「一下就好了」、
   偶尔一直等到超时。
 - **v0.13.16**（纯文字：公开内容里不再复述来源）：把仓库里剩下的「拿来源当正文」的句子改成直接
-  写现象与规则 —— `docs/RELEASE_NOTES_v0.13.14.md`（现象段与改法第一条）、
-  `docs/RELEASE_NOTES_v0.10.2.md` 表格里的句式示例、`xdao/gui.py` 的两处注释、
+  写现象与规则 —— `docs/releases/RELEASE_NOTES_v0.13.14.md`（现象段与改法第一条）、
+  `docs/releases/RELEASE_NOTES_v0.10.2.md` 表格里的句式示例、`xdao/gui.py` 的两处注释、
   `tests/test_window.py` 的两处注释、`tests/test_gui_entry.py` 的文档字符串、`README.md` 与
   `packaging/使用说明.txt` 里举的那个例子。同时把 6 个已发布 Release 的正文按仓库文件重推
   （v0.13.14 / v0.13.7 / v0.10.2 / v0.6.1 / v0.6.0 / v0.3.0）—— 其中 v0.13.7 / v0.6.1 /
@@ -2282,7 +2291,7 @@ epo_check.py 早在
   5.0 秒 < 阈值 600 秒；提交 `92e74f4`、标签 `v0.13.15`、Release 已发布（附件 11.47 MB）、
   体检 `tools/repo_check.py` 13/13、全量两轮各 1216 passed / 7 skipped。
 - **v0.13.14**（只改文字，不改功能）：全仓去掉「复述来源」的句式。README、`packaging/使用说明.txt`、
-  `docs/RELEASE_NOTES_*.md`、MAINTENANCE、源码注释与用例文档字符串里的「部分场景问…」「有人反馈…」
+  `docs/releases/RELEASE_NOTES_*.md`、MAINTENANCE、源码注释与用例文档字符串里的「部分场景问…」「有人反馈…」
   「有人报过…」「这位用户 / 那位用户…」一律改成直接写现象与规则；规则本身（「## 注释与文档的写法」）
   不动。改写脚本 `_scratch/apply_neutral_wording.py`（25 条替换，先全部替换成功再统一写盘）。
   没改动的：`诊断写入.ps1` 的「用户名」等无关命中，以及泛指假设场景的句子。

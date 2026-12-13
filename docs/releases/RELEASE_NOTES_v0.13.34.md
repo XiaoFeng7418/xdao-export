@@ -41,4 +41,4 @@ Get-Content .\xdao-export-v0.13.34-win64.zip.sha256
 
 两行的字符串一样就是原件。
 
-**签名状态**：当前发布包未进行代码签名；请使用同页 `.sha256` 文件校验完整性。GitHub Actions + SignPath 流程已预留但尚未启用。详情见[代码签名政策](SIGNING.md)。
+**签名状态**：当前发布包未进行代码签名；请使用同页 `.sha256` 文件校验完整性。GitHub Actions + SignPath 流程已预留但尚未启用。详情见[代码签名政策](../SIGNING.md)。

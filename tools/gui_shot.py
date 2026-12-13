@@ -232,15 +232,15 @@ def build_window(width: int, height: int, *, demo: str | None = None):
 
         settings = gui.AppSettings(theme_name=demo, output_dir=r"D:\阅读\X岛备份", ui_font_scale=1.3)
         app = Preview(root, settings=settings, maintenance=False)
-        app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001\n50000002\n50000003")
+        app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001\n12345678\nhttps://bog.ac/t/7001234")
         app.clear_log()
         for message in (
             "开始批量导出 3 个串 · HTML（单文件）",
             "[1/3]  50000001 · 读取本地缓存",
             "已保存：周末的城市漫步.html",
-            "[2/3]  50000002 · 抓取完成，共 86 楼",
+            "[2/3]  12345678 · 抓取完成，共 86 楼",
             "已保存：春天的摄影练习.html",
-            "[3/3]  50000003 · 已内嵌 18 张图片",
+            "[3/3]  7001234 · 已内嵌 18 张图片",
             "已保存：书架上的新朋友.html",
             "导出完成 · 已保存 3 个串",
         ):

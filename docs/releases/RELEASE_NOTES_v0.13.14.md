@@ -15,7 +15,7 @@ README、发布说明和 `使用说明.txt` 里，有不少句子是**先把「�
   「部分场景问：……」的开头，整句换成它描述的那个现象本身就好 —— 例如「「用浏览器登录」
   打开的浏览器窗口，和平时使用的 Edge 不是同一份资料目录：窗口里没有已装的扩展，也没有
   保存的密码（含浏览器密码管理器里存的那份），看起来像另一个软件。」
-- 覆盖：README（3 处）、`packaging/使用说明.txt`（3 段）、`docs/RELEASE_NOTES_v0.13.13.md`
+- 覆盖：README（3 处）、`packaging/使用说明.txt`（3 段）、`docs/releases/RELEASE_NOTES_v0.13.13.md`
   / `v0.13.12.md` / `v0.13.9.md`（2 处）/ `v0.13.7.md` / `v0.6.1.md` / `v0.6.0.md` / `v0.5.3.md`
   / `v0.3.0.md`、MAINTENANCE（2 条）、`xdao/browser_login.py` 与 `xdao/gui.py` 的注释、
   `tests/test_window.py`（2 处）/ `tests/test_gui_entry.py` / `tests/test_gui_browser_login.py`

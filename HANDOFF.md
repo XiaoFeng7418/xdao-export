@@ -1,6 +1,6 @@
 # 项目技术说明
 
-> 更新时间：2026-11-25（v0.24.2）。本文档汇总项目架构、模块职责、测试与构建信息。
+> 更新时间：2026-12-13（基于 v0.24.2 的源码版）。本文档汇总项目架构、模块职责、测试与构建信息。
 
 ## 一、项目概述
 
@@ -33,11 +33,11 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 3048 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 3054 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 7 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中界面相关的 316 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
-在没有显示环境的机器上会自动 skip。下面那张测试表的数字由 `tests/test_docs_facts.py`
+其中界面相关的 317 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
+在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。下面那张测试表的数字由 `tests/test_docs_facts.py`
 对着真实收集数把关：加删测试文件、用例数量变了，它就会红，照报红的位置改表即可。
 
 打包版随 v0.13.0 重新构建。v0.13.0 加了**一键升级**（`xdao/updater.py`：下载到 `%TEMP%\xdao-export-update` → 只解顶层 `xdao-export-v*` 目录 → 拿**候选版本**跑`--selftest --offline` → 主线程二次确认 → 用**升级包里的那个 exe** 当帮手（`main.py --apply-update <目录> <payload> <pid> <启动程序>`，不依赖系统 Python/PowerShell）等老进程退出后换目录、启动新版、清暂存；旧目录改名成 `<名>.old-<时间戳>` 留 24 小时，每次启动同时清理；三条设计取舍＝先自检再替换、旧版本不删只改名、帮手用升级包里的 exe）。v0.12.0 加了**新版本检查**（`xdao/update_check.py`：命令行
@@ -77,7 +77,8 @@ X 岛的跳转提示页（HTTP 200 + JS 跳转）以前被当成饼干列表解�
 xdao-export/
 ├─ main.py                 入口：GUI / 命令行导出 / 监控 / --selftest
 ├─ pytest.ini              测试配置（禁用 cacheprovider，产物写 .test-artifacts）
-├─ README.md               使用说明
+├─ README.md / README.en.md  双语首页
+├─ CHANGELOG.md            索引 docs/releases/ 下的历次发布说明
 ├─ HANDOFF.md              本文件
 ├─ tools/clean_scratch.py  清理测试残留目录（带权限问题的目录；危险目标先拦下）
 ├─ tools/build_zip.py      打免安装包 + 写 .sha256（CI 的 build.yml 也用它）
@@ -101,13 +102,13 @@ xdao-export/
 │  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（6）
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
-│  ├─ test_docs_facts.py   HANDOFF/README 里写死的用例数与真实收集数一致（3）
+│  ├─ test_docs_facts.py   测试统计及发布索引与实际文件一致（4）
 │  ├─ test_browser_check.py 「浏览器实际行不行」的探测（8）
 │  ├─ test_selftest_browser_flag.py 自检里那条 --check-browser 真跑一遍（4）
 │  ├─ test_manual_blocks.py 使用说明的版本段：新的在上、衔接对得上、别夹整份复制（6）
 │  ├─ test_text_hygiene.py 所有被跟踪的文本文件：BOM 只一个、行尾不混用、不整份翻行尾（25）
 │  ├─ test_py310_syntax.py 语法兼容守卫：f-string 表达式里不许带反斜杠或跨行（4）
-│  ├─ test_repo_check.py   tools/repo_check.py：读不到东西时不许说没问题（13）
+│  ├─ test_repo_check.py   tools/repo_check.py：本地与远端检查、错误报告（16）
 │  ├─ test_make_release.py 发版：附件不在就别建 Release，发完再核一遍；另有三条盯着「取响应体的两个包装函数必须把值交出去」（v0.13.50 补）；另有一条盯着 Release 标题格式（v0.19.5 补）（40）
 │  ├─ test_build_zip.py   打包脚本：版本信息、.sha256、BOM、条目顺序、文档自检、版本号判定与 PE 版本资源（36）
 │  ├─ test_push_via_api.py 备用推送：提交对象逐字节重建、--exclude 写错先拦下（46）
@@ -122,7 +123,7 @@ xdao-export/
 │  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆（196）
 │  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（86，需真 Tk）
 │  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（54）
-│  ├─ test_exporters.py    HTML/TXT/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘（150；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
+│  ├─ test_exporters.py    HTML/TXT/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘（151；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
 │  ├─ test_watcher.py      监控与配置（37）
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（46）
 │  ├─ test_epub.py         EPUB，含没标题时的书名兜底（46）
@@ -144,13 +145,14 @@ xdao-export/
 │  ├─ test_widgets.py      自绘控件：圆角矩形、徽章、输入框、链接、进度条（56，需真 Tk）
 │  ├─ test_sites.py        站点 URL 识别与协议归一化（30）
 │  ├─ test_threadlist.py   清单文件：解析、去重、注释、认不出就报错（13）
-│  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变（196，需真 Tk）
+│  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变（197，需真 Tk）
 │  └─ test_dev_tools.py    仓库自带开发脚本：纯函数、用法提示、全仓静态守卫与仓库门面（ruff 配置 / CI 那一步 / 超时与打包前先测试 / issue 与 PR 模板 / 自检那步是真检查）（20）
 └─ xdao/
    ├─ sites/               X 岛与 B 岛适配器；站点协议在此归一化
    ├─ __init__.py          版本号
    ├─ client.py            网络层：登录、应用饼干、取串、翻页、下图、重试、代理、响应体解包
-   ├─ browser_login.py     浏览器登录：找 Edge/Chrome、DevTools 端口、进程管理、取饼干
+   ├─ browser_login.py     浏览器登录门面、会话和流程编排，保留旧的导入路径
+   ├─ browser/             浏览器发现、启动、独立资料目录、窗口与进程生命周期
    ├─ browser_flags.py     打包运行时给浏览器补的开关（冻结环境加 --no-sandbox）
    ├─ cdp.py               CDP 传输层（帧协议 + CDPSession），登录与 PDF 渲染共用
    ├─ cache.py             页面缓存、CachedThreadFetcher、断点续传与增量判定
@@ -163,7 +165,8 @@ xdao-export/
    ├─ notifications.py     桌面通知（Windows Toast 用哨兵 AUMID / macOS / Linux）
    ├─ theme.py             配色 / 字体 / 间距 / ttk 样式（界面视觉唯一来源）
    ├─ widgets.py           自绘控件：Card、StatusPill、ModernProgress、FlatText
-   ├─ gui.py               Tkinter 界面 + 五个对话框（登录 / 浏览器登录 / 设置 / 饼干 / 监控）
+   ├─ gui.py               App 入口、共享状态、登录任务与兼容导出
+   ├─ ui/                  主窗口、表单、日志、导出与监控控制器，以及各对话框
    └─ exporters/
       ├─ __init__.py       EXPORTERS 注册表、create_exporter、公共函数再导出
       ├─ _shared.py        plain_text / sanitize_filename / ThreadData / derive_filename

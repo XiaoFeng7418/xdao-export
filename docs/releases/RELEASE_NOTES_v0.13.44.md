@@ -36,7 +36,7 @@ Chromium 版本对分区饼干的处理也不一致），合起来再加上对�
 | `xdao/browser_login.py` | `read_site_cookies()` 与 `jar_forensics()` 的文档字符串 |
 | `tests/test_browser_login.py` | 两条用例的文档字符串 |
 | `packaging/使用说明.txt` | v0.13.42 那一段 |
-| `docs/RELEASE_NOTES_v0.13.42.md` | 加「v0.13.44 更正」一行，线上那页正文也重新同步 |
+| `docs/releases/RELEASE_NOTES_v0.13.42.md` | 加「v0.13.44 更正」一行，线上那页正文也重新同步 |
 | `MAINTENANCE.md` | v0.13.42 条目里的同一处说法 + 新增 v0.13.44 条目 |
 
 功能、界面、导出结果与 0.13.43 完全一样。

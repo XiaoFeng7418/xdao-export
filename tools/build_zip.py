@@ -222,7 +222,7 @@ def zip_members(root: Path, stage: Path):
 def check_docs(repo: Path, version: str) -> list[str]:
     """打包前先把「文档跟上了没有」问一遍，返回问题清单（空就是没问题）。"""
     problems: list[str] = []
-    notes = repo / "docs" / f"RELEASE_NOTES_v{version}.md"
+    notes = repo / "docs" / "releases" / f"RELEASE_NOTES_v{version}.md"
     if not notes.exists():
         problems.append(f"缺少 {notes.relative_to(repo).as_posix()}（发布说明要先写）")
     elif version not in notes.read_text(encoding="utf-8-sig"):

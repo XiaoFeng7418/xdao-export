@@ -12,7 +12,10 @@
 6. 有没有积压的 issue / PR；
 7. 仓库基础设置（描述、话题、许可、默认分支）是否齐全。
 
+无参数时只检查本地版本、发布材料与工作区，不读取令牌或访问网络。
+
 用法：
+    python tools/repo_check.py
     python tools/repo_check.py --repo XiaoFeng7418/xdao-export
     python tools/repo_check.py --repo ... --json     # 机器可读输出
 """
@@ -31,7 +34,7 @@ from make_release import ApiError, gh_token, parse_sidecar, request_json, reques
 from push_via_api import find_pushed_prefix, local_commits, remote_chain  # noqa: E402
 from repo_info import expected_description, expected_topics  # noqa: E402
 # 附件名的后缀与 git 子进程封装的真源都在 xdao/ 下（后缀原先在本脚本里手抄了两遍）。
-from xdao.appinfo import SIDECAR_SUFFIX  # noqa: E402
+from xdao.appinfo import SIDECAR_SUFFIX, asset_name, read_version  # noqa: E402
 from xdao.github_api import git_in  # noqa: E402
 
 OK = "✓"
@@ -145,13 +148,62 @@ def sha256_finding(repo: str, zip_asset: dict | None, sidecar: dict, token: str)
     return OK, area, f"{sidecar['name']} 与 {zip_asset['name']} 一致（{digest[:12]}…）"
 
 
+def check_local(repo_dir: Path) -> Report:
+    """按当前仓库副本核对发布材料，独立于远端默认分支和已发布的版本。"""
+    from build_zip import check_docs
+
+    report = Report()
+    try:
+        tree = local_tree(repo_dir)
+        if not tree:
+            raise ApiError("本地 HEAD 文件树为空")
+        report.add(OK, "提交", f"本地 HEAD 跟踪 {len(tree)} 个文件，未检查远端")
+        dirty = worktree_changes(repo_dir)
+        if dirty:
+            report.add(WARN, "工作区", f"{len(dirty)} 个未提交改动，含 {'、'.join(dirty[:5])}")
+        else:
+            report.add(OK, "工作区", "干净")
+        version = read_version(repo_dir)
+        if not version:
+            raise ValueError("版本号为空")
+        problems = check_docs(repo_dir, version)
+        notes = f"docs/releases/RELEASE_NOTES_v{version}.md"
+        for name in ("README.md", "README.en.md", "CHANGELOG.md", notes):
+            if name not in tree:
+                problems.append(f"HEAD 缺少 {name}")
+                continue
+            text = (repo_dir / name).read_text(encoding="utf-8-sig")
+            if name == "CHANGELOG.md":
+                if f"[v{version}]({notes})" not in text:
+                    problems.append(f"{name} 缺少 v{version} 发布说明链接")
+            elif asset_name(version) not in text:
+                problems.append(f"{name} 缺少 {asset_name(version)}")
+        if problems:
+            for problem in problems:
+                report.add(BAD, "发布材料", problem)
+        else:
+            report.add(OK, "发布材料", f"v{version} 与双语首页、索引、发布说明和随包说明一致")
+    except (ApiError, OSError, ValueError, IndexError, SystemExit) as exc:
+        report.add(BAD, "本地检查", str(exc))
+    return report
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="GitHub 仓库体检")
-    parser.add_argument("--repo", required=True, help="owner/name")
+    parser.add_argument("--repo", help="owner/name，省略时只检查本地")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     args = parser.parse_args(argv)
 
     repo_dir = Path(__file__).resolve().parent.parent
+    if args.repo is None:
+        report = check_local(repo_dir)
+        if args.json:
+            print(json.dumps(report.findings, ensure_ascii=False, indent=2))
+        else:
+            print("本地仓库检查（不访问 GitHub）")
+            report.show()
+        return int(any(item["level"] == BAD for item in report.findings))
+
     token = gh_token()
     report = Report()
 

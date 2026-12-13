@@ -1,52 +1,34 @@
-# Xdao Thread Exporter
+<h1 align="center">Xdao Thread Exporter</h1>
+<p align="center">Save X island and public B island threads for offline reading, with images and replies in context.</p>
+<p align="center">
+  <a href="https://github.com/XiaoFeng7418/xdao-export/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/XiaoFeng7418/xdao-export/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="https://github.com/XiaoFeng7418/xdao-export/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/XiaoFeng7418/xdao-export"></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/github/license/XiaoFeng7418/xdao-export"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/XiaoFeng7418/xdao-export/releases/latest"><b>Download for Windows</b></a> · <a href="docs/USAGE.md">User guide (中文)</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://github.com/XiaoFeng7418/xdao-export/issues">Issues</a><br>
+  <a href="README.md">简体中文</a> · <b>English</b>
+</p>
 
-> This project has stopped further feature development and routine maintenance. The current `v0.24.2` is retained as a public archive, as is.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot.png" alt="The export form on the left, with the task summary and log on the right" width="100%">
+</picture>
 
-[简体中文](README.md) · **English**
+Desktop preview from the 2026 source tree, using demo data. [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-**Keep complete X island (nmbxd1.com) threads on disk for offline reading; public B island (bog.ac) threads are also supported without a B island login.** Log in to X island to read beyond its guest limit of 100 pages, then export to HTML, PDF, EPUB, Markdown or TXT. Embed images, resume interrupted downloads, and follow new replies.
+The project is stable and maintained as needed. The 2026 refresh is complete in source. The [v0.24.2 release](docs/releases/RELEASE_NOTES_v0.24.2.md) predates this interface. The desktop UI is in Chinese.
 
-[![tests](https://github.com/XiaoFeng7418/xdao-export/actions/workflows/tests.yml/badge.svg)](https://github.com/XiaoFeng7418/xdao-export/actions/workflows/tests.yml)
-[![latest release](https://img.shields.io/github/v/release/XiaoFeng7418/xdao-export)](https://github.com/XiaoFeng7418/xdao-export/releases/latest)
-[![license](https://img.shields.io/github/license/XiaoFeng7418/xdao-export)](LICENSE)
+## Your first export in three steps
 
-[**Download for Windows**](https://github.com/XiaoFeng7418/xdao-export/releases/latest) · [User guide (Chinese)](docs/USAGE.md) · [Documentation](docs/README.md) · [Report an issue](https://github.com/XiaoFeng7418/xdao-export/issues)
+1. **Download and unzip.** Get `xdao-export-v0.24.2-win64.zip` and `xdao-export-v0.24.2-win64.zip.sha256` from the official **v0.24.2** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
+2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. X island guests can read the first 100 pages. Choose “登录 / 设置饼干” to sign in for longer threads.
+3. **Choose a format and destination.** Try HTML with embedded images for a single offline file. Click “开始导出” and follow the progress and log on the right.
 
-![Xdao Thread Exporter in light mode: export options on the left, progress and logs on the right](docs/screenshot.png)
+The portable build is unsigned. Check its source before opening it. Login cookies are stored **unencrypted** on your device.
 
-Actual v0.24.0 interface, shown with demo settings; [dark mode](docs/screenshot-dark.png).
-
-## What it does
-
-| Need | Feature |
-| --- | --- |
-| Offline archives | Five formats, reply numbers, author IDs and original-poster markers; HTML can embed images into a single file |
-| Easy setup | Unzip and run on Windows, without installing Python; browser login without copying cookies from developer tools |
-| Recovery | Page and image caches, incremental updates, retrying failed exports, and skipping existing files |
-| Following a thread | Scheduled checks, automatic exports and desktop notifications; import/export watch lists |
-| Focused exports | Original-poster or author filtering, page limits, filename templates, batches and merged exports |
-
-PDF requires a local Chromium browser such as Edge or Chrome. If the browser cannot run, the tool saves HTML and explains the fallback. Merged exports support HTML, PDF, Markdown and TXT; EPUB exports remain separate. See [format and image options (Chinese)](docs/USAGE.md#格式与图片模式).
-
-## Download and export
-
-The latest release, **v0.24.2**, provides these files:
-
-| File | Purpose |
-| --- | --- |
-| `xdao-export-v0.24.2-win64.zip` | Portable Windows 64-bit build; unzip and run `xdao-export.exe` |
-| `xdao-export-v0.24.2-win64.zip.sha256` | SHA256 checksum for that zip |
-
-1. Download both files from the [official Releases page](https://github.com/XiaoFeng7418/xdao-export/releases/latest).
-2. Verify the checksum and extract the zip to a writable folder. Keep `xdao-export.exe` beside its `_internal` folder.
-3. For long X island threads, choose “登录 / 设置饼干” → “用浏览器登录” and log in with an X island account. Pasting a cookie is also supported. Public B island threads require no login.
-4. Paste an X island (nmbxd1.com) or B island (bog.ac) public thread URL, select a format and destination, then click “开始导出”. Numeric IDs default to X island; X island guest exports cover its first 100 pages.
-
-If Windows shows a SmartScreen warning, first confirm the official download source and verify the SHA256 checksum. Only if both check out, choose “More info” → “Run anyway”; otherwise cancel.
-
-Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox is not supported. Login uses a separate, app-managed browser profile and does not read your everyday browsing profile. It normally starts with a temporary profile, but may reuse an existing app window or fall back to a persistent profile that retains site login data. Complete any CAPTCHA yourself. If no compatible browser is available, use cookie paste or account/password login.
-
-### Verify the download
+<details>
+<summary>Verify the SHA256 checksum and review signing status</summary>
 
 Put the zip and checksum file in the same folder, then run in PowerShell:
 
@@ -57,9 +39,30 @@ Get-Content .\xdao-export-v0.24.2-win64.zip.sha256
 
 The SHA256 values should match. This verifies the downloaded bytes against the published checksum; it does not replace checking the download source or protect against both release assets being replaced together.
 
-### Code signing status
+**Code signing**
 
 Current releases are unsigned. Windows may show “Unknown publisher” or a SmartScreen warning. Download from the official Releases page and verify file integrity with the matching `.sha256` file. The GitHub Actions + SignPath configuration is retained only as a historical archive. The workflow remains disabled, with no current plans to enable it. See [signing status and release integrity (Chinese)](docs/SIGNING.md).
+
+</details>
+
+<details>
+<summary>Browser support and login profiles</summary>
+
+Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox is not supported. Login uses a separate, app-managed browser profile and does not read your everyday browsing profile. It normally starts with a temporary profile, but may reuse an existing app window or fall back to a persistent profile that retains site login data. Complete any CAPTCHA yourself. If no compatible browser is available, use cookie paste or account/password login.
+
+</details>
+
+## Choose a workflow
+
+| Goal | Try | Details |
+| --- | --- | --- |
+| Read offline | HTML with embedded images or an image folder | Keep reply numbers, references, author IDs and original-poster markers. The source version adds theme controls and a lightbox |
+| Read on an e-reader or print | EPUB or PDF | One EPUB per thread. PDF requires a local Chromium browser. If rendering fails, the app saves HTML and explains why |
+| Organize an archive | Markdown or TXT, with author and range filters | Customize filenames. Merge threads in HTML, PDF, Markdown or TXT |
+| Resume a batch | Cached pages and images, incremental updates | Retry failed items or skip existing exports |
+| Follow a thread | Scheduled checks, automatic exports and desktop notifications | Import or export watch lists. The default interval is five minutes |
+
+[Formats and images (中文)](docs/USAGE.md#格式与图片模式) · [Privacy](docs/PRIVACY.md) · [Documentation](docs/README.md)
 
 ## Run from source
 
@@ -68,6 +71,9 @@ Requires **Python 3.10+**, plus tkinter for the GUI (normally included in the of
 ```powershell
 python main.py
 ```
+
+<details>
+<summary>Command line, batches, watches and offline checks</summary>
 
 The command line supports batches and long-running watches. Numeric IDs and X-island URLs default to X island; public B-island threads use URLs such as `https://bog.ac/t/7001234`. Examples use the official test thread `50000001`:
 
@@ -80,9 +86,12 @@ python main.py --selftest --offline
 python main.py --help
 ```
 
-For the portable build, replace `python main.py` with `xdao-export.exe`. The [user guide (Chinese)](docs/USAGE.md) covers all flags, image folders, PDF settings, watch-list backups and troubleshooting. The desktop interface is currently in Chinese.
+For the portable build, replace `python main.py` with `xdao-export.exe`. The [user guide (Chinese)](docs/USAGE.md) covers all flags, image folders, PDF settings, watch-list backups and troubleshooting.
 
-## Privacy and responsible use
+</details>
+
+<details>
+<summary>Privacy, request limits and responsible use</summary>
 
 - Login cookies are stored **unencrypted** in a local configuration file. Plaintext account passwords are not saved. Do not share the configuration folder or include cookies, account details or private thread content in an issue.
 - No telemetry, advertising or crash reporting. Cookies are sent only to the site; network activity serves login, thread/image retrieval, GitHub update checks and upgrades explicitly started in the app. Export processing stays local. See the [privacy policy](docs/PRIVACY.md).
@@ -90,32 +99,32 @@ For the portable build, replace `python main.py` with `xdao-export.exe`. The [us
 - Defaults use a 0.08-second request interval, up to two retries, and the server's `Retry-After` response. Watches check every five minutes by default. Keep a reasonable request rate; do not bypass limits or scrape at scale.
 - Follow the [site rules](https://www.nmbxd.com/t/50000001), [official guide](https://www.nmbxd.com/t/50577215) and [site disclaimer](https://www.nmbxd.com/t/11689471). Export only content that is available to your account and that you may lawfully save for personal reading or backup.
 
-## Documentation and development
+</details>
 
-| Resource | Contents |
-| --- | --- |
-| [User guide (Chinese)](docs/USAGE.md) | Login, export formats, all CLI flags, configuration, caches and common problems |
-| [Documentation index](docs/README.md) | Release notes, privacy, signing, audits and engineering tools |
-| [Latest release notes (Chinese)](docs/RELEASE_NOTES_v0.24.2.md) | v0.24.2 changes and assets |
-| [Maintenance](MAINTENANCE.md) / [Handoff](HANDOFF.md) | Architecture, project rules, tests and maintenance workflows (Chinese) |
+## Development
 
-`main.py` is the GUI/CLI entry point; `xdao/` contains the application, `docs/` the documentation, `tools/` the maintenance utilities, and `tests/` the offline suite. Tests use fake services and isolated configuration, with artifacts kept in `.test-artifacts/`.
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Maintenance](MAINTENANCE.md) · [Architecture and tests](HANDOFF.md)
 
-```powershell
-python -m pytest -q -rs
-python -m ruff check .
-```
-
-pytest and Ruff are development tools only. Read the maintenance notes before changing CLI, configuration or exported-document behavior. Headless environments skip Tk tests and do not validate the GUI.
+Run `python -m pytest -q -rs` and `python -m ruff check .` from the repository root. The tests use isolated settings and fake services. Headless runs skip Tk tests and cannot validate the GUI. Run `python tools/repo_check.py` for a local repository check.
 
 ## License and copyright
 
 **MIT License** · Copyright (c) 2026 XiaoFeng7418. Use, modify and redistribute the software, including commercially, while retaining the copyright and license notices. See [`LICENSE`](LICENSE), shipped as `LICENSE.txt` in the portable build.
 
-Bundled Python (PSF), Tcl/Tk (BSD-style), PyInstaller (GPL with bootloader exception) and OpenSSL (Apache-2.0) retain their upstream licenses. `THIRD_PARTY_LICENSES/` includes byte-for-byte copies of the build environment's `Python-LICENSE.txt` and `PyInstaller-COPYING.txt`, plus the matching upstream `OpenSSL-LICENSE.txt` and copyright-bearing `OpenSSL-README.md`; existing Tcl/Tk notices are retained. Its `README.txt` records actual versions, sources and SHA256 hashes. Builds without a matching OpenSSL original explicitly report `MISSING`; review this inventory before redistribution. Exported content belongs to the respective X island or B island platform and its original authors. Thanks to Python, Tcl/Tk, PyInstaller, Rcrwrate/Xdnmb_downer and the DeepSeek agent that contributed implementation and tests.
+<details>
+<summary>Bundled licenses and acknowledgements</summary>
+
+Bundled Python(PSF), Tcl/Tk (BSD-style), PyInstaller (GPL with bootloader exception) and OpenSSL (Apache-2.0) retain their upstream licenses. `THIRD_PARTY_LICENSES/` includes byte-for-byte copies of the build environment's `Python-LICENSE.txt` and `PyInstaller-COPYING.txt`, plus the matching upstream `OpenSSL-LICENSE.txt` and copyright-bearing `OpenSSL-README.md`; existing Tcl/Tk notices are retained. Its `README.txt` records actual versions, sources and SHA256 hashes. Builds without a matching OpenSSL original explicitly report `MISSING`; review this inventory before redistribution. Exported content belongs to the respective X island or B island platform and its original authors. Thanks to Python, Tcl/Tk, PyInstaller, Rcrwrate/Xdnmb_downer and the DeepSeek agent that contributed implementation and tests.
+
+</details>
 
 ## Disclaimer
+
+<details>
+<summary>Terms of use and rights</summary>
 
 This is an independent, **unofficial** project, with no affiliation, partnership, sponsorship or authorization from X island or its operators. The software is provided **“as is”**, without warranties of availability, accuracy or fitness for a particular purpose. To the extent permitted by applicable law, the author is not liable for losses caused by using or being unable to use it.
 
 Respect the rights and privacy of content owners. Do not use the tool for harassment, tracking or unlawful activity. Submit rights concerns and bug reports through [repository issues](https://github.com/XiaoFeng7418/xdao-export/issues), after removing credentials and private content.
+
+</details>

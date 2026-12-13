@@ -18,7 +18,7 @@ v0.13.0 上线后发现两处会让升级白跑或让界面停住的问题，这
 行为不变，Linux 上跑测试时才不会漏判。
 
 （v0.13.0 首次发布时补掉的三件事 —— 点完显示已就位却没换、`%TEMP%` 剩几十 MB、
-浏览器登录 WinError 5 —— 见 `docs/RELEASE_NOTES_v0.13.0.md`。）
+浏览器登录 WinError 5 —— 见 `docs/releases/RELEASE_NOTES_v0.13.0.md`。）
 
 ## 升级以后怎么拿到这一版
 

@@ -241,12 +241,12 @@ def _fake_repo(tmp_path: Path, version: str = "9.9.9", *, docs: bool = True,
                manual_has_version: bool = True, init_has_version: bool = True) -> Path:
     repo = tmp_path / "repo"
     (repo / "xdao").mkdir(parents=True)
-    (repo / "docs").mkdir()
+    (repo / "docs" / "releases").mkdir(parents=True)
     (repo / "packaging").mkdir()
     body = f'__version__ = "{version if init_has_version else "0.0.0"}"\n'
     (repo / "xdao" / "__init__.py").write_text(body, encoding="utf-8")
     if docs:
-        (repo / "docs" / f"RELEASE_NOTES_v{version}.md").write_text(
+        (repo / "docs" / "releases" / f"RELEASE_NOTES_v{version}.md").write_text(
             f"# v{version}：测试\n", encoding="utf-8"
         )
     manual = f"X岛串导出工具 v{version if manual_has_version else '0.0.0'}（免安装版）\n"
