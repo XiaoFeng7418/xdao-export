@@ -49,7 +49,7 @@ from .settings import (
 from .sites import resolve_thread_ref
 from .theme import apply_theme, font, mono, resolve_fonts
 from .watcher import WatchTarget, check_once, describe_targets, notify_result, watch_forever
-from .widgets import Card, FlatText, ModernProgress, SectionHeading, StatusPill
+from .widgets import Card, Divider, FlatText, ModernProgress, SectionHeading, StatusPill
 
 
 # 当前配色（切换主题时由 refresh_colors 重新绑定）。**代码里一律用 _PAL，
@@ -93,6 +93,9 @@ IMAGE_MODE_FOLDER_FORMATS = ("html", "markdown")
 IMAGE_MODE_KEYS = ("embed", "url", "drop", "folder")
 #: 「图片」下拉框的显示名，与 ``exporters.html.IMAGE_MODES`` 同序（主窗口与编辑监控共用）。
 IMAGE_MODE_LABELS = ("内嵌图片", "仅保留链接", "丢弃图片", "存到同名目录")
+#: 顶栏「配色」下拉框里显示的名字。配置文件与 ``App._theme_var`` 里存的仍是
+#: ``light`` / ``dark``（theme_rules.PALETTE_NAMES），这里只管显示，别让中文界面里冒出英文词。
+THEME_LABELS = {"light": "浅色", "dark": "深色"}
 
 
 def image_mode_options(format_key: str) -> tuple[list[str], list[str]]:
@@ -335,6 +338,20 @@ def describe_export_failure(exc: BaseException) -> str:
         "（它的「信任区」通常只管病毒查杀）。本程序这一版起会自动改用"
         "%LOCALAPPDATA%\\xdao-export\\导出 这类不受保护的位置，也可以手动把导出目录换过去。"
     )
+
+
+def _baseline_lift(widget: tk.Misc, big: tuple, small: tuple) -> int:
+    """大小两种字号的文字底对齐（``anchor="s"``）后，小字还要往上抬几像素才落在同一条基线上。
+
+    两段文字的底边对齐不等于基线对齐：大字的下沉（descent）比小字多出几像素，
+    只做底对齐时小字看起来会往下掉一截。量不出来（没有显示环境）就不抬。
+    """
+    try:
+        big_descent = int(widget.tk.call("font", "metrics", big, "-descent"))
+        small_descent = int(widget.tk.call("font", "metrics", small, "-descent"))
+    except (tk.TclError, TypeError, ValueError):
+        return 0
+    return max(0, big_descent - small_descent)
 
 
 def wrap_to_width(label: ttk.Label, *, minimum: int = 200) -> None:
@@ -3975,13 +3992,13 @@ def _log_tone(message: str) -> str:
 
 
 class App:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, *, settings: AppSettings | None = None) -> None:
         self.root = root
         # v0.17.3：子窗口（BrowserLoginDialog）靠 master.app 找到主窗口，登记进
         # _login_dialogs 才有机会在主窗口被关掉时走正常收尾（见 on_close）。
         root.app = self
         resolve_fonts(root)
-        self.settings = AppSettings.load()
+        self.settings = settings if settings is not None else AppSettings.load()
         # 界面字号比例也要在第一笔画下去之前定下来：尺寸都由 theme.font()/mono()
         # 乘好比例再交给控件，等窗口建好再改就只能重建界面了（见 switch_font_scale）。
         self._font_scale = theme.set_font_scale(self.settings.ui_font_scale)
@@ -4013,6 +4030,11 @@ class App:
         # 当前批次导出的停止位：点「取消导出」时举起来，抓取层与导出器都会看它。
         self._export_stop: threading.Event | None = None
         self._last_failed: list[str] = []
+        # 低频筛选与范围默认收起；换肤/字号重建时保留用户当前选择。
+        self._advanced_options_open = bool(
+            self.settings.include_hashes or self.settings.max_pages or self.settings.until_thread_id
+        )
+        self._error_cursor = "1.0"
         # 本次导出真正用的目录（prepare_export_dir 的结果），收尾提示要用
         self._output_dir = ""
         # 用户在「更改…」里亲手选过导出目录吗。选过就尊重他的选择（只报错、不换地方），
@@ -4055,6 +4077,10 @@ class App:
         self._build_ui()
         self.refresh_cache_info()
         self.log("就绪。填入串网址后点「开始导出」。")
+        self._schedule_maintenance()
+
+    def _schedule_maintenance(self) -> None:
+        """预览窗口可以省略更新检查和磁盘清理。"""
         # 启动后悄悄问一次「有没有新版本」：查到了只写一行日志，不弹窗打扰。
         self.root.after(1200, lambda: self.check_update(silent=True))
         # 上次升级换下来的旧目录（<名字>.old-<时间戳>）留一天就够了，同时清掉。
@@ -4210,6 +4236,21 @@ class App:
         var = getattr(self, "_theme_var", None)
         if var is not None and var.get() != self._theme_name:
             var.set(self._theme_name)
+        label_var = getattr(self, "_theme_label_var", None)
+        label = THEME_LABELS.get(self._theme_name, self._theme_name)
+        if label_var is not None and label_var.get() != label:
+            label_var.set(label)
+
+    def _on_theme_label_selected(self, _event: object = None) -> None:
+        """下拉框里选的是中文名：先换回 light / dark 写进 ``_theme_var``，再走原来的切换逻辑。"""
+        label_var = getattr(self, "_theme_label_var", None)
+        var = getattr(self, "_theme_var", None)
+        if label_var is None or var is None:
+            return
+        chosen = label_var.get()
+        name = next((key for key, text in THEME_LABELS.items() if text == chosen), chosen)
+        var.set(name)
+        self._on_theme_selected()
 
     def _on_theme_selected(self, _event: object = None) -> None:
         var = getattr(self, "_theme_var", None)
@@ -4326,7 +4367,9 @@ class App:
     def _build_header(self, parent: ttk.Frame) -> None:
         """顶栏：标题 + 一句话说明 + 状态胶囊 + 三个入口按钮。"""
         header = ttk.Frame(parent)
-        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, theme.gap(3)))
+        # 顶栏与下方两栏之间留 8px，与两栏之间、卡片之间的间距同一档。
+        # 别再加大：1028x728（1366x768 屏幕把窗口夹小后的尺寸）下左栏只剩几像素余量。
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, theme.gap(2)))
         header.columnconfigure(0, weight=1)
 
         title_box = ttk.Frame(header)
@@ -4336,7 +4379,7 @@ class App:
             title_box,
             text="串文导出、断点续传与更新监控",
             style="Faint.TLabel",
-        ).pack(anchor="w", pady=(theme.gap(0.5), 0))
+        ).pack(anchor="w", pady=(theme.gap(0.25), 0))
 
         actions = ttk.Frame(header)
         actions.grid(row=0, column=1, sticky="e")
@@ -4348,27 +4391,33 @@ class App:
         )
         ttk.Button(
             actions, text="监控串更新", style="Secondary.TButton", command=self.open_watch
-        ).pack(side="left", padx=(theme.gap(0.5), 0))
+        ).pack(side="left", padx=(theme.gap(1), 0))
+        # 入口按钮与两个外观开关之间留一道竖线，分开「做事」与「看起来怎样」两组。
+        Divider(actions, orient="vertical").pack(
+            side="left", fill="y", padx=(theme.gap(2.5), theme.gap(1)), pady=theme.gap(1)
+        )
 
-        # 配色开关：立即生效（重建界面），不忙的时候才允许切
+        # 配色开关：立即生效（重建界面），不忙的时候才允许切。
+        # 显示中文名，``_theme_var`` 里仍是 light / dark（切换逻辑与配置都认它）。
         ttk.Label(actions, text="配色", style="Faint.TLabel").pack(
-            side="left", padx=(theme.gap(1.5), theme.gap(0.5))
+            side="left", padx=(theme.gap(1.5), theme.gap(1))
         )
         self._theme_var = tk.StringVar(value=self._theme_name)
+        self._theme_label_var = tk.StringVar(value=THEME_LABELS.get(self._theme_name, self._theme_name))
         theme_box = ttk.Combobox(
             actions,
-            textvariable=self._theme_var,
-            values=[theme.palette(key).name for key in theme.PALETTES],
+            textvariable=self._theme_label_var,
+            values=[THEME_LABELS.get(theme.palette(key).name, key) for key in theme.PALETTES],
             state="readonly",
             width=5,
         )
         theme_box.pack(side="left")
-        theme_box.bind("<<ComboboxSelected>>", self._on_theme_selected)
+        theme_box.bind("<<ComboboxSelected>>", self._on_theme_label_selected)
 
         # 字号开关：和配色一样是"改了立刻重建界面"，忙的时候不让切。
         # 档位存在 theme.FONT_SCALE_CHOICES —— 那里是界面字号的唯一真源。
         ttk.Label(actions, text="字号", style="Faint.TLabel").pack(
-            side="left", padx=(theme.gap(1.5), theme.gap(0.5))
+            side="left", padx=(theme.gap(2), theme.gap(1))
         )
         self._font_scale_var = tk.StringVar(value=theme.font_scale_label())
         font_box = ttk.Combobox(
@@ -4385,7 +4434,7 @@ class App:
         self._font_scale_box = font_box
 
         status_row = ttk.Frame(header)
-        status_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(theme.gap(2), 0))
+        status_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(theme.gap(1.25), 0))
         self.status_var = tk.StringVar(value="已登录" if self.settings.userhash else "未登录")
         self.status_pill = StatusPill(
             status_row,
@@ -4422,7 +4471,7 @@ class App:
         inner.columnconfigure(0, weight=1)
 
         # 输入和抓取范围
-        input_card = Card(inner, padding=theme.gap(3), subtle=True)
+        input_card = Card(inner, padding=theme.gap(2.5))
         input_card.grid(row=0, column=0, sticky="ew")
         SectionHeading(input_card.body, "输入与导出选项", "每行输入一个串网址或串号").pack(
             fill="x"
@@ -4444,76 +4493,36 @@ class App:
         self.urls_text = urls_field.text
         self._add_context_menu(self.urls_text)
 
-        # 抓取范围
-        scope_row = ttk.Frame(input_card.body, style="Card.TFrame")
-        scope_row.pack(fill="x", pady=(theme.gap(1.5), 0))
-        ttk.Label(scope_row, text="抓取范围", style="Card.TLabel").pack(side="left")
+        # 高频选择留在首屏；指定饼干与精细范围收进可展开区域。
+        fields = ttk.Frame(input_card.body, style="Card.TFrame")
+        fields.pack(fill="x", pady=(theme.gap(1.5), 0))
+        fields.columnconfigure(1, weight=1)
+
+        def field(parent: ttk.Frame, row: int, text: str) -> ttk.Frame:
+            pady = (theme.gap(1), 0) if row else (0, 0)
+            ttk.Label(parent, text=text, style="Card.TLabel").grid(
+                row=row, column=0, sticky="w", padx=(0, theme.gap(2)), pady=pady
+            )
+            holder = ttk.Frame(parent, style="Card.TFrame")
+            holder.grid(row=row, column=1, sticky="ew", pady=pady)
+            return holder
+
+        scope_row = field(fields, 0, "抓取范围")
         self.scope_var = tk.StringVar(value=self.settings.scope or "all")
         ttk.Radiobutton(
             scope_row, text="所有人发言", variable=self.scope_var, value="all",
-            style="Card.TRadiobutton",
-        ).pack(side="left", padx=(theme.gap(2), theme.gap(1.5)))
+            style="Segment.TRadiobutton",
+        ).pack(side="left", padx=(0, theme.gap(0.5)))
         ttk.Radiobutton(
             scope_row, text="只抓 PO 发言", variable=self.scope_var, value="po",
-            style="Card.TRadiobutton",
+            style="Segment.TRadiobutton",
         ).pack(side="left")
 
-        # 只看指定饼干 + 导出范围：并成一行、共用下面一条说明。
-        # 采用紧凑布局的依据是：左栏在最小窗口（940x680）下几乎没有余量，多一层就出滚动条
-        # （见 MAX_PAGES_HINT 上面的注释）。
-        cookie_row = ttk.Frame(input_card.body, style="Card.TFrame")
-        cookie_row.pack(fill="x", pady=(theme.gap(1), 0))
-        ttk.Label(cookie_row, text="只看指定饼干", style="Card.TLabel").pack(side="left")
-        self.hashes_var = tk.StringVar(value=self.settings.include_hashes)
-        ttk.Entry(cookie_row, textvariable=self.hashes_var, width=12).pack(
-            side="left", padx=(theme.gap(2), theme.gap(1))
+        Divider(fields).grid(
+            row=1, column=0, columnspan=2, sticky="ew",
+            pady=(theme.gap(1.5), theme.gap(0.5)),
         )
-        self.pick_cookie_button = ttk.Button(
-            cookie_row,
-            text="从串中挑选…",
-            style="Secondary.TButton",
-            command=self.pick_cookies,
-        )
-        self.pick_cookie_button.pack(side="left")
-
-        # 导出范围：每个串最多抓几页、抓到哪个串号为止。
-        # 两件事都作用在「抓什么」上，所以跟「抓取范围」「只看指定饼干」放在同一张卡里。
-        range_row = ttk.Frame(input_card.body, style="Card.TFrame")
-        range_row.pack(fill="x", pady=(theme.gap(1), 0))
-        ttk.Label(range_row, text="最多页数", style="Card.TLabel").pack(side="left")
-        self.max_pages_var = tk.StringVar(value=str(self.settings.max_pages or ""))
-        ttk.Entry(range_row, textvariable=self.max_pages_var, width=6).pack(
-            side="left", padx=(theme.gap(1.5), theme.gap(0.5))
-        )
-        ttk.Label(range_row, text=MAX_PAGES_UNIT, style="Card.TLabel").pack(side="left")
-        # 截止这栏不写标题，只留「串号截止（含它）」当提示：这个功能最容易误解的
-        # 地方就是"实际导不导那一串"，所以那三个字必须紧贴在输入框旁边。
-        ttk.Label(range_row, text="串号截止", style="Card.TLabel").pack(
-            side="left", padx=(theme.gap(2), theme.gap(0.5))
-        )
-        self.until_thread_var = tk.StringVar(value=self.settings.until_thread_id or "")
-        ttk.Entry(range_row, textvariable=self.until_thread_var, width=14).pack(side="left")
-        ttk.Label(range_row, text=UNTIL_THREAD_ID_UNIT, style="CardFaint.TLabel").pack(
-            side="left", padx=(theme.gap(0.5), 0)
-        )
-        # 一行说明管两个输入：页数留空/0 是"不限"，串号截止含它本身。
-        self.range_hint = ttk.Label(
-            input_card.body,
-            text=MAX_PAGES_HINT + UNTIL_THREAD_ID_HINT,
-            style="CardFaint.TLabel",
-            justify="left",
-        )
-        self.range_hint.pack(anchor="w", fill="x", pady=(theme.gap(0.5), 0))
-        wrap_to_width(self.range_hint, minimum=200)
-
-        ttk.Separator(input_card.body, orient="horizontal").pack(
-            fill="x", pady=(theme.gap(1), theme.gap(1))
-        )
-
-        # 导出格式 + 两个开关（并成一行，少占一层高度）
-        format_row = ttk.Frame(input_card.body, style="Card.TFrame")
-        format_row.pack(fill="x", pady=(theme.gap(0.5), 0))
-        ttk.Label(format_row, text="导出格式", style="Card.TLabel").pack(side="left")
+        format_row = field(fields, 2, "导出格式")
         self._format_keys = list(EXPORTERS.keys())
         self.format_box = ttk.Combobox(
             format_row,
@@ -4521,13 +4530,33 @@ class App:
             width=14,
             values=[name for name, _, _ in EXPORTERS.values()],
         )
-        self.format_box.pack(side="left", padx=(theme.gap(2), theme.gap(1)))
+        self.format_box.pack(side="left", padx=(0, theme.gap(1)))
         self.format_box.current(
             self._format_keys.index(self.settings.format_key)
             if self.settings.format_key in self._format_keys
             else 0
         )
         self.format_box.bind("<<ComboboxSelected>>", lambda _e: self._sync_image_mode())
+
+        # 图片处理方式（HTML / PDF / EPUB 都认）。和格式放在同一行不挤占主动线。
+        self.image_mode_frame = ttk.Frame(format_row, style="Card.TFrame")
+        ttk.Label(self.image_mode_frame, text="图片", style="Card.TLabel").pack(side="left")
+        self._image_mode_keys = ["embed", "url", "drop", "folder"]
+        self.image_mode_box = ttk.Combobox(
+            self.image_mode_frame,
+            state="readonly",
+            width=12,
+            values=list(IMAGE_MODE_LABELS),
+        )
+        self.image_mode_box.pack(side="left", padx=(theme.gap(1), 0))
+        self.image_mode_box.current(
+            self._image_mode_keys.index(self.settings.image_mode)
+            if self.settings.image_mode in self._image_mode_keys
+            else 0
+        )
+        if self.current_format() in IMAGE_MODE_FORMATS:
+            self.image_mode_frame.pack(side="left", padx=(theme.gap(2), 0))
+        self._sync_image_mode()
 
         option_row = ttk.Frame(input_card.body, style="Card.TFrame")
         option_row.pack(fill="x", pady=(theme.gap(1), 0))
@@ -4546,32 +4575,60 @@ class App:
             style="Card.TCheckbutton",
         ).pack(side="left", padx=(theme.gap(2), 0))
 
-        # 图片处理方式（HTML / PDF / EPUB 都认；纯文本格式用不上，选它们时整块收起来）。
-        # 它跟「导出格式」并成一行：左栏在最小窗口（940x680）下放不下额外一整行 ——
-        # v0.16.0 让它对 HTML 也露出来时，test_layout_fits_at_the_minimum_window_size
-        # 当场量出多了一行就要出滚动条。
-        self.image_mode_frame = ttk.Frame(format_row, style="Card.TFrame")
-        ttk.Label(self.image_mode_frame, text="图片", style="Card.TLabel").pack(side="left")
-        self._image_mode_keys = ["embed", "url", "drop", "folder"]
-        self.image_mode_box = ttk.Combobox(
-            self.image_mode_frame,
-            state="readonly",
-            width=12,
-            values=list(IMAGE_MODE_LABELS),
+        self._advanced_toggle_var = tk.StringVar()
+        self._advanced_toggle = ttk.Button(
+            fields,
+            textvariable=self._advanced_toggle_var,
+            style="Card.Ghost.TButton",
+            command=self.toggle_advanced_options,
         )
-        self.image_mode_box.pack(side="left", padx=(theme.gap(1), 0))
-        self.image_mode_box.current(
-            self._image_mode_keys.index(self.settings.image_mode)
-            if self.settings.image_mode in self._image_mode_keys
-            else 0
+        self._advanced_toggle.grid(row=3, column=0, columnspan=2, sticky="w", pady=(theme.gap(0.5), 0))
+        advanced = ttk.Frame(fields, style="Card.TFrame")
+        advanced.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(theme.gap(0.5), 0))
+        advanced.columnconfigure(1, weight=1)
+
+        cookie_row = field(advanced, 0, "指定饼干")
+        self.hashes_var = tk.StringVar(value=self.settings.include_hashes)
+        ttk.Entry(cookie_row, textvariable=self.hashes_var, width=12).pack(
+            side="left", padx=(0, theme.gap(1))
         )
-        if self.current_format() in IMAGE_MODE_FORMATS:
-            self.image_mode_frame.pack(side="left", padx=(theme.gap(2), 0))
-        # 按当前格式把下拉框的选项与选中值对齐（存的是 PDF/EPUB + 同名目录时不该显示它）。
-        self._sync_image_mode()
+        self.pick_cookie_button = ttk.Button(
+            cookie_row,
+            text="从串中挑选…",
+            style="Secondary.TButton",
+            command=self.pick_cookies,
+        )
+        self.pick_cookie_button.pack(side="left")
+
+        range_row = field(advanced, 1, "最多页数")
+        self.max_pages_var = tk.StringVar(value=str(self.settings.max_pages or ""))
+        ttk.Entry(range_row, textvariable=self.max_pages_var, width=6).pack(
+            side="left", padx=(0, theme.gap(0.5))
+        )
+        ttk.Label(range_row, text=MAX_PAGES_UNIT, style="Card.TLabel").pack(side="left")
+        ttk.Label(range_row, text="串号截止", style="Card.TLabel").pack(
+            side="left", padx=(theme.gap(2), theme.gap(0.5))
+        )
+        self.until_thread_var = tk.StringVar(value=self.settings.until_thread_id or "")
+        ttk.Entry(range_row, textvariable=self.until_thread_var, width=14).pack(side="left")
+        ttk.Label(range_row, text=UNTIL_THREAD_ID_UNIT, style="CardFaint.TLabel").pack(
+            side="left", padx=(theme.gap(0.5), 0)
+        )
+        self.range_hint = ttk.Label(
+            advanced,
+            text=MAX_PAGES_HINT + UNTIL_THREAD_ID_HINT,
+            style="CardFaint.TLabel",
+            justify="left",
+        )
+        self.range_hint.grid(row=2, column=1, sticky="ew", pady=(theme.gap(0.5), 0))
+        wrap_to_width(self.range_hint, minimum=200)
+        self._advanced_panel = advanced
+        for var in (self.hashes_var, self.max_pages_var, self.until_thread_var):
+            var.trace_add("write", self._update_filter_label)
+        self._sync_advanced_options()
 
         # 输出目录和缓存操作
-        folder_card = Card(inner, padding=theme.gap(3), subtle=True)
+        folder_card = Card(inner, padding=theme.gap(2.5))
         folder_card.grid(row=1, column=0, sticky="ew", pady=(theme.gap(2), 0))
         SectionHeading(folder_card.body, "导出目录", "选择成品的保存位置").pack(fill="x")
         self.output_var = tk.StringVar(
@@ -4588,7 +4645,7 @@ class App:
 
         cache_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         cache_row.pack(fill="x", pady=(theme.gap(1), 0))
-        self.cache_info_var = tk.StringVar(value="")
+        self.cache_info_var = tk.StringVar(value=self.cache_info_var.get() if hasattr(self, "cache_info_var") else "")
         # 按钮先 pack：右边那块位置先占住。这一行在窄窗口里放不下「整句缓存信息
         # + 两个按钮」，要是先放标签，它会吃掉整行，把两个按钮挤到卡片外面
         # （实际运行环境 940 宽时就是这样，「打开目录」「清空缓存」都看不见、点不到）。
@@ -4600,7 +4657,7 @@ class App:
         ttk.Button(
             cache_buttons,
             text="清空缓存",
-            style="Ghost.TButton",
+            style="Card.Ghost.TButton",
             command=self.clear_cache,
         ).pack(side="right", padx=(0, theme.gap(1)))
         # 剩下的宽度才是标签的：给它一个保守的初始换行宽度，再跟着实际宽度走，
@@ -4669,14 +4726,14 @@ class App:
             content = inner.winfo_reqheight()
             if width > 1:
                 canvas.itemconfigure(window, width=width)
-            if height > 1 and content < height:
-                canvas.itemconfigure(window, height=height)
-            canvas.configure(scrollregion=canvas.bbox("all"))
+            # 不给内容锁死高度，否则折叠区展开后 Tk 不会再发 Configure。
+            # 画布只负责视口，额外空白用 scrollregion 补齐。
+            canvas.configure(scrollregion=(0, 0, width, max(content, height)))
             needed = height > 1 and content > height + 1
             if needed != self._scroll_needed:
                 self._scroll_needed = needed
                 if needed:
-                    scroll.pack(side="right", fill="y", padx=(theme.gap(1), 0))
+                    scroll.pack(side="right", fill="y", before=canvas, padx=(theme.gap(1), 0))
                 else:
                     scroll.pack_forget()
 
@@ -4690,13 +4747,18 @@ class App:
         return inner
 
     def _build_activity_card(self, parent: ttk.Frame) -> None:
-        """右栏的任务摘要与日志各有独立高度，日志占满剩余空间。"""
+        """右栏的任务摘要与日志各有独立高度，日志占满剩余空间。
+
+        进度卡从上到下分四层：标题 + 阶段胶囊 → 大号百分比 + 「已完成 / 总数 · 约剩」→
+        进度条 → 这一步在做什么。字号与颜色逐层减弱，扫一眼先看到「做到哪了」。
+        两张卡的内边距与左栏卡片同为 ``gap(3)``，左右两栏的标题落在同一条缩进线上。
+        """
         column = ttk.Frame(parent)
         column.grid(row=1, column=1, sticky="nsew")
         column.grid_propagate(False)
         column.columnconfigure(0, weight=1)
         column.rowconfigure(1, weight=1)
-        activity = Card(column, padding=theme.gap(2.5))
+        activity = Card(column, padding=theme.gap(3))
         activity.grid(row=0, column=0, sticky="ew", pady=(0, theme.gap(2)))
         head = ttk.Frame(activity.body, style="Card.TFrame")
         head.pack(fill="x")
@@ -4704,11 +4766,16 @@ class App:
         self._activity_pill = StatusPill(head, "", bg=CARD)
         self._activity_pill.pack(side="right")
         metrics = ttk.Frame(activity.body, style="Card.TFrame")
-        metrics.pack(fill="x", pady=(theme.gap(1), theme.gap(1)))
+        metrics.pack(fill="x", pady=(theme.gap(1), theme.gap(1.5)))
         self._activity_metric = ttk.Label(metrics, style="CardMetric.TLabel")
-        self._activity_metric.pack(side="left")
-        self._activity_eta = ttk.Label(metrics, style="CardFaint.TLabel")
-        self._activity_eta.pack(side="right")
+        self._activity_metric.pack(side="left", anchor="s")
+        # 「已完成 / 总数 · 约剩」落在百分比的基线上，而不是上下居中地飘在右边。
+        self._activity_eta = ttk.Label(metrics, style="CardMuted.TLabel")
+        self._activity_eta.pack(
+            side="right",
+            anchor="s",
+            pady=(0, _baseline_lift(metrics, font(theme.SIZE_METRIC, bold=True), SMALL_FONT)),
+        )
         self.progress_bar = ModernProgress(activity.body)
         self.progress_bar.configure(bg=CARD)
         self.progress_bar.pack(fill="x")
@@ -4719,28 +4786,32 @@ class App:
         self._activity_detail.pack(fill="x", pady=(theme.gap(1.5), 0))
         wrap_to_width(self._activity_detail, minimum=160)
         phase, detail, tone, done, total, eta = getattr(
-            self, "_activity_state", ("待命", "填入串网址或串号后，开始导出。", "muted", 0, 0, 0)
+            self, "_activity_state", ("待命", "粘贴一个或多个串地址，选择格式后点「开始导出」。", "muted", 0, 0, 0)
         )
         self._present_activity(phase, detail, tone, done, total, eta)
         self.progress_bar.set_value(done, total)
-        card = Card(column, stretch=True, padding=theme.gap(2.5))
+
+        card = Card(column, stretch=True, padding=theme.gap(3))
         card.grid(row=1, column=0, sticky="nsew")
         card.pack_propagate(False)
-        ttk.Label(card.body, text="运行日志", style="CardHeading.TLabel").pack(anchor="w")
+        # 标题与工具按钮并成一行：按钮是卡片上的幽灵按钮（平时只有文字，悬停才出底色），
+        # 不再是一排浅灰方块压在日志上面，日志区也因此多出一行高度。
         log_head = ttk.Frame(card.body, style="Card.TFrame")
         log_head.pack(fill="x", pady=(0, theme.gap(1.5)))
+        ttk.Label(log_head, text="运行日志", style="CardHeading.TLabel").pack(side="left")
         for text, command in (
-            ("保存…", self.save_log), ("清空", self.clear_log),
-            ("自检", self.open_selftest), ("检查更新", self.check_update),
+            ("下一错误", self.locate_next_error), ("保存…", self.save_log),
+            ("清空", self.clear_log), ("自检", self.open_selftest),
+            ("检查更新", self.check_update),
         ):
-            button = ttk.Button(log_head, text=text, style="Ghost.TButton", command=command)
+            button = ttk.Button(log_head, text=text, style="Card.Ghost.TButton", command=command)
             button.pack(side="right", padx=(theme.gap(0.5), 0))
             if text == "检查更新":
                 self._update_button = button
         log_body = ttk.Frame(card.body, style="Card.TFrame")
         log_body.pack(fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(log_body, orient="vertical")
-        scrollbar.pack(side="right", fill="y")
+        scrollbar = ttk.Scrollbar(log_body, orient="vertical", style="Card.Vertical.TScrollbar")
+        scrollbar.pack(side="right", fill="y", padx=(theme.gap(1), 0))
         self.log_text = tk.Text(
             log_body, height=1, width=1, state="disabled",
             background=_PAL.surface_sunken, fg=TEXT,
@@ -4752,8 +4823,9 @@ class App:
             takefocus=True, wrap="char", yscrollcommand=scrollbar.set,
         )
         scrollbar.configure(command=self.log_text.yview)
+        # 时间戳退到最弱的一档：一屏几十行，每行开头那串数字不该比内容还抢眼。
         for tag, color in (
-            ("time", MUTED), ("info", TEXT), ("ok", _PAL.ok),
+            ("time", _PAL.faint), ("info", TEXT), ("ok", _PAL.ok),
             ("warn", _PAL.warn), ("danger", _PAL.danger),
         ):
             self.log_text.tag_configure(tag, foreground=color)
@@ -4769,7 +4841,7 @@ class App:
             return
         self._activity_pill.set(phase, tone=tone)
         self._activity_detail.configure(text=detail)
-        self._activity_metric.configure(text=f"{done / total:.0%}" if total > 0 else "—")
+        self._activity_metric.configure(text=f"{done / total:.0%}" if total > 0 else ("等待输入" if phase == "待命" else phase))
         remaining = f"  ·  约剩 {human_duration(eta)}" if done > 0 and eta > 1 else ""
         self._activity_eta.configure(text=f"{done} / {total}{remaining}" if total > 0 else "")
         self.progress_bar.set_tone(tone)
@@ -4787,10 +4859,7 @@ class App:
                 self.log_text.configure(height=lines)
 
     def _add_context_menu(self, widget: tk.Text) -> None:
-        menu = tk.Menu(
-            widget, tearoff=0, bg=CARD, fg=TEXT,
-            activebackground=_PAL.accent_soft, activeforeground=TEXT,
-        )
+        menu = _dialog_menu(widget)
         if str(widget.cget("state")) != "disabled":
             menu.add_command(label="剪切", command=lambda: widget.event_generate("<<Cut>>"))
             menu.add_command(label="粘贴", command=lambda: widget.event_generate("<<Paste>>"))
@@ -4831,6 +4900,33 @@ class App:
             "markdown",
         ):
             self.log("「存到同名目录」只对 HTML 与 Markdown 生效，这次按内嵌处理。")
+
+    def _sync_advanced_options(self) -> None:
+        """同步精细筛选区的可见状态与可读展开提示。"""
+        panel = getattr(self, "_advanced_panel", None)
+        if panel is None:
+            return
+        self._update_filter_label()
+        if self._advanced_options_open:
+            panel.grid()
+        else:
+            panel.grid_remove()
+
+    def _update_filter_label(self, *_args) -> None:
+        if self._advanced_options_open:
+            label = "−  收起筛选与范围"
+        else:
+            active = [title for title, var in (
+                ("指定饼干", self.hashes_var), ("页数", self.max_pages_var), ("截止串号", self.until_thread_var),
+            ) if var.get().strip() not in ("", "0")]
+            hint = "已启用 " + "、".join(active) if active else "指定饼干、页数、截止串号"
+            label = f"+  筛选与范围  ·  {hint}"
+        self._advanced_toggle_var.set(label)
+
+    def toggle_advanced_options(self) -> None:
+        """展开或收起低频筛选项；换肤或字号重绘时保留用户当前选择。"""
+        self._advanced_options_open = not self._advanced_options_open
+        self._sync_advanced_options()
 
     def _sync_image_mode(self) -> None:
         """图片模式对 HTML / PDF / EPUB 有意义：选它们时露出来，其它格式收起来。
@@ -5315,7 +5411,26 @@ class App:
             "可以自己把这个路径粘到资源管理器的地址栏里。",
         )
 
+    def locate_next_error(self) -> bool:
+        """在日志中循环定位下一条错误，并选中整行便于复制或继续排查。"""
+        ranges = self.log_text.tag_nextrange("danger", self._error_cursor) or self.log_text.tag_nextrange(
+            "danger", "1.0"
+        )
+        if not ranges:
+            self.log("当前没有可定位的错误。")
+            return False
+        start, end = map(str, ranges)
+        line_start = self.log_text.index(f"{start} linestart")
+        line_end = self.log_text.index(f"{end} -1c lineend")
+        self.log_text.tag_remove("sel", "1.0", "end")
+        self.log_text.tag_add("sel", line_start, line_end)
+        self.log_text.see(line_start)
+        self.log_text.focus_set()
+        self._error_cursor = end
+        return True
+
     def clear_log(self) -> None:
+        self._error_cursor = "1.0"
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.config(state="disabled")

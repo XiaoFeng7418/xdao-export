@@ -432,31 +432,30 @@ def test_html_missing_images_summarized_in_one_line():
 
 
 # ---------------------------------------------------------------- 正文字号
-# 导出器应将自定义字号应用到成品样式：
-# 这一半是导出成品（HTML / PDF / EPUB）的字号。默认值必须与旧版逐字节一致 ——
-# 老配置里没有 font_size，不能因为"同时把默认值挪了"就让成品外观变样。
+# HTML / PDF 保持旧配置的 14px 正文默认值；配套阅读器排版可以独立升级。
 
 
-def test_html_font_size_defaults_to_the_old_hardcoded_css():
-    """不传字号时，CSS 里的 px 值与 v0.15.0 之前写死的那些**完全一致**。"""
+def test_html_font_size_defaults_to_the_modern_reader_css():
+    """默认字号下使用现代阅读器排版，正文仍兼容旧配置的 14px 默认值。"""
     html = HtmlBuilder(FakeClient()).build(sample_thread(), "all")
 
-    assert "h1 { font-size: 18px;" in html
-    assert ".sub { color: var(--muted); font-size: 12px;" in html
-    assert ".meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 11px;" in html
+    assert "h1 { font-size: 22px;" in html
+    assert ".sub { color: var(--muted); font-size: 13px;" in html
+    assert "font-size: 11px; color: var(--muted);" in html
     assert ".content { margin-top: 3px; font-size: 14px;" in html
-    assert "body { font-size: 13px; line-height: 1.3; }" in html
+    assert "line-height: 1.7; text-rendering: optimizeLegibility;" in html
+    assert "body { background: #fff; font-size: 13px; line-height: 1.55;" in html
 
 
-def test_html_font_size_scales_the_whole_sheet():
-    """给了字号就按它换算：正文照抄，其余几处按 18/14、12/14、11/14、13/14 缩放。"""
+def test_html_font_size_scales_the_reader_type_hierarchy():
+    """自定义正文大小按标题、元信息和打印样式各自的比例缩放。"""
     html = HtmlBuilder(FakeClient(), font_size=20).build(sample_thread(), "all")
 
     assert ".content { margin-top: 3px; font-size: 20px;" in html
-    assert "h1 { font-size: 26px;" in html  # round(20 * 18 / 14)
-    assert ".sub { color: var(--muted); font-size: 17px;" in html  # round(20 * 12 / 14)
-    assert "align-items: center; font-size: 16px;" in html  # round(20 * 11 / 14)
-    assert "body { font-size: 19px; line-height: 1.3; }" in html  # round(20 * 13 / 14)
+    assert "h1 { font-size: 31px;" in html  # round(20 * 22 / 14)
+    assert ".sub { color: var(--muted); font-size: 19px;" in html  # round(20 * 13 / 14)
+    assert "font-size: 16px; color: var(--muted);" in html  # round(20 * 11 / 14)
+    assert "body { background: #fff; font-size: 19px; line-height: 1.55;" in html
     assert "font-size: 14px" not in html
 
 
@@ -1285,6 +1284,14 @@ def test_html_merge_keeps_the_style_block_identical_to_single_export() -> None:
 
     assert _style_block(14) in single
     assert _style_block(14) in merged
+    assert single.split("<style>")[1].split("</style>")[0] == merged.split("<style>")[1].split("</style>")[0]
+    assert f'href="#t{first.thread_id}"' in merged
+    assert f'id="t{first.thread_id}"' in merged
+    for document in (single, merged):
+        assert ':root[data-theme]' in document and '@media print' in document
+        assert 'prefers-reduced-motion' in document
+        assert 'scope.querySelectorAll("article.post")' in document
+        assert 'ArrowLeft' in document and 'ArrowRight' in document
 
 
 def test_html_merge_reports_missing_images_only_once() -> None:

@@ -24,8 +24,7 @@ from ._shared import (
 )
 from .base import Exporter
 
-#: 正文的默认字号（px）。v0.15.0 之前它写死在下面的 CSS 里，**默认必须还是 14** ——
-#: 老配置里没有 ``font_size`` 这个键，成品要和以前逐字节一致（有专门的用例钉着）。
+#: 正文默认字号（px）。老配置没有 ``font_size`` 时继续使用 14px；阅读器布局可独立演进。
 DEFAULT_FONT_SIZE = 14
 
 
@@ -39,10 +38,9 @@ def _font_size(value, fallback: int = DEFAULT_FONT_SIZE) -> int:
 
 
 def _font_px(font_size: int, base: int) -> int:
-    """把原本写死的 ``base`` 号字，按 ``font_size`` / 默认字号 的比例换算。
+    """按正文默认字号比例缩放标题、元信息和打印样式。
 
-    分母是默认字号（14）而不是某个魔数：字号为默认时，每个换算结果都原样等于
-    以前写死的那个 px 值，CSS 一个字节都不变。
+    分母固定为 14，因此默认字号下保留各自的当前设计值；正文则直接使用用户字号。
     """
     return max(1, int(round(font_size * base / DEFAULT_FONT_SIZE)))
 
@@ -61,41 +59,209 @@ def _image_mode(value, fallback: str = "embed") -> str:
 
 
 def _style_block(body_px: int) -> str:
-    """整份 CSS（不含 ``<style>`` 标签）：字号都从正文的 CSS 像素值等比换算。
-
-    抽出来给 :meth:`HtmlBuilder.build` 与 :meth:`HtmlBuilder.build_many` 共用 ——
-    单串导出的 HTML 必须与旧版逐字节一致，所以这里只搬字符串、不改内容。
-    """
-    h1_px = _font_px(body_px, 18)
-    sub_px = _font_px(body_px, 12)
+    """阅读器样式：舒适行宽、清晰楼层层级、自动/手动主题与打印排版。"""
+    h1_px = _font_px(body_px, 22)
+    sub_px = _font_px(body_px, 13)
     meta_px = _font_px(body_px, 11)
     print_px = _font_px(body_px, 13)
-    return f"""  :root {{ --po: #d97706; --po-bg: #fff7ed; --line: #e2e8f0; --text: #1f2430; --muted: #667085; }}
+    return f"""  :root {{
+    color-scheme: light dark;
+    --page: #f3f4f6; --surface: #ffffff; --surface-alt: #f8f9fb;
+    --line: #e1e4e9; --text: #1b1f24; --muted: #596372;
+    --accent: #005fb8; --accent-soft: #e8f1fb; --po: #a45a08; --po-soft: #fff5e8;
+    --link: #005fb8; --shadow: 0 1px 2px rgb(16 24 40 / 5%), 0 8px 24px rgb(16 24 40 / 4%);
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{ --page: #1e2024; --surface: #282b30; --surface-alt: #22252a;
+      --line: #3a3e46; --text: #e8eaed; --muted: #aeb5bf;
+      --accent: #9bbcff; --accent-soft: #263550; --po: #f0bd78; --po-soft: #382e22;
+      --link: #a8c5ff; --shadow: 0 1px 2px rgb(0 0 0 / 20%), 0 8px 24px rgb(0 0 0 / 14%); }}
+  }}
+  :root[data-theme="light"] {{ color-scheme: light; --page: #f3f4f6; --surface: #fff;
+    --surface-alt: #f8f9fb; --line: #e1e4e9; --text: #1b1f24; --muted: #596372;
+    --accent: #005fb8; --accent-soft: #e8f1fb; --po: #a45a08; --po-soft: #fff5e8;
+    --link: #005fb8; --shadow: 0 1px 2px rgb(16 24 40 / 5%), 0 8px 24px rgb(16 24 40 / 4%); }}
+  :root[data-theme="dark"] {{ color-scheme: dark; --page: #1e2024; --surface: #282b30;
+    --surface-alt: #22252a; --line: #3a3e46; --text: #e8eaed; --muted: #aeb5bf;
+    --accent: #9bbcff; --accent-soft: #263550; --po: #f0bd78; --po-soft: #382e22;
+    --link: #a8c5ff; --shadow: 0 1px 2px rgb(0 0 0 / 20%), 0 8px 24px rgb(0 0 0 / 14%); }}
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; background: #f4f6fa; color: var(--text); font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; line-height: 1.35; }}
-  .wrap {{ max-width: 920px; margin: 0 auto; padding: 16px 14px 24px; }}
-  h1 {{ font-size: {h1_px}px; margin: 0 0 4px; word-break: break-word; }}
-  .sub {{ color: var(--muted); font-size: {sub_px}px; margin-bottom: 12px; }}
-  article.post {{ background: #fff; border: 1px solid var(--line); border-left: 4px solid #cbd5e1; border-radius: 6px; padding: 6px 10px; margin: 5px 0; }}
-  article.post.po {{ border-left-color: var(--po); background: var(--po-bg); }}
-  .meta {{ display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: {meta_px}px; color: var(--muted); }}
-  .floor {{ color: #cbd5e1; font-family: Consolas, monospace; }}
-  .cookie {{ font-weight: 700; color: #15803d; font-family: Consolas, monospace; }}
-  .aname {{ font-weight: 600; color: #334155; }}
-  .badge-po {{ background: var(--po); color: #fff; padding: 1px 8px; border-radius: 4px; font-weight: 700; font-size: {meta_px}px; }}
-  .badge-admin {{ background: #b91c1c; color: #fff; padding: 1px 8px; border-radius: 4px; font-weight: 700; font-size: {meta_px}px; }}
-  .badge-sage {{ background: #6366f1; color: #fff; padding: 1px 8px; border-radius: 4px; font-weight: 700; font-size: {meta_px}px; }}
-  .ptitle {{ font-weight: 600; color: #334155; }}
-  .time, .no {{ color: #94a3b8; }}
-  .content {{ margin-top: 3px; font-size: {body_px}px; word-break: break-word; white-space: normal; }}
-  .content br {{ display: block; content: ""; margin: 1px 0; }}
-  .post-img {{ max-width: 100%; height: auto; display: block; margin: 5px 0 0; border-radius: 4px; }}
+  html {{ scroll-behavior: smooth; scroll-padding-top: 76px; }}
+  body {{ margin: 0; background: var(--page); color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
+    line-height: 1.7; text-rendering: optimizeLegibility; }}
+  .wrap {{ max-width: 980px; margin: 0 auto; padding: 28px 22px 64px; }}
+  h1 {{ font-size: {h1_px}px; line-height: 1.3; letter-spacing: -.025em;
+    margin: 12px 0 6px; word-break: break-word; }}
+  .sub {{ color: var(--muted); font-size: {sub_px}px; margin: 0 0 22px; overflow-wrap: anywhere; }}
+  .reader-tools {{ position: sticky; top: 10px; z-index: 5; display: flex; flex-wrap: wrap;
+    justify-content: space-between; align-items: center; gap: 8px 14px; padding: 9px 11px;
+    border: 1px solid var(--line); border-radius: 12px; background: var(--surface); background: color-mix(in srgb, var(--surface) 92%, transparent);
+    box-shadow: var(--shadow); backdrop-filter: blur(14px); }}
+  .tool-group {{ display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }}
+  .reader-tools label, .reader-tools .brand {{ color: var(--muted); font-size: {meta_px}px; }}
+  .reader-tools .brand {{ margin-right: 4px; font-weight: 700; letter-spacing: .08em; }}
+  button, .reader-tools a {{ min-height: 32px; border: 1px solid var(--line); border-radius: 8px;
+    padding: 5px 10px; background: var(--surface); color: var(--text); font: inherit;
+    font-size: {meta_px}px; text-decoration: none; cursor: pointer; }}
+  button:hover, .reader-tools a:hover {{ border-color: var(--accent); color: var(--accent); }}
+  button:focus-visible, a:focus-visible, input:focus-visible, img.post-img:focus-visible {{
+    outline: 2px solid var(--accent); outline-offset: 2px; }}
+  .reader-tools input {{ width: 84px; min-height: 32px; padding: 4px 7px; border: 1px solid var(--line);
+    border-radius: 8px; background: var(--surface-alt); color: var(--text); font: inherit; }}
+  .thread-index {{ margin: 18px 0 22px; padding: 12px 16px; border: 1px solid var(--line);
+    border-radius: 12px; background: var(--surface); }}
+  .thread-index h2 {{ margin: 0 0 8px; font-size: {sub_px}px; }}
+  .thread-index ol {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    gap: 5px 18px; margin: 0; padding-left: 22px; }}
+  a {{ color: var(--link); overflow-wrap: anywhere; }}
+  .thread-title, h1 {{ overflow-wrap: anywhere; }}
+  .content .quote {{ padding: .12em .45em; border-radius: .35em; background: var(--accent-soft);
+    font-variant-numeric: tabular-nums; text-decoration: none; }}
+  .content .quote:hover {{ text-decoration: underline; }}
+  .post:target, .post:focus {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+  .thread-title {{ font-size: {h1_px}px; line-height: 1.35; margin: 28px 0 4px; }}
+  section.thread + section.thread {{ border-top: 1px solid var(--line); padding-top: 10px; margin-top: 26px; }}
+  article.post {{ background: var(--surface); border: 1px solid var(--line); border-left: 3px solid #aeb7c4;
+    border-radius: 11px; padding: 12px 16px; margin: 9px 0; box-shadow: var(--shadow);
+    break-inside: avoid; overflow-wrap: anywhere; }}
+  article.post.po {{ border-left-color: var(--po); background: var(--po-soft); }}
+  .meta {{ display: flex; flex-wrap: wrap; gap: 5px 9px; align-items: center;
+    font-size: {meta_px}px; color: var(--muted); }}
+  .floor {{ color: var(--muted); font-family: Consolas, monospace; font-variant-numeric: tabular-nums;
+    padding: 1px 6px; border-radius: 5px; background: var(--surface-alt); }}
+  .cookie {{ font-weight: 650; color: var(--accent); font-family: Consolas, monospace; }}
+  .aname, .ptitle {{ font-weight: 600; }}
+  .badge-po, .badge-admin, .badge-sage {{ display: inline-block; padding: 1px 7px; border-radius: 5px;
+    color: #fff; font-weight: 700; font-size: {meta_px}px; }}
+  .badge-po {{ background: #a45a08; }} .badge-admin {{ background: #b42318; }} .badge-sage {{ background: #5558a6; }}
+  .time, .no {{ color: var(--muted); }}
+  .content {{ margin-top: 3px; font-size: {body_px}px; word-break: break-word; white-space: normal;
+    line-height: 1.85; }}
+  .content br {{ display: block; content: ""; margin: .35em 0; }}
+  .content blockquote {{ margin: 10px 0; padding: 7px 14px; border-left: 3px solid var(--accent);
+    border-radius: 0 8px 8px 0; background: var(--accent-soft); color: var(--muted); }}
+  .post-img {{ max-width: min(100%, 720px); max-height: 72vh; height: auto; display: block;
+    margin: 12px 0 0; border: 1px solid var(--line); border-radius: 9px; cursor: zoom-in; }}
+  dialog.lightbox {{ width: min(94vw, 1200px); max-width: 94vw; max-height: 94vh; padding: 42px 12px 12px;
+    border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--text); }}
+  dialog.lightbox::backdrop {{ background: rgb(8 12 20 / 78%); backdrop-filter: blur(3px); }}
+  .lightbox img {{ display: block; max-width: 100%; max-height: calc(94vh - 64px); margin: auto; object-fit: contain; }}
+  .lightbox-close {{ position: absolute; top: 8px; right: 8px; }}
+  .gallery {{ position: absolute; top: 8px; left: 8px; }}
+  .gallery output {{ padding: 0 .5em; font-variant-numeric: tabular-nums; }}
+  @media (max-width: 580px) {{
+    html {{ scroll-padding-top: 120px; }}
+    .reader-tools {{ top: 0; gap: 6px; }}
+    .reader-tools .brand {{ display: none; }}
+    article.post {{ padding: 10px 12px; }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{ html {{ scroll-behavior: auto; }} }}
   @media print {{
-    body {{ background: #fff; }}
+    @page {{ margin: 16mm; }}
+    :root, :root[data-theme] {{ color-scheme: light; --accent: #005fb8; --link: #005fb8;
+      --accent-soft: #edf4ff; --po: #a45a08; --page: #fff; --surface: #fff; --surface-alt: #fff;
+      --line: #d5d9df; --text: #1b1f24; --muted: #4a5361; --po-soft: #fff8ef; }}
+    body {{ background: #fff; font-size: {print_px}px; line-height: 1.55; print-color-adjust: exact; }}
+    .content {{ font-size: {print_px}px; line-height: 1.6; }}
+    .reader-tools, .lightbox {{ display: none !important; }}
     .wrap {{ max-width: none; padding: 0; }}
-    body {{ font-size: {print_px}px; line-height: 1.3; }}
-    article.post {{ break-inside: avoid; margin: 3px 0; padding: 5px 8px; }}
+    .thread-index {{ break-inside: avoid; }}
+    article.post {{ box-shadow: none; margin: 5px 0; padding: 8px 10px; }}
+    .post-img {{ max-height: 190mm; }}
   }}"""
+
+
+_READER_TOOLS = """<nav class="reader-tools" aria-label="阅读工具">
+  <form class="tool-group" id="floor-jump-form">
+    <label for="floor-jump">跳转楼层</label>
+    <input id="floor-jump" type="number" min="1" step="1" required inputmode="numeric" aria-label="楼层序号">
+    <button type="submit">跳转</button>
+  </form>
+  <div class="tool-group"><span class="brand">XDAO ARCHIVE</span>
+    <button id="theme-toggle" type="button" title="自动 / 浅色 / 深色">主题</button>
+    <a href="#top">回到顶部</a>
+  </div>
+</nav>"""
+
+
+_READER_TAIL = """<dialog class="lightbox" id="image-lightbox" aria-label="图片预览">
+  <button class="lightbox-close" type="button" aria-label="关闭图片预览">关闭</button>
+  <div class="gallery"><button type="button">上一张</button><output></output><button type="button">下一张</button></div>
+  <img alt="">
+</dialog>
+<script>
+(() => {
+  const root = document.documentElement;
+  const themeButton = document.getElementById("theme-toggle");
+  const themes = { auto: "跟随系统", light: "浅色", dark: "深色" };
+  function applyTheme(theme) {
+    if (theme === "auto") delete root.dataset.theme;
+    else root.dataset.theme = theme;
+    themeButton.textContent = "主题 · " + themes[theme];
+  }
+  let saved;
+  try { saved = localStorage.getItem("xdao-reader-theme"); } catch (_) { /* 本地文件可能禁用存储。 */ }
+  applyTheme(saved === "light" || saved === "dark" ? saved : "auto");
+  themeButton.addEventListener("click", () => {
+    const next = { auto: "light", light: "dark", dark: "auto" }[root.dataset.theme || "auto"];
+    applyTheme(next);
+    try { localStorage.setItem("xdao-reader-theme", next); } catch (_) { /* 仅影响记忆主题。 */ }
+  });
+  const floor = document.getElementById("floor-jump");
+  floor.addEventListener("input", () => floor.setCustomValidity(""));
+  document.getElementById("floor-jump-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const sections = Array.from(document.querySelectorAll("section.thread"));
+    const edge = event.currentTarget.closest("nav").getBoundingClientRect().bottom;
+    const current = sections.find(section => section.getBoundingClientRect().bottom > edge);
+    const scope = current || sections[sections.length - 1] || document;
+    const posts = scope.querySelectorAll("article.post");
+    const post = posts[floor.valueAsNumber - 1];
+    if (!post) {
+      floor.setCustomValidity(`本串共 ${posts.length} 楼`);
+      floor.reportValidity();
+      floor.setCustomValidity("");
+      return;
+    }
+    post.scrollIntoView({ block: "start" });
+    post.tabIndex = -1;
+    post.focus({ preventScroll: true });
+  });
+  const dialog = document.getElementById("image-lightbox");
+  if (typeof dialog.showModal !== "function") return;
+  const preview = dialog.querySelector("img");
+  const gallery = dialog.querySelector(".gallery");
+  const images = document.querySelectorAll("img.post-img");
+  gallery.hidden = images.length < 2;
+  let index = 0;
+  function show(i) {
+    index = (i + images.length) % images.length;
+    const image = images[index];
+    preview.src = image.currentSrc || image.src;
+    preview.alt = image.alt;
+    gallery.querySelector("output").textContent = `${index + 1} / ${images.length}`;
+  }
+  images.forEach((image, i) => {
+    image.tabIndex = 0;
+    image.setAttribute("role", "button");
+    image.setAttribute("aria-label", `打开图片预览 ${i + 1}`);
+    image.addEventListener("click", () => { show(i); dialog.showModal(); });
+    image.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); image.click(); }
+    });
+  });
+  gallery.firstElementChild.addEventListener("click", () => show(index - 1));
+  gallery.lastElementChild.addEventListener("click", () => show(index + 1));
+  dialog.addEventListener("keydown", event => {
+    if (event.key === "ArrowLeft") show(index - 1);
+    if (event.key === "ArrowRight") show(index + 1);
+  });
+  dialog.querySelector(".lightbox-close").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener("close", () => preview.removeAttribute("src"));
+})();
+</script>"""
 
 
 class HtmlBuilder(Exporter):
@@ -136,7 +302,7 @@ class HtmlBuilder(Exporter):
         self._image_rel = ""
         self._folder_names: set[str] = set()
         self._folder_serial = 0
-        # 正文字号（px）：用户设的那个值；没设过就是 14（＝v0.15.0 之前的写死值）
+        # 正文字号（px）：用户设的那个值；旧配置未设置时保持 14px。
         self.font_size = _font_size(options.get("font_size"))
         # 没下到的图片地址（按出现顺序）：单张失败只在日志里提一次，
         # 截到 MAX_MISSING_LOGS 条为止，剩下留到 build 结束时汇总成一句。
@@ -398,7 +564,8 @@ class HtmlBuilder(Exporter):
             "</style>\n"
             "</head>\n"
             "<body>\n"
-            '<div class="wrap">\n'
+            '<main class="wrap" id="top">\n'
+            f"{_READER_TOOLS}\n"
             f"<h1>{html_lib.escape(heading)}</h1>\n"
             f'<div class="sub">串号 No.{thread.thread_id} · 共 {total} 楼 · '
             f'{html_lib.escape(scope_label)} · PO 饼干 '
@@ -407,18 +574,17 @@ class HtmlBuilder(Exporter):
 
     @staticmethod
     def _single_tail() -> str:
-        return "\n</div>\n</body>\n</html>\n"
+        return f"\n</main>\n{_READER_TAIL}\n</body>\n</html>\n"
+
+    @staticmethod
+    def _section_id(thread: ThreadData, index: int) -> str:
+        anchor = f"tbog-{index}-{thread.thread_id}" if thread.site == "bog" else f"t{thread.thread_id}"
+        return html_lib.escape(anchor, quote=True)
 
     def _merged_head(self, threads: list[ThreadData], scope_label: str) -> str:
         first = plain_text(threads[0].title) or f"串 {threads[0].thread_id}"
         heading_title = f"{first} 等 {len(threads)} 个串"
         style_block = _style_block(self.font_size)
-        print_extra = (
-            "  .thread-title { font-size: %d px; margin: 18px 0 2px; }\n"
-            "  section.thread { margin-bottom: 16px; }\n"
-            "  section.thread + section.thread { border-top: 2px solid var(--line); padding-top: 14px; }\n"
-            % _font_px(self.font_size, 16)
-        )
         return (
             "<!DOCTYPE html>\n"
             '<html lang="zh-CN">\n'
@@ -428,18 +594,29 @@ class HtmlBuilder(Exporter):
             f"<title>{html_lib.escape(heading_title)}</title>\n"
             "<style>\n"
             f"{style_block}\n"
-            f"{print_extra}</style>\n"
+            "</style>\n"
             "</head>\n"
             "<body>\n"
-            '<div class="wrap">\n'
+            '<main class="wrap" id="top">\n'
+            f"{_READER_TOOLS}\n"
             f"<h1>{html_lib.escape(heading_title)}</h1>\n"
             f'<div class="sub">合并导出：共 {len(threads)} 个串 · '
             f'{html_lib.escape(scope_label)}</div>\n'
+            '<nav class="thread-index" id="thread-index" aria-label="串目录">'
+            '<h2>本次目录</h2><ol>'
+            + "".join(
+                '<li><a href="#{}">{}</a></li>'.format(
+                    self._section_id(thread, index),
+                    html_lib.escape(self._heading_of(thread)),
+                )
+                for index, thread in enumerate(threads, start=1)
+            )
+            + "</ol></nav>\n"
         )
 
     @staticmethod
     def _merged_tail() -> str:
-        return "\n</div>\n</body>\n</html>\n"
+        return f"\n</main>\n{_READER_TAIL}\n</body>\n</html>\n"
 
     def _merged_section(
         self,
@@ -461,7 +638,7 @@ class HtmlBuilder(Exporter):
             for floor, post in enumerate(posts, start=1)
         ]
         joined = "\n".join(rows)
-        section_id = f"tbog-{index}-{thread.thread_id}" if thread.site == "bog" else f"t{thread.thread_id}"
+        section_id = self._section_id(thread, index)
         return (
             f'<section class="thread" id="{section_id}">'
             f'<h2 class="thread-title">{index}. {html_lib.escape(heading)}</h2>'
@@ -569,11 +746,7 @@ class HtmlBuilder(Exporter):
                 heading = self._heading_of(thread)
                 anchor_prefix = f"bog-{index}-" if thread.site == "bog" else ""
                 reference_targets = {post.id: post.id for post in posts}
-                section_id = (
-                    f"tbog-{index}-{thread.thread_id}"
-                    if thread.site == "bog"
-                    else f"t{thread.thread_id}"
-                )
+                section_id = self._section_id(thread, index)
                 handle.write(
                     f'<section class="thread" id="{section_id}">'
                     f'<h2 class="thread-title">{index}. {html_lib.escape(heading)}</h2>'

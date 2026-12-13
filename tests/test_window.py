@@ -244,9 +244,8 @@ def test_scroll_area_does_not_show_a_scrollbar_when_it_fits(app: gui.App) -> Non
 def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
     """最小尺寸（1366x768 笔记本也要能用）下按钮区仍然完整可见。
 
-    左栏内容（输入串、抓取范围、导出格式、导出目录、缓存）在 940x680 下确实比
-    可视区高几十像素，所以让它滚动 —— 关键是不能再像以前那样把底部按钮压在
-    缓存那一行上（见 :func:`test_footer_does_not_cover_the_scroll_area`）。
+    低频筛选默认收起后，主流程应在最小尺寸下完整呈现；展开高级选项时则能滚动到
+    全部内容。固定操作栏始终留在视口下方，不遮挡左栏内容。
     """
     app.root.geometry("940x680")
     for _ in range(3):
@@ -258,11 +257,26 @@ def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
     assert bottom <= app.root.winfo_height(), (
         f"最小尺寸下进度条底边 {bottom} 超出了窗口高度 {app.root.winfo_height()}"
     )
-    # 装不下就滚动（而不是把内容裁掉）：滚动区必须覆盖全部内容高度
     canvas = scroll_canvas(app)
-    assert app._scroll_needed is True  # noqa: SLF001
+    assert app._scroll_needed is False  # noqa: SLF001
+    app.toggle_advanced_options()
+    for _ in range(4):
+        app.root.update_idletasks()
+        app.root.update()
+    assert app.range_hint.winfo_ismapped()
+    app.max_pages_var.set("5")
+    hint_bottom = app.range_hint.winfo_rooty() + app.range_hint.winfo_height()
+    canvas_bottom = canvas.winfo_rooty() + canvas.winfo_height()
+    assert hint_bottom <= canvas_bottom, "展开的高级选项必须在最小窗口内可见"
     region = [int(float(part)) for part in str(canvas.cget("scrollregion")).split()]
     assert region[3] >= canvas.winfo_height(), f"滚动区没覆盖全部内容：{region}"
+    canvas.yview_moveto(1)
+    app.root.update_idletasks()
+    assert app.cache_label.winfo_rooty() + app.cache_label.winfo_height() <= canvas_bottom
+    app.toggle_advanced_options()
+    app.root.update_idletasks()
+    assert "已启用 页数" in app._advanced_toggle_var.get()
+    assert not app._scroll_needed
 
 
 def test_footer_does_not_cover_the_scroll_area(app: gui.App) -> None:
@@ -466,6 +480,14 @@ def test_log_widget_is_wired_to_the_log_method(app: gui.App) -> None:
     app.log_text.yview_moveto(0)
     app.log("阅读旧日志时保留滚动位置")
     assert app.log_text.yview()[0] == 0
+    app.log_text.yview_moveto(1)
+    assert app.locate_next_error() is True
+    assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：示例")
+    app.log("导出失败：第二条")
+    assert app.locate_next_error()
+    assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：第二条")
+    assert app.locate_next_error()
+    assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：示例")
 
 
 # ---------------------------------------------------------------- 图片行
