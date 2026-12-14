@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import re
+
 from ._inline import InlineLink, inline_parts
 from ._shared import ThreadData, derive_filename, iter_post_image_urls, plain_text
 from .base import Exporter
 
+_LINK_START = re.compile(r"<a", re.IGNORECASE | re.ASCII)
 _SEPARATOR = "=" * 48
 _POST_SEPARATOR = "-" * 48
 
 
 def _body_text(content: str) -> str:
     """只在正文补上外链地址，标题与文件名仍用 plain_text。"""
-    if "<a" not in content.lower():
+    if "<" not in content or not _LINK_START.search(content):
         return plain_text(content)
     parts: list[str] = []
     for part in inline_parts(content):
