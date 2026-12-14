@@ -338,6 +338,8 @@ def _silence_tk_variables() -> None:
     def _quiet_del(self) -> None:  # pragma: no cover - 只在退出时可能被调到
         return None
 
+    if "tkinter" not in sys.modules:
+        return
     try:
         _tk_module().Variable.__del__ = _quiet_del
     except Exception:  # pragma: no cover - 这机器上没有 tkinter
@@ -412,7 +414,8 @@ def _settle_threads_before_interpreter_shutdown():
     兜底 —— 这样解释器收尾时既没有 Tcl 调用，也没有 stderr 竞争。
     """
     yield
-    destroyed = _destroy_leftover_tk()
+    # CLI-only environments may have no Tcl/Tk. Only clean up a loaded module.
+    destroyed = _destroy_leftover_tk() if "tkinter" in sys.modules else 0
 
     for _ in range(3):
         alive = [

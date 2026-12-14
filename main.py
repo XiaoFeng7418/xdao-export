@@ -1287,6 +1287,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # 没有任何串号参数 → 启动图形界面。
+    if os.environ.get("XDAO_UI") == "webview":
+        from xdao.desktop.launcher import run_desktop
+
+        return run_desktop()
+
     from xdao.gui import run
 
     run()

@@ -20,6 +20,7 @@ import zlib
 from dataclasses import dataclass, fields
 from functools import lru_cache
 
+from .dwm import _colorref as _colorref, style_frame
 from .theme_rules import (
     FONT_SCALE_CHOICES,
     FONT_SCALE_MAX,
@@ -480,23 +481,6 @@ def color_map(old: Palette, new: Palette) -> dict[str, str]:
     return mapping
 
 
-#: DWM 窗口属性编号（dwmapi.h）。
-_DWMWA_USE_IMMERSIVE_DARK_MODE = 20  # Windows 10 2004（19041）起
-_DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19  # Windows 10 1809～1909 用的旧编号
-_DWMWA_WINDOW_CORNER_PREFERENCE = 33  # 以下四项从 Windows 11（22000）开始支持
-_DWMWCP_ROUND = 2
-_DWMWA_BORDER_COLOR = 34
-_DWMWA_CAPTION_COLOR = 35
-_DWMWA_TEXT_COLOR = 36
-_WIN11_BUILD = 22000
-
-
-def _colorref(color: str) -> int:
-    """``#rrggbb`` → Win32 的 COLORREF（字节序是 0x00BBGGRR）。"""
-    red, green, blue = (int(color[index:index + 2], 16) for index in (1, 3, 5))
-    return red | (green << 8) | (blue << 16)
-
-
 def apply_titlebar(window: tk.Misc, pal: Palette | None = None) -> None:
     """在支持的 Windows 上让系统标题栏跟着界面配色走。
 
@@ -521,29 +505,8 @@ def apply_titlebar(window: tk.Misc, pal: Palette | None = None) -> None:
         hwnd = get_ancestor(window.winfo_id(), 2)
         if not hwnd:
             return
-        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
-        set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
-        set_attribute.restype = ctypes.c_long
-
-        dark = wintypes.BOOL(pal.name == "dark")
-        if set_attribute(hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark), ctypes.sizeof(dark)):
-            # 非 0 是失败的 HRESULT：旧版 Windows 10 只认旧编号。
-            set_attribute(
-                hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, ctypes.byref(dark), ctypes.sizeof(dark)
-            )
-        if sys.getwindowsversion().build >= _WIN11_BUILD:
-            # 只提供偏好，最大化和贴靠等状态仍由系统决定窗口形状。
-            corner = wintypes.DWORD(_DWMWCP_ROUND)
-            set_attribute(hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(corner), ctypes.sizeof(corner))
-            for attribute, color in (
-                (_DWMWA_CAPTION_COLOR, pal.bg),
-                (_DWMWA_TEXT_COLOR, pal.text),
-                (_DWMWA_BORDER_COLOR, pal.border),
-            ):
-                value = wintypes.DWORD(_colorref(color))
-                set_attribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
-        # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        ctypes.windll.user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        style_frame(hwnd, sys.getwindowsversion().build, is_dark=pal.name == "dark",
+                    bg=pal.bg, text=pal.text, border=pal.border)
     except Exception:  # noqa: BLE001 —— 装饰性能力失败不能挡住开窗或测试替身
         pass
 

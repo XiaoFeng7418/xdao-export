@@ -118,6 +118,40 @@ jobs:
           assert all(isinstance(row, dict) and len(row) >= 4 for row in rows), rows;
           print('selftest json ok:', len(rows), 'checks')"
 
+  desktop:
+    name: Windows / py3.13 / WebView2 smoke
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: 安装桌面依赖
+        run: python -m pip install -r requirements/desktop.txt pyinstaller==6.22.2
+      - run: python -m pip check
+      - name: 检查 .NET 桥接
+        run: python -c "import webview, pythonnet, clr, System; print(System.Environment.Version)"
+      - name: 仅在宿主机缺少 WebView2 Runtime 时安装
+        shell: pwsh
+        run: |
+          $key = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $versions = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\WOW6432Node\$key", "HKCU:\SOFTWARE\$key" -Name pv -ErrorAction SilentlyContinue
+          if (-not ($versions | Where-Object { $_ -and $_ -ne '0.0.0.0' })) {
+            choco install webview2-runtime --yes --no-progress
+          }
+      - name: 打包双界面测试版（不发布）
+        run: python tools/build_zip.py --desktop --out dist
+      - name: 从解压目录验证系统 WebView2、原生窗口和前端握手
+        shell: pwsh
+        run: |
+          Expand-Archive -Path 'dist/*.zip' -DestinationPath 'dist/check'
+          $exe = Get-ChildItem dist/check -Recurse -File -Filter xdao-export.exe
+          if (@($exe).Count -ne 1) { throw 'Expected exactly one packaged application' }
+          python tools/desktop_probe.py --exe $exe.FullName
+
   version-consistency:
     name: 版本号与最新 Release 一致
     runs-on: ubuntu-latest

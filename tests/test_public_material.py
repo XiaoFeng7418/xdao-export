@@ -136,6 +136,12 @@ def _narrative_surfaces(relative: str, text: str) -> list[tuple[int, str]]:
             elif not in_code_block:
                 surfaces.append((number, line))
         return surfaces
+    if suffix in {".js", ".css"}:
+        # JS optional chaining and conditional operators are not prose. Keep comments,
+        # including multiline ones, under the same checks as Python source commentary.
+        pattern = r"/\*.*?\*/|(?<!:)//[^\n]*" if suffix == ".js" else r"/\*.*?\*/"
+        return [(text.count("\n", 0, m.start()) + 1, m.group())
+                for m in re.finditer(pattern, text, re.S)]
     if suffix not in COMMENT_EXTENSIONS:
         return [(number, line) for number, line in enumerate(text.splitlines(), 1)]
     if suffix == ".py":
@@ -268,6 +274,8 @@ def test_question_guard_preserves_url_queries_and_regex_syntax() -> None:
     assert USER_STORY.search("下次" + "真机复验时提供结果")
     runtime = 'from tkinter import messagebox\nmessagebox.askyesno("升级", "现在下载并安装吗？")'
     assert _narrative_surfaces("xdao/example.py", runtime) == []
+    assert _narrative_surfaces("app.js", "a?.b ? c : d; // note") == [(1, "// note")]
+    assert _narrative_surfaces("app.css", "a {}\n/* note */") == [(2, "/* note */")]
 
 
 def test_example_thread_identifiers_are_registered_or_synthetic() -> None:

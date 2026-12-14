@@ -1,0 +1,9 @@
+# Optional Windows desktop host. CLI, classic Tk and Linux CI use no WebView packages.
+pywebview==6.2.1 ; sys_platform == "win32" and python_version >= "3.11"
+pythonnet==3.2.1 ; sys_platform == "win32" and python_version >= "3.11"
+clr-loader==0.3.1 ; sys_platform == "win32" and python_version >= "3.11"
+cffi==2.1.1 ; sys_platform == "win32" and python_version >= "3.11"
+pycparser==3.12 ; sys_platform == "win32" and python_version >= "3.11"
+proxy-tools==0.1.0 ; sys_platform == "win32" and python_version >= "3.11"
+bottle==0.13.5 ; sys_platform == "win32" and python_version >= "3.11"
+typing-extensions==4.16.0 ; sys_platform == "win32" and python_version >= "3.11"

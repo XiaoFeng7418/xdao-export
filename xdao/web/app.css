@@ -1,0 +1,28 @@
+* { box-sizing: border-box; }
+:root { color-scheme: light; --bg:#f6f7fa; --ink:#20232c; --muted:#616576; --line:#dfe1e8; --paper:#fff; --accent:#5749ce; }
+:root[data-theme=dark] { color-scheme: dark; --bg:#15161b; --ink:#eeeff5; --muted:#aaadbd; --line:#36373f; --paper:#1d1e25; --accent:#b0a9ff; }
+body { min-height:100vh; display:grid; grid-template-rows:auto 1fr auto; margin:0; color:var(--ink); background:var(--bg); font:14px/1.6 "Segoe UI Variable","Microsoft YaHei UI",sans-serif; }
+header, footer, main { width:100%; max-width:1100px; margin:auto; padding:0 48px; }
+header, .caption, .entry { display:flex; align-items:center; gap:12px; }
+header { padding-block:28px; font-size:17px; }
+header svg { width:32px; }
+span, footer { font-size:13px; color:var(--muted); }
+#theme { margin-left:auto; font-size:13px; }
+main { display:grid; grid-template-columns:1fr 1fr; gap:60px; align-items:center; }
+small, output { color:var(--accent); font-weight:600; }
+h1 { font-size:32px; margin:10px 0 4px; letter-spacing:-.6px; }
+p { color:var(--muted); margin:0 0 38px; }
+.entry { margin:10px 0 14px; gap:8px; }
+input, button { font:inherit; background:var(--paper); color:inherit; border:1px solid var(--line); border-radius:9px; padding:9px 14px; }
+input { min-width:0; flex:1; }
+button { cursor:pointer; }
+button:hover { border-color:var(--accent); }
+:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+#check { background:var(--accent); color:var(--paper); border-color:transparent; padding-inline:20px; font-weight:600; }
+button:disabled { opacity:.6; cursor:wait; }
+aside { background:var(--paper); border:1px solid var(--line); border-radius:16px; box-shadow:0 8px 26px rgb(17 17 51 / 3%); }
+.caption { justify-content:space-between; padding:16px 26px; border-bottom:1px solid var(--line); font-weight:600; }
+.caption span { font-weight:400; }
+iframe { display:block; border:0; padding:24px; width:100%; height:clamp(336px,50vh,410px); }
+footer { padding-block:24px; }
+@media(max-width:820px) { main { grid-template-columns:1fr; gap:28px; } header, main, footer { padding-inline:24px; } }
