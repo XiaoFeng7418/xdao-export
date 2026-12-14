@@ -1,0 +1,180 @@
+"""Desktop task orchestration. All network and export operations run off the UI thread."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .. import cancel, pdf_opts, watcher
+from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
+from ..client import XdaoClient
+from ..export_report import ReportEntry, take_missing_images, write_report
+from ..exporters import ThreadData, create_exporter
+from ..exporters._shared import plain_text
+from ..notifications import Notifier
+from ..paths import choose_writable_dir, ensure_writable
+from ..settings import AppSettings
+from ..sites import get_site_adapter, resolve_thread_ref
+from ..sites.base import normalized_page
+
+
+def make_client(settings: AppSettings) -> XdaoClient:
+    client = XdaoClient()
+    client.apply_config(settings)
+    if settings.userhash:
+        client.set_userhash(settings.userhash)
+    return client
+
+
+def preview(settings: AppSettings, entry: str) -> dict:
+    """Read page one only. Never request attachments or return HTML or image URLs."""
+    ref = resolve_thread_ref(entry)
+    if not ref:
+        raise ValueError("无法识别串号。")
+    adapter = get_site_adapter(ref.site)
+    client = make_client(settings)
+    payload = adapter.fetch_page(client, ref.thread_id, 1)
+    adapter.raise_for_error(payload, ref.thread_id)
+    page = normalized_page(payload)
+    thread = ThreadData(page.thread_id, page.title, page.po_hash, page.posts, ref.site)
+    shown = {id(p) for p in thread.filter_posts(settings.scope, settings.parse_hashes())}
+    posts = []
+    for floor, post in enumerate(page.posts, 1):
+        if id(post) not in shown:
+            continue
+        text = plain_text(post.content[:16000])
+        posts.append(dict(floor=floor, author=post.user_hash[:32], po=thread.is_po_post(post),
+                          time=post.now[:32], images=len(post.images) or int(bool(post.img)),
+                          text=text[:4000] + ("…" if len(text) > 4000 or len(post.content) > 16000 else "")))
+        if len(posts) == 30:
+            break
+    return dict(site=ref.site, id=str(ref.thread_id), title=plain_text(page.title[:256]),
+                pages=page.pages, replies=page.reply_count, posts=posts)
+
+
+def destinations(settings: AppSettings, output: Path, pinned: bool, task) -> tuple[Path, Path]:
+    choice = choose_writable_dir(output, allow_fallback=not pinned)
+    for note in choice.notes:
+        task.log(note, "warn")
+    ensure_writable(choice.path)
+    cache = settings.resolved_cache_dir(choice.path)
+    if settings.use_cache or task.kind != "export":
+        cache, warning = resolve_cache_dir(cache)
+        if warning:
+            task.log(warning, "warn")
+    task.update(directory=str(choice.path))
+    return choice.path, cache
+
+
+def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
+    entries, skipped = filter_until_thread_id(entries, parse_thread_id(settings.until_thread_id))
+    if skipped:
+        task.log(f"按截止串号跳过 {len(skipped)} 个串。", "warn")
+    if not entries:
+        raise ValueError("截止范围内没有可导出的串。")
+    if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
+        task.log("未登录，X 岛每串只能读取前 100 页。", "warn")
+    output, cache = destinations(settings, output, pinned, task)
+    client = make_client(settings)
+    client.image_cache_dir = cache / "images" if settings.use_cache else None
+    fetcher = CachedThreadFetcher(client, cache_dir=cache, progress=task.log, use_cache=settings.use_cache,
+                                 page_workers=settings.page_workers, stop=task.stop)
+    exporter = create_exporter(
+        settings.format_key, client, progress=task.log, filename_template=settings.filename_template or None,
+        image_mode=settings.image_mode, browser_path=settings.pdf_browser or None,
+        pdf_options=pdf_opts.from_settings(settings), font_size=settings.export_font_size,
+        stop=task.stop, skip_existing=settings.skip_existing,
+    )
+    merge = settings.merge_export and getattr(exporter, "supports_merge", False)
+    if settings.merge_export and not merge:
+        task.log("此格式不支持合并，将按每串一份保存。", "warn")
+    hashes = settings.parse_hashes()
+    reports: list[ReportEntry] = []
+    pending: list[ThreadData] = []
+    errors = 0
+    total = len(entries)
+    task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
+    try:
+        for index, entry in enumerate(entries, 1):
+            cancel.check(task.stop)
+            task.update(done=index - 1, total=total, message=f"正在处理第 {index} / {total} 个串")
+            try:
+                result = fetcher.fetch(entry, max_pages=settings.max_pages)
+                meta = result.meta
+                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site)
+                task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
+                for note in (result.retry_note, result.cache_warning):
+                    if note:
+                        task.log(note, "warn")
+                report = ReportEntry(label=f"No.{thread.thread_id}", title=thread.title,
+                                     posts=len(thread.posts), note=result.retry_note or "")
+                cancel.check(task.stop)
+                if merge:
+                    pending.append(thread)
+                else:
+                    path = exporter.save(thread, settings.scope, output, include_hashes=hashes)
+                    report.output = path.name
+                    report.missing_images = take_missing_images(exporter)
+                    task.log(f"已保存 · {path.name}", "ok")
+                reports.append(report)
+            except cancel.ExportCancelled:
+                raise
+            except Exception as exc:
+                errors += 1
+                take_missing_images(exporter)
+                task.log(f"第 {index} 项失败 · {exc}", "error")
+        if pending:
+            cancel.check(task.stop)
+            task.update(message="正在写入合并文件")
+            path = exporter.save_many(pending, settings.scope, output, include_hashes=hashes)
+            for report in reports:
+                report.output = path.name
+            missing = take_missing_images(exporter)
+            if missing:
+                reports.append(ReportEntry(label="合并文件", output=path.name, missing_images=missing))
+            task.log(f"合并完成 · {path.name}", "ok")
+    finally:
+        if fetcher.page_workers < settings.page_workers:
+            task.update(workers=fetcher.page_workers)
+        if not merge or (reports and reports[0].output):
+            try:
+                report_path = write_report(output, reports)
+                if report_path:
+                    task.log(f"缺页或缺图清单 · {report_path.name}", "warn")
+            except OSError as exc:
+                task.log(f"报告写入失败 · {exc}", "warn")
+    summary = f"成功 {total - errors} 个串，失败 {errors} 个"
+    if any(item.has_problem for item in reports):
+        summary += "，部分内容不完整"
+    task.update(done=total, message=summary)
+    task.log(summary, "error" if errors else "warn" if "不完整" in summary else "ok")
+
+
+def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) -> None:
+    output, cache = destinations(settings, output, pinned, task)
+    client = make_client(settings)
+    client.image_cache_dir = cache / "images" if settings.use_cache else None
+    options = dict(cache_dir=cache, verify_cached=settings.verify_cached,
+                   browser_path=settings.pdf_browser or None, pdf_options=pdf_opts.from_settings(settings),
+                   font_size=settings.export_font_size, page_workers=settings.page_workers)
+    notifier = Notifier(min_interval=settings.notify_interval) if settings.notify else None
+    if notifier and not notifier.available():
+        task.log("此环境无法发送桌面通知，更新会写入日志。", "warn")
+    errors = 0
+
+    def on_result(result):
+        nonlocal errors
+        errors += int(not result.ok)
+        task.log(f"{result.target.label} · {result.error or result.target.state}", "error" if result.error else "ok")
+
+    if task.kind == "watch":
+        task.update(message=f"监控 {len(targets)} 个串 · 每 {settings.watch_interval:g} 秒检查")
+        watcher.watch_forever(client, targets, output, settings.watch_interval, stop_event=task.stop,
+                              on_result=on_result, notifier=notifier, **options)
+    else:
+        for i, target in enumerate(targets):
+            cancel.check(task.stop)
+            task.update(done=i, total=len(targets), message=f"正在检查 {i + 1} / {len(targets)}")
+            result = watcher.check_once(client, target, output, progress=task.log, **options)
+            on_result(result)
+            watcher.notify_result(notifier, result)
+        task.update(done=len(targets), message=f"已检查 {len(targets)} 个串，失败 {errors} 个")

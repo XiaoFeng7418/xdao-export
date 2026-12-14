@@ -150,13 +150,13 @@ window.addEventListener("pywebviewready", async () => {
     if (window.pywebview.platform !== "edgechromium") throw Error("renderer");
     const example = await api.identify("12345678");
     if (example?.site !== "xdao" || example.id !== "12345678") throw Error("bridge");
-    if (api.desktop) await connect(api);
+    await connect();
     if (!await applyTheme()) throw Error("theme");
     $("#theme").onclick = async () => {
       mode = palette() === "dark" ? "light" : "dark";
       $("[name=appearance]").value = mode;
       await applyTheme();
-      if (api.desktop) await request("theme",{mode});
+      await request("theme",{mode}).catch(report);
     };
     system.onchange = () => { if (mode === "system") applyTheme(); };
     $("#theme").disabled = false;

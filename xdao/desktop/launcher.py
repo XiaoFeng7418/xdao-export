@@ -34,6 +34,8 @@ def document() -> str:
     html = html.replace("{{reader.hash}}", hashed(reader))
     for name in ("app.js", "app.css"):
         source = (ASSETS / name).read_text(encoding="utf-8")
+        if name == "app.js":
+            source += "\n" + (ASSETS / "workspace.js").read_text(encoding="utf-8")
         source = source.replace("{{reader.css}}", json.dumps(reader)).replace("{{reader.hash}}", hashed(reader))
         digest = hashed(source)
         html = html.replace("{{" + name + ".hash}}", digest).replace("{{" + name + "}}", source)
@@ -67,8 +69,11 @@ def navigation_guard(html: str):
     return guard
 
 
-def _open(webview, probe: str) -> None:
+def _open(webview, probe: str) -> bool:
     from ..dpi import enable_dpi_awareness
+    from ..settings import AppSettings
+    from ..watch_list import suggested_filename
+    from .service import Service
 
     enable_dpi_awareness()
     (width, height), minimum = geometry(*_screen())
@@ -86,6 +91,46 @@ def _open(webview, probe: str) -> None:
     closed = threading.Event()
     failures: list[str] = []
     hwnd = 0
+
+    def choose(action):
+        types = webview.FileDialog
+        kind = {"folder": types.FOLDER, "saveWatch": types.SAVE}.get(action, types.OPEN)
+        file_types = ("Text (*.txt)", "All (*.*)") if action == "import" else ("JSON (*.json)",)
+        result = window.create_file_dialog(kind, directory=str(Path.home()),
+                                           file_types=() if action == "folder" else file_types,
+                                           save_filename=suggested_filename() if action == "saveWatch" else "")
+        return result[0] if result else None
+
+    service = Service(AppSettings.load(), choose)
+
+    def desktop(action, data):
+        if action == "classic":
+            if not window.create_confirmation_dialog(WINDOW_TITLE, "切换到经典界面？未提交的输入不会保留。"):
+                return {"result": None}
+        reply = service.command(action, data)
+        if action == "classic" and service.switch_to_classic:
+            window.destroy()
+        return reply
+
+    def closing():
+        if not service.lock.acquire(blocking=False):
+            return False
+        try:
+            if not service.busy:
+                service.closing = True
+                return True
+            if not service.closing and window.create_confirmation_dialog(WINDOW_TITLE, "停止当前任务并在收尾后退出？"):
+                service.closing = True
+                service.task.stop.set()
+
+                def finish():
+                    service.worker.join()
+                    window.destroy()
+
+                threading.Thread(target=finish, daemon=True).start()
+            return False
+        finally:
+            service.lock.release()
 
     def initialized(renderer):
         if renderer != "edgechromium":
@@ -124,8 +169,9 @@ def _open(webview, probe: str) -> None:
 
     window.events.initialized += initialized
     window.events.before_show += before_show
+    window.events.closing += closing
     window.events.closed += closed.set
-    window.expose(identify, set_theme, rendered)
+    window.expose(identify, set_theme, rendered, desktop)
     timer = threading.Thread(target=watchdog, daemon=True)
     timer.start()
     try:
@@ -136,6 +182,7 @@ def _open(webview, probe: str) -> None:
         raise RuntimeError(failures[0])
     if probe and not ready.is_set():
         raise RuntimeError("界面在完成桥接前已关闭。")
+    return service.switch_to_classic
 
 
 def run_desktop() -> int:
@@ -147,7 +194,10 @@ def run_desktop() -> int:
             raise RuntimeError("WebView2 桌面预览需要 Windows 和 Python 3.11 或更高版本。")
         import webview
 
-        _open(webview, probe)
+        if _open(webview, probe):
+            from ..gui import run
+
+            run()
         return 0
     except Exception as exc:
         message = (f"桌面预览启动失败：{exc}\n请检查 WebView2 Runtime 和 requirements/desktop.txt。"

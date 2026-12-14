@@ -397,7 +397,7 @@ def verify_desktop_files(internal: Path) -> None:
     """PyInstaller does not treat missing hidden imports as fatal."""
     for name in (
         "xdao/web/index.html", "xdao/web/app.js", "xdao/web/app.css",
-        "xdao/web/reader.css", "xdao/web/island.svg",
+        "xdao/web/reader.css", "xdao/web/island.svg", "xdao/web/workspace.js",
         "webview/js/api.js", "webview/js/finish.js", "webview/lib/Microsoft.Web.WebView2.Core.dll",
         "webview/lib/Microsoft.Web.WebView2.WinForms.dll",
         "webview/lib/runtimes/win-x64/native/WebView2Loader.dll",

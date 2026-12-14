@@ -97,13 +97,15 @@ def test_only_the_initial_packaged_navigation_is_accepted():
         assert args.Cancel == cancel
 
 
-def test_renderer_is_checked_and_native_chrome_is_preserved(monkeypatch):
+def test_renderer_is_checked_and_native_chrome_is_preserved(monkeypatch, artifacts_dir):
+    monkeypatch.setenv("APPDATA", str(artifacts_dir))
+
     class Event(list):
         def __iadd__(self, handler):
             self.append(handler)
             return self
 
-    events = SimpleNamespace(initialized=Event(), before_show=Event(), closed=Event())
+    events = SimpleNamespace(initialized=Event(), before_show=Event(), closing=Event(), closed=Event())
     exposed = []
 
     def create_window(title, **kwargs):
@@ -121,7 +123,7 @@ def test_renderer_is_checked_and_native_chrome_is_preserved(monkeypatch):
     monkeypatch.setattr('xdao.dpi.enable_dpi_awareness', lambda: True)
     with pytest.raises(RuntimeError, match='WebView2 Runtime'):
         launcher._open(host, '')
-    assert {fn.__name__ for fn in exposed} == {'identify', 'set_theme', 'rendered'}
+    assert {fn.__name__ for fn in exposed} == {'identify', 'set_theme', 'rendered', 'desktop'}
     assert not host.settings['ALLOW_FILE_URLS'] and not host.settings['ALLOW_DOWNLOADS']
     assert not host.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER']
 

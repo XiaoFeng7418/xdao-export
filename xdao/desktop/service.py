@@ -1,0 +1,244 @@
+"""Small, explicit command surface for the trusted desktop document."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+
+from .. import cancel, pdf_opts, watch_list
+from ..appinfo import VERSION
+from ..settings import AppSettings
+from ..threadlist import ThreadListError, read_thread_list
+from ..watcher import WatchTarget, target_key
+from . import options, tasks
+
+
+def _clean(text, private) -> str:
+    value = str(text)
+    for item in private:
+        if item and isinstance(item, str):
+            value = value.replace(item, '…')
+    return value[:1024]
+
+
+class Task:
+    """One task per window. Retain bounded logs and give the view incremental snapshots."""
+
+    def __init__(self, kind: str, settings: AppSettings):
+        self.kind = kind
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.events = deque(maxlen=500)
+        self.sequence = 0
+        self.state = dict(kind=kind, running=True, message='正在准备…', done=0, total=0)
+        self._private = (settings.userhash, settings.proxy)
+
+    def clean(self, text) -> str:
+        return _clean(text, self._private)
+
+    def log(self, text, level='info'):
+        with self.lock:
+            self.sequence += 1
+            self.events.append((self.sequence, time.strftime('%H:%M:%S'), level, self.clean(text)))
+
+    def update(self, **data):
+        with self.lock:
+            self.state.update(data)
+
+    def snapshot(self, after=0):
+        with self.lock:
+            return dict(self.state, events=[entry for entry in self.events if entry[0] > after])
+
+
+class Service:
+    def __init__(self, settings: AppSettings, choose, open_folder=None):
+        # Remember the first-run default before any action creates the settings file.
+        self.settings = options.set_mode(settings, options.appearance(settings))
+        self.directory = Path(settings.output_dir or Path.home() / 'Documents' / 'X岛备份')
+        self.pinned = False
+        self.choose = choose
+        self.open_folder = open_folder
+        self.task: Task | None = None
+        self.worker: threading.Thread | None = None
+        self.lock = threading.RLock()
+        self.switch_to_classic = False
+        self.closing = False
+
+    def _targets(self):
+        return [watch_list.target_from_entry(record) for record in self.settings.watch_targets]
+
+    def _summary(self):
+        labels = []
+        for record in self.settings.watch_targets:
+            try:
+                target = watch_list.target_from_entry(record)
+                scope = '筛选作者' if target.include_hashes else '只看 PO' if target.scope == 'po' else '全部楼层'
+                labels.append(f'{target.label} · {target.format_key.upper()} · {scope}')
+            except (watch_list.WatchListError, ValueError, TypeError):
+                labels.append('无效的监控条目，请移除或在经典版检查')
+        return dict(version=VERSION, settings=options.public_settings(self.settings),
+                    directory=str(self.directory), targets=labels)
+
+    def _save(self, settings):
+        if not settings.save():
+            raise ValueError('设置写入失败，请检查配置目录权限。')
+        self.settings = settings
+
+    def _watch_list(self, action, data):
+        records = list(self.settings.watch_targets)
+        note = ''
+        if action == 'remove':
+            index = data.get('index')
+            if type(index) is not int or not 0 <= index < len(records):
+                raise ValueError('监控条目不存在。')
+            del records[index]
+        elif action == 'add':
+            prefs = options.validated(self.settings, data.get('options'), options.EXPORT)
+            keys = {target_key(t) for t in self._targets()}
+            for value in options.parse_entries(data.get('text')):
+                target = WatchTarget(value, prefs.scope, prefs.format_key, prefs.parse_hashes(),
+                                     prefs.image_mode, prefs.max_pages)
+                if target_key(target) not in keys:
+                    records.append(target.to_dict())
+                    keys.add(target_key(target))
+            note = f'新增 {len(records) - len(self.settings.watch_targets)} 条监控'
+        else:
+            path = self.choose(action)
+            if not path:
+                return None
+            if action == 'saveWatch':
+                watch_list.export_targets(self._targets(), path)
+                return dict(note='已导出监控列表')
+            result = watch_list.import_targets(self._targets(), path)
+            records.extend(target.to_dict() for target in result.added)
+            note = result.summary
+        self._save(replace(self.settings, watch_targets=records))
+        return dict(targets=self._summary()['targets'], note=note)
+
+    @property
+    def busy(self):
+        return self.task is not None and self.task.state['running']
+
+    def _start(self, kind, data):
+        settings = self.settings
+        if kind in ('preview', 'export'):
+            entries = options.parse_entries(data.get('text'))
+            settings = options.validated(settings, data.get('options'), options.EXPORT)
+        else:
+            targets = self._targets()
+            if not targets:
+                raise ValueError('请先添加要监控的串。')
+            settings = options.validated(settings, data.get('options'), options.WATCH)
+        task = Task(kind, settings)
+        if kind != 'preview':
+            if not settings.save():
+                task.log('偏好未能保存，本次仍使用所选设置。', 'warn')
+            self.settings = settings
+        directory, pinned = self.directory, self.pinned
+
+        def run():
+            try:
+                if kind == 'preview':
+                    task.update(message='正在读取第一页…')
+                    result = tasks.preview(settings, entries[0])
+                    cancel.check(task.stop)
+                    task.update(preview=result, message='预览已就绪')
+                elif kind == 'export':
+                    tasks.export(settings, entries, directory, pinned, task)
+                else:
+                    tasks.monitor(settings, targets, directory, pinned, task)
+            except cancel.ExportCancelled:
+                task.stop.set()
+            except Exception as exc:
+                note = task.clean(f'任务失败 · {exc}')
+                task.log(note, 'error')
+                task.update(message=note, failed=True)
+            finally:
+                with self.lock:
+                    if task.stop.is_set():
+                        task.update(message='已停止监控' if kind == 'watch' else '已取消', cancelled=True)
+                        task.log(task.state['message'], 'warn')
+                    if task.state.get('workers'):
+                        self.settings.page_workers = task.state['workers']
+                        if not self.settings.save():
+                            task.log('未能保存并发调整。', 'warn')
+                    if task.state.get('directory'):
+                        self.directory = Path(task.state['directory'])
+                    task.update(running=False)
+
+        self.worker = threading.Thread(target=run, name=f'desktop-{kind}', daemon=True)
+        self.task = task
+        try:
+            self.worker.start()
+        except RuntimeError:
+            self.task = None
+            raise
+        return dict(started=True)
+
+    def _command(self, action, data):
+        if action == 'init':
+            return self._summary()
+        if action == 'poll':
+            after = data.get('after', 0)
+            if not self.task or type(after) is not int or after < 0:
+                raise ValueError('没有可查询的任务。')
+            return self.task.snapshot(after)
+        if action == 'cancel':
+            if self.busy:
+                self.task.stop.set()
+            return None
+        if action == 'theme':
+            self._save(options.set_mode(self.settings, data.get('mode')))
+            return None
+        if self.busy or self.closing:
+            raise ValueError('请等待当前任务结束。')
+        if action in ('export', 'preview', 'watch', 'once'):
+            return self._start(action, data)
+        if action == 'preferences':
+            settings = options.validated(self.settings, data.get('options'), options.PREFERENCES)
+            self._save(options.set_mode(settings, data.get('mode')))
+            return None
+        if action in ('add', 'remove', 'loadWatch', 'saveWatch'):
+            return self._watch_list(action, data)
+        if action == 'cacheFolder':
+            return self.choose('folder') or None
+        if action == 'folder':
+            path = self.choose('folder')
+            if path:
+                self._save(replace(self.settings, output_dir=str(path)))
+                self.directory = Path(path)
+                self.pinned = True
+            return str(self.directory)
+        if action == 'import':
+            path = self.choose('import')
+            if not path:
+                return None
+            if Path(path).stat().st_size > 4 * options.MAX_INPUT:
+                raise ValueError('清单文件过大，请分批导入。')
+            text = '\n'.join(read_thread_list(path))
+            return '\n'.join(options.parse_entries(text))
+        if action == 'open':
+            if not self.directory.is_dir():
+                raise ValueError('导出目录尚未创建。')
+            (self.open_folder or os.startfile)(str(self.directory.resolve()))
+            return None
+        if action == 'classic':
+            self.switch_to_classic = True
+            self.closing = True
+            return None
+        raise ValueError('不支持的操作。')
+
+    def command(self, action, data):
+        if not isinstance(action, str) or not isinstance(data, dict):
+            return dict(error='请求参数无效。')
+        try:
+            with self.lock:
+                return dict(result=self._command(action, data))
+        except (ValueError, ThreadListError, watch_list.WatchListError, pdf_opts.PdfOptionsError, OSError) as exc:
+            return dict(error=_clean(exc, (self.settings.userhash, self.settings.proxy))[:512])
+        except Exception:
+            return dict(error='桌面操作失败，请检查输入与本机环境。')

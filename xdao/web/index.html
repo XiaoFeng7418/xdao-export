@@ -57,7 +57,7 @@
           <div class="stack">
             <div class="pair">
               <label>每串最多页数<input type="number" min="0" name="max_pages" value="0" placeholder="0 表示不限" title="0 表示不限"></label>
-              <label>截止串号（含它）<input name="until_thread_id" inputmode="numeric" pattern="[0-9]+" maxlength="20" placeholder="按清单顺序"></label>
+              <label>截止串号（含它）<input name="until_thread_id" maxlength="2048" placeholder="按清单顺序"></label>
             </div>
             <label>作者筛选<input name="include_hashes" maxlength="4096" placeholder="饼干用空格或逗号分隔，优先于导出范围"></label>
             <label>文件名模板<input name="filename_template" maxlength="255" placeholder="例如 {id} - {title}"></label>
@@ -111,12 +111,15 @@
           <label>外观<select name="appearance"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
           <label>正文字号（px）<input name="export_font_size" type="number" min="10" max="28" required value="14"></label>
         </div>
-        <label>缓存目录<input name="cache_dir" placeholder="默认跟随导出目录" maxlength="1024"></label>
+        <div><label for="cache_dir">缓存目录</label>
+          <div class="row"><input id="cache_dir" name="cache_dir" placeholder="默认跟随导出目录" maxlength="1024">
+            <button id="cacheFolder" type="button" class="quiet" data-icon="folder" aria-label="选择缓存目录" title="选择缓存目录"></button></div>
+        </div>
         <details><summary data-icon="network">网络与并发<span class="spacer"></span><i data-icon="down"></i></summary>
           <div class="stack pair">
             <label>超时（秒）<input name="timeout" type="number" min="1" step="any" required></label>
             <label>重试次数<input name="retries" type="number" min="0" required></label>
-            <label>请求间隔（秒）<input name="throttle" type="number" min="0" step="any" required></label>
+            <label>请求间隔（秒）<input name="throttle" type="number" min="0.001" step="any" required></label>
             <label>同时抓取页数<input name="page_workers" type="number" min="1" max="6" required></label>
           </div>
         </details>
@@ -146,7 +149,7 @@
         <ul id="targets"></ul>
         <div class="pair">
           <label>检查间隔（秒）<input name="watch_interval" type="number" min="15" required value="300"></label>
-          <label>通知间隔（秒）<input name="notify_interval" type="number" min="0" required value="900"></label>
+          <label>通知间隔（秒）<input name="notify_interval" type="number" min="1" required value="900"></label>
           <label><input name="verify_cached" type="checkbox">复查已缓存的页</label>
           <label><input name="notify" type="checkbox">桌面通知</label>
         </div>

@@ -8,6 +8,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from ctypes import wintypes
@@ -32,9 +33,14 @@ def find_visible(title: str) -> int | None:
 
 
 def measure(command: list[str], timeout: float) -> tuple[float, float]:
+    with tempfile.TemporaryDirectory() as appdata:
+        return _measure(command, timeout, appdata)
+
+
+def _measure(command: list[str], timeout: float, appdata: str) -> tuple[float, float]:
     marker = uuid.uuid4().hex
     title = f"{WINDOW_TITLE} · {marker}"
-    env = dict(os.environ, XDAO_UI="webview", XDAO_DESKTOP_PROBE=marker)
+    env = dict(os.environ, APPDATA=appdata, XDAO_UI="webview", XDAO_DESKTOP_PROBE=marker)
     start = time.perf_counter()
     proc = subprocess.Popen(command, cwd=ROOT, env=env)
     shown = None
