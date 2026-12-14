@@ -347,6 +347,112 @@ def test_html_keeps_unknown_tags_as_visible_text():
     assert "内容" in html
 
 
+def test_html_renders_announcement_formatting_and_links(artifacts_dir: Path) -> None:
+    thread = sample_thread()
+    thread.posts[0].content = (
+        '<span style=" color: green ">开放注册<br>周末开放</span><br>'
+        '最<span style=" color: red "><span style=" font-weight: bold ">新</span></span>'
+        '官方　微博：<a href="https://example.com/news">@公告</a>　'
+        '微信公众号：<a href="https://example.org/image.png">二维码</a><br>'
+        '客户端下载地址：<a href="https://example.net/app?a=1&amp;b=2" target="_blank">下载</a>'
+    )
+    client = FakeClient()
+    path = HtmlBuilder(client).save(thread, "all", artifacts_dir)
+    html = path.read_text(encoding="utf-8")
+
+    assert '<span style="color: var(--post-green)">开放注册<br>周末开放</span><br>' in html
+    assert '最<span style="color: var(--post-red)"><span style="font-weight: bold">新</span></span>官方　微博：' in html
+    for href, label in (
+        ("https://example.com/news", "@公告"),
+        ("https://example.org/image.png", "二维码"),
+        ("https://example.net/app?a=1&amp;b=2", "下载"),
+    ):
+        assert f'<a href="{href}" target="_blank" rel="noopener noreferrer">{label}</a>' in html
+    assert "</a>　微信公众号：" in html
+    assert client.downloaded == ["https://image.nmb.best/image/abcdef.jpg"]
+
+
+def test_html_announcement_colors_follow_reader_theme_and_print():
+    style = _style_block(14)
+    for selector, dark in (
+        (":root {", False),
+        ("@media (prefers-color-scheme: dark)", True),
+        (':root[data-theme="light"]', False),
+        (':root[data-theme="dark"]', True),
+        (":root, :root[data-theme]", False),
+    ):
+        block = style.split(selector, 1)[1].split("}", 1)[0]
+        for name, original in (("red", "red"), ("green", "green"), ("quote", "#789922")):
+            match = re.search(rf"--post-{name}: ([^;]+);", block)
+            assert match, (selector, name)
+            assert (match.group(1) != original) == dark
+
+
+def test_html_renders_legacy_font_color_in_merged_quotes():
+    thread = sample_thread()
+    thread.posts[1].content = '<font color="#789922" size="7">&gt;&gt;No.50000001</font>'
+    html = HtmlBuilder(FakeClient()).build_many([thread], "all")
+    assert '<span style="color: var(--post-quote)">&gt;&gt;No.50000001</span>' in html
+
+
+def test_html_only_emits_text_styles_and_rebuilt_links():
+    body = HtmlBuilder(FakeClient()).render_content(
+        '<span id="top" class="post" onclick="bad()" '
+        'style="COLOR: Red; font-weight: 700; position: fixed; background: url(bad)">公告</span>'
+        '<span style="color: url(bad); font-weight: var(--bad)">文字</span>'
+        '<a href="https://example.org/" onclick="bad()" target="_self" download>站点</a>',
+        "",
+    )
+    assert body == (
+        '<span style="color: var(--post-red); font-weight: 700">公告</span>文字'
+        '<a href="https://example.org/" target="_blank" rel="noopener noreferrer">站点</a>'
+    )
+
+
+@pytest.mark.parametrize("href", [
+    "javascript:bad()", "jav&#x61;script:bad()", "data:text/html,bad", "file:///local",
+    "//example.com/", "https://[bad", "https://:80/", "https://example.org/&#10;bad",
+    "https://example.org:invalid/", "https://name@example.org/",
+])
+def test_html_invalid_links_keep_their_label_only(href):
+    source = f'<a href="{href}" onclick="bad()">保留文字</a>'
+    assert HtmlBuilder(FakeClient()).render_content(source, "") == "保留文字"
+
+
+def test_html_keeps_nested_text_formatting_without_copying_tag_attributes():
+    source = (
+        '<b class="post">强调<em>斜体</em></b><u>下划线</u>'
+        '<span style="color:#abc; font-style: italic; text-decoration: line-through">'
+        '<span style="display: none">内层</span>外层</span>'
+        '<font color="red; position: fixed">原文</font>'
+    )
+    assert HtmlBuilder(FakeClient()).render_content(source, "") == (
+        '<b>强调<em>斜体</em></b><u>下划线</u>'
+        '<span style="color: #abc; font-style: italic; text-decoration: line-through">内层外层</span>原文'
+    )
+
+
+def test_html_bounds_malformed_inline_markup_to_one_post():
+    thread = sample_thread()
+    thread.posts[0].content = (
+        '</span><a href="https://example.com"><a href="https://example.org">内层</a>外层'
+        '<span style="font-weight:bold">末尾'
+    )
+    html = HtmlBuilder(FakeClient()).build(thread, "all")
+    assert (
+        '<div class="content"><a href="https://example.com" target="_blank" '
+        'rel="noopener noreferrer">内层外层<span style="font-weight: bold">末尾</span></a>'
+        '<img class="post-img"'
+    ) in html
+    assert '<div class="content">回复正文</div>' in html
+
+
+def test_html_preserves_literal_angle_brackets_and_escaped_examples():
+    source = 'a<b 且 b>c；&lt;span style="color:red"&gt;示例&lt;/span&gt;；&lt;a&gt;'
+    body = HtmlBuilder(FakeClient()).render_content(source, "")
+    assert body == 'a&lt;b 且 b&gt;c；&lt;span style=&quot;color:red&quot;&gt;示例&lt;/span&gt;；&lt;a&gt;'
+
+
 def test_html_embeds_images_as_data_uri():
     client = FakeClient()
     html = HtmlBuilder(client).build(sample_thread(), "all")

@@ -19,7 +19,6 @@ from ._shared import (
     iter_post_image_urls,
     plain_text,
     resolve_image_url,
-    render_reference_html,
     sanitize_filename,
 )
 from .base import Exporter
@@ -64,26 +63,33 @@ def _style_block(body_px: int) -> str:
     sub_px = _font_px(body_px, 13)
     meta_px = _font_px(body_px, 11)
     print_px = _font_px(body_px, 13)
+    # 公告与引用在浅色、打印时沿用原色，深色时避免暗绿文字融入楼层背景。
+    light_ink = "--post-green: green; --post-red: red; --post-quote: #789922;"
+    dark_ink = "--post-green: #88db9b; --post-red: #ff918a; --post-quote: #b5d97a;"
     return f"""  :root {{
     color-scheme: light dark;
     --page: #f3f4f6; --surface: #ffffff; --surface-alt: #f8f9fb;
     --line: #e1e4e9; --text: #1b1f24; --muted: #596372;
     --accent: #005fb8; --accent-soft: #e8f1fb; --po: #a45a08; --po-soft: #fff5e8;
+    {light_ink}
     --link: #005fb8; --shadow: 0 1px 2px rgb(16 24 40 / 5%), 0 8px 24px rgb(16 24 40 / 4%);
   }}
   @media (prefers-color-scheme: dark) {{
     :root {{ --page: #1e2024; --surface: #282b30; --surface-alt: #22252a;
       --line: #3a3e46; --text: #e8eaed; --muted: #aeb5bf;
       --accent: #9bbcff; --accent-soft: #263550; --po: #f0bd78; --po-soft: #382e22;
+      {dark_ink}
       --link: #a8c5ff; --shadow: 0 1px 2px rgb(0 0 0 / 20%), 0 8px 24px rgb(0 0 0 / 14%); }}
   }}
   :root[data-theme="light"] {{ color-scheme: light; --page: #f3f4f6; --surface: #fff;
     --surface-alt: #f8f9fb; --line: #e1e4e9; --text: #1b1f24; --muted: #596372;
     --accent: #005fb8; --accent-soft: #e8f1fb; --po: #a45a08; --po-soft: #fff5e8;
+    {light_ink}
     --link: #005fb8; --shadow: 0 1px 2px rgb(16 24 40 / 5%), 0 8px 24px rgb(16 24 40 / 4%); }}
   :root[data-theme="dark"] {{ color-scheme: dark; --page: #1e2024; --surface: #282b30;
     --surface-alt: #22252a; --line: #3a3e46; --text: #e8eaed; --muted: #aeb5bf;
     --accent: #9bbcff; --accent-soft: #263550; --po: #f0bd78; --po-soft: #382e22;
+    {dark_ink}
     --link: #a8c5ff; --shadow: 0 1px 2px rgb(0 0 0 / 20%), 0 8px 24px rgb(0 0 0 / 14%); }}
   * {{ box-sizing: border-box; }}
   html {{ scroll-behavior: smooth; scroll-padding-top: 76px; }}
@@ -160,6 +166,7 @@ def _style_block(body_px: int) -> str:
   @media print {{
     @page {{ margin: 16mm; }}
     :root, :root[data-theme] {{ color-scheme: light; --accent: #005fb8; --link: #005fb8;
+      {light_ink}
       --accent-soft: #edf4ff; --po: #a45a08; --page: #fff; --surface: #fff; --surface-alt: #fff;
       --line: #d5d9df; --text: #1b1f24; --muted: #4a5361; --po-soft: #fff8ef; }}
     body {{ background: #fff; font-size: {print_px}px; line-height: 1.55; print-color-adjust: exact; }}
@@ -422,64 +429,13 @@ class HtmlBuilder(Exporter):
     # ---------- 正文 ----------
 
     def render_content(self, content: str, po_hash: str, reference_link=None) -> str:
-        """渲染一楼正文：保留换行与图片，丢弃其它标签与样式。"""
+        """渲染一楼正文，保留图片、换行和受限的行内格式。"""
         if not content:
             return ""
 
-        from html.parser import HTMLParser
-        import re
+        from ._html_content import PostRenderer
 
-        class _Renderer(HTMLParser):
-            def __init__(self, owner: "HtmlBuilder") -> None:
-                super().__init__(convert_charrefs=True)
-                self.owner = owner
-                self.out: list[str] = []
-
-            def handle_starttag(self, tag, attrs) -> None:
-                tag = tag.lower()
-                if tag == "a" and reference_link:
-                    return
-                if tag == "br":
-                    self.out.append("<br>")
-                elif tag == "img":
-                    src = dict(attrs).get("src") or ""
-                    url = self.owner.resolve_image_url(src)
-                    embedded = self.owner.embed_image(url)
-                    if embedded:
-                        self.out.append(
-                            f'<img class="post-img" src="{html_lib.escape(embedded, quote=True)}" alt="图片" loading="lazy">'
-                        )
-                else:
-                    # 其它标签不保留样式，但标签本身要转义后留作可见文本：
-                    # 存档工具不该让正文里写的 <script> 这类片段凭空消失。
-                    self.out.append(html_lib.escape(self.get_starttag_text() or f"<{tag}>"))
-
-            def handle_startendtag(self, tag, attrs) -> None:
-                tag = tag.lower()
-                if tag == "br":
-                    self.out.append("<br>")
-                elif tag == "img":
-                    self.handle_starttag(tag, attrs)
-                else:
-                    self.out.append(html_lib.escape(self.get_starttag_text() or f"<{tag}/>"))
-
-            def handle_endtag(self, tag) -> None:
-                tag = tag.lower()
-                if tag in ("br", "img") or (tag == "a" and reference_link):
-                    return
-                self.out.append(html_lib.escape(f"</{tag}>"))
-
-            def handle_data(self, data: str) -> None:
-                self.out.append(
-                    render_reference_html(data, reference_link) if reference_link else html_lib.escape(data)
-                )
-
-        renderer = _Renderer(self)
-        renderer.feed(content)
-        renderer.close()
-        text = "".join(renderer.out)
-        # 连续空行压缩，避免楼层之间出现大片空白。
-        return re.sub(r"(?:\s*<br>\s*){3,}", "<br><br>", text).strip()
+        return PostRenderer(self, reference_link).render(content)
 
     def _post_meta_html(self, post: Post, is_po: bool) -> str:
         parts: list[str] = []
