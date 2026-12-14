@@ -1,0 +1,212 @@
+"""Desktop contract tests run on both CI platforms without pywebview, .NET or a display."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tools import build_zip, desktop_probe
+from xdao.desktop import bridge, launcher
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_cli_dispatch_does_not_import_a_desktop_host():
+    script = """
+import main, sys
+try:
+    main.main(['--version'])
+except SystemExit as done:
+    assert done.code == 0
+assert main.main(['--offline']) == 2
+assert not set(sys.modules).intersection({'webview', 'pythonnet', 'clr', 'xdao.desktop.launcher', 'xdao.gui'})
+"""
+    subprocess.run([sys.executable, "-S", "-c", script], cwd=ROOT, check=True, timeout=30,
+                   env=dict(os.environ, XDAO_UI="webview"))
+
+
+@pytest.mark.parametrize(("mode", "platform", "version", "expected"), [
+    (None, "win32", (3, 13), "auto"), ("auto", "win32", (3, 11), "auto"),
+    ("webview", "win32", (3, 13), "explicit"), ("tk", "win32", (3, 13), "tk"),
+    (None, "linux", (3, 13), "tk"), (None, "win32", (3, 10), "tk"),
+])
+def test_ui_selection_after_cli_dispatch(monkeypatch, mode, platform, version, expected):
+    import main
+
+    if mode is None:
+        monkeypatch.delenv("XDAO_UI", raising=False)
+    else:
+        monkeypatch.setenv("XDAO_UI", mode)
+    calls = []
+    monkeypatch.setattr(main, "sys", SimpleNamespace(platform=platform, version_info=version))
+    monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
+    monkeypatch.setattr(launcher, "run_desktop", lambda automatic: calls.append("auto" if automatic else "explicit") or 0)
+    assert main.main([]) == 0
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("outcome", ["missing", "failed", "switch", "close"])
+def test_automatic_fallback_does_not_mask_probe_errors(monkeypatch, outcome):
+    calls = []
+    monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
+    monkeypatch.setitem(sys.modules, "webview", None if outcome == "missing" else SimpleNamespace())
+    monkeypatch.setattr(launcher, "sys", SimpleNamespace(platform="win32", version_info=(3, 13), stderr=sys.stderr))
+    monkeypatch.delenv("XDAO_DESKTOP_PROBE", raising=False)
+
+    def open_window(host, marker):
+        if outcome == "failed":
+            raise RuntimeError("Renderer unavailable")
+        return outcome == "switch"
+
+    monkeypatch.setattr(launcher, "_open", open_window)
+    assert launcher.run_desktop(automatic=True) == 0
+    assert calls == ([] if outcome == "close" else ["tk"])
+    if outcome in ("failed", "missing"):
+        assert launcher.run_desktop() == 1
+        monkeypatch.setenv("XDAO_DESKTOP_PROBE", "a" * 32)
+        assert launcher.run_desktop(automatic=True) == 1
+        assert calls == ["tk"]
+
+
+def test_host_is_lazy_and_reports_unavailable_platform(monkeypatch, capsys):
+    monkeypatch.setattr(launcher.sys, "platform", "linux")
+    assert launcher.run_desktop() == 1
+    assert "XDAO_UI" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("12345678", {"site": "xdao", "id": "12345678"}),
+    ("https://bog.ac/t/12345678/2?q=sample", {"site": "bog", "id": "12345678"}),
+    ("https://example.org/t/12345678", None), ("0", None), ("²", None),
+    ("1" * 2049, None), (None, None), ({"site": "bog"}, None),
+])
+def test_identify_is_bounded_and_returns_only_normalized_fields(value, expected):
+    assert bridge.identify(value) == expected
+
+
+def test_window_size_clamps_on_small_monitors():
+    assert launcher.geometry(1600, 900) == ((1160, 780), (940, 680))
+    assert launcher.geometry(1024, 768) == ((984, 688), (940, 680))
+    assert launcher.geometry(800, 600) == ((760, 520), (760, 520))
+
+
+def test_document_only_loads_packaged_styles_and_scripts():
+    doc = launcher.document()
+    assert "{{app." not in doc
+    for tag in ["style", "script"]:
+        source, = re.findall(fr"<{tag}>(.*?)</{tag}>", doc, flags=re.S)
+        digest = base64.b64encode(hashlib.sha256(source.encode()).digest()).decode()
+        assert f"'sha256-{digest}'" in doc
+    assert "default-src 'none'" in doc and "'unsafe-inline'" not in doc
+    assert len(doc.encode()) < 2 * 1024 * 1024
+
+
+def test_preview_is_opaque_and_uses_text_nodes():
+    doc = launcher.document()
+    assert 'sandbox=""' in doc and 'referrerpolicy="no-referrer"' in doc
+    assert 'allow-scripts' not in doc and 'allow-same-origin' not in doc
+    assert 'createHTMLDocument' in doc and '.textContent' in doc
+    assert '.innerHTML' not in doc and 'insertAdjacentHTML' not in doc
+
+
+def test_only_the_initial_packaged_navigation_is_accepted():
+    html = launcher.document()
+    guard = launcher.navigation_guard(html)
+    expected = 'data:text/html;charset=utf-8;base64,' + base64.b64encode(html.encode()).decode()
+    for uri, user, redirect, cancel in [
+        (expected, False, False, False), ('about:blank', False, False, False),
+        (expected + 'x', False, False, True), ('about:blank', True, False, True),
+        (expected, False, True, True), ('https://example.org/', False, False, True),
+    ]:
+        args = SimpleNamespace(Uri=uri, IsUserInitiated=user, IsRedirected=redirect, Cancel=False)
+        guard(None, args)
+        assert args.Cancel == cancel
+
+
+def test_renderer_is_checked_and_native_chrome_is_preserved(monkeypatch, artifacts_dir):
+    monkeypatch.setenv("APPDATA", str(artifacts_dir))
+
+    class Event(list):
+        def __iadd__(self, handler):
+            self.append(handler)
+            return self
+
+    events = SimpleNamespace(initialized=Event(), before_show=Event(), closing=Event(), closed=Event())
+    exposed = []
+
+    def create_window(title, **kwargs):
+        assert not kwargs['frameless'] and not kwargs['easy_drag'] and kwargs['resizable']
+        return SimpleNamespace(events=events, expose=lambda *args: exposed.extend(args))
+
+    def start(**kwargs):
+        assert kwargs['gui'] == 'edgechromium' and kwargs['private_mode']
+        assert not kwargs['http_server'] and not kwargs['debug']
+        assert events.initialized[0]('edgechromium')
+        assert not events.initialized[0]('mshtml')
+
+    host = SimpleNamespace(create_window=create_window, start=start, settings={})
+    monkeypatch.setattr(launcher, '_screen', lambda: (1024, 768))
+    monkeypatch.setattr('xdao.dpi.enable_dpi_awareness', lambda: True)
+    with pytest.raises(RuntimeError, match='WebView2 Runtime'):
+        launcher._open(host, '')
+    assert {fn.__name__ for fn in exposed} == {'identify', 'set_theme', 'rendered', 'desktop'}
+    assert not host.settings['ALLOW_FILE_URLS'] and not host.settings['ALLOW_DOWNLOADS']
+    assert not host.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER']
+
+
+def test_classic_and_desktop_builds_are_separate():
+    args = ('python', Path('version'), Path('work'), Path('out'))
+    classic = build_zip.pyinstaller_command(*args)
+    desktop = build_zip.pyinstaller_command(*args, desktop=True)
+    assert classic[classic.index('--exclude-module') + 1] == 'webview'
+    assert '--add-data' not in classic
+    assert 'webview.platforms.edgechromium' in desktop
+    assert desktop[desktop.index('--add-data') + 1] == f'{launcher.ASSETS}:xdao/web'
+
+
+def test_incomplete_desktop_package_fails(artifacts_dir):
+    with pytest.raises(SystemExit, match='index.html'):
+        build_zip.verify_desktop_files(artifacts_dir)
+
+
+def test_desktop_notices_follow_the_selected_interpreter(artifacts_dir):
+    license_file = artifacts_dir / 'LICENSE'
+    license_file.write_bytes(b'notice\n')
+    env = dict(python='3.13', pyinstaller='6', python_license=str(license_file),
+               pyinstaller_license=str(license_file), openssl='OpenSSL 3.0.21',
+               desktop={n: ('1', [str(license_file)]) for n in build_zip.DESKTOP_PACKAGES})
+    assert build_zip.copy_third_party_licenses(artifacts_dir, env) == []
+    folder = artifacts_dir / 'THIRD_PARTY_LICENSES'
+    for filename in ['pywebview-LICENSE', 'pythonnet-LICENSE', 'OpenSSL-LICENSE.txt']:
+        assert (folder / filename).stat().st_size
+    data = json.loads((ROOT / 'packaging/licenses/desktop/sources.json').read_text(encoding='utf-8'))
+    for filename, info in data.items():
+        assert build_zip.sha256_file(folder / filename) == info['sha256']
+    env['desktop']['pythonnet'] = ('1', [])
+    with pytest.raises(SystemExit, match='pythonnet'):
+        build_zip.copy_third_party_licenses(artifacts_dir, env)
+
+
+def test_probe_does_not_report_premature_exit_as_success(monkeypatch):
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: SimpleNamespace(poll=lambda: 1, returncode=1))
+    with pytest.raises(RuntimeError, match='退出码 1'):
+        desktop_probe.measure(['fake'], 1)
+
+
+def test_probe_cleans_up_on_timeout(monkeypatch):
+    stopped = []
+    proc = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **k: proc)
+    monkeypatch.setattr(desktop_probe, 'kill_tree', stopped.append)
+    with pytest.raises(RuntimeError, match='WebView2'):
+        desktop_probe.measure(['fake'], 0)
+    assert stopped == [proc]

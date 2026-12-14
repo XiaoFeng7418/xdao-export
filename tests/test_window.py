@@ -24,36 +24,13 @@ from xdao.settings import AppSettings
 
 from tests import make_post
 
-from . import conftest
-from .conftest import ARTIFACTS_ROOT
-
-
-def make_root(timeout: float = 5.0) -> tk.Tk:
-    """建一个根窗口；失败时重试几秒再放弃。
-
-    桌面环境下反复创建和销毁 Tk 根窗口时，偶尔会出现 ``TclError``；重试用于应对该环境波动。
-    无头 CI 没有显示环境，调用方应跳过相关用例。
-    """
-    problem = conftest.display_problem(timeout)
-    if problem is not None:
-        raise tk.TclError(problem)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return tk.Tk()
-        except tk.TclError:  # pragma: no cover - 取决于运行环境
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.2)
+from .conftest import ARTIFACTS_ROOT, make_root
 
 
 @pytest.fixture(scope="module", autouse=True)
 def isolated_settings():
     """把 ``AppSettings.load()`` 换成读隔离配置，绝不碰用户真实的 ``%APPDATA%``。"""
-    try:
-        probe = make_root()
-    except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
-        pytest.skip(f"没有可用的显示环境：{exc}")
+    probe = make_root()
     probe.destroy()
 
     base = ARTIFACTS_ROOT / "window-layout"
@@ -94,10 +71,7 @@ def root_window():
     Windows 偶发创建失败（表现为整组用例被 skip），而窗口重建本身很贵。
     这里改成只建一次、用例之间清空子控件 —— 用例只看布局，不需要干净的事件循环。
     """
-    try:
-        root = make_root()
-    except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
-        pytest.skip(f"没有可用的显示环境：{exc}")
+    root = make_root()
     yield root
     root.destroy()
 
@@ -244,9 +218,8 @@ def test_scroll_area_does_not_show_a_scrollbar_when_it_fits(app: gui.App) -> Non
 def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
     """最小尺寸（1366x768 笔记本也要能用）下按钮区仍然完整可见。
 
-    左栏内容（输入串、抓取范围、导出格式、导出目录、缓存）在 940x680 下确实比
-    可视区高几十像素，所以让它滚动 —— 关键是不能再像以前那样把底部按钮压在
-    缓存那一行上（见 :func:`test_footer_does_not_cover_the_scroll_area`）。
+    低频筛选默认收起后，主流程应在最小尺寸下完整呈现；展开高级选项时则能滚动到
+    全部内容。固定操作栏始终留在视口下方，不遮挡左栏内容。
     """
     app.root.geometry("940x680")
     for _ in range(3):
@@ -258,11 +231,26 @@ def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
     assert bottom <= app.root.winfo_height(), (
         f"最小尺寸下进度条底边 {bottom} 超出了窗口高度 {app.root.winfo_height()}"
     )
-    # 装不下就滚动（而不是把内容裁掉）：滚动区必须覆盖全部内容高度
     canvas = scroll_canvas(app)
-    assert app._scroll_needed is True  # noqa: SLF001
+    assert app._scroll_needed is False  # noqa: SLF001
+    app.toggle_advanced_options()
+    for _ in range(4):
+        app.root.update_idletasks()
+        app.root.update()
+    assert app.range_hint.winfo_ismapped()
+    app.max_pages_var.set("5")
+    hint_bottom = app.range_hint.winfo_rooty() + app.range_hint.winfo_height()
+    canvas_bottom = canvas.winfo_rooty() + canvas.winfo_height()
+    assert hint_bottom <= canvas_bottom, "展开的高级选项必须在最小窗口内可见"
     region = [int(float(part)) for part in str(canvas.cget("scrollregion")).split()]
     assert region[3] >= canvas.winfo_height(), f"滚动区没覆盖全部内容：{region}"
+    canvas.yview_moveto(1)
+    app.root.update_idletasks()
+    assert app.cache_label.winfo_rooty() + app.cache_label.winfo_height() <= canvas_bottom
+    app.toggle_advanced_options()
+    app.root.update_idletasks()
+    assert "已启用 页数" in app._advanced_toggle_var.get()
+    assert not app._scroll_needed
 
 
 def test_footer_does_not_cover_the_scroll_area(app: gui.App) -> None:
@@ -466,6 +454,14 @@ def test_log_widget_is_wired_to_the_log_method(app: gui.App) -> None:
     app.log_text.yview_moveto(0)
     app.log("阅读旧日志时保留滚动位置")
     assert app.log_text.yview()[0] == 0
+    app.log_text.yview_moveto(1)
+    assert app.locate_next_error() is True
+    assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：示例")
+    app.log("导出失败：第二条")
+    assert app.locate_next_error()
+    assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：第二条")
+    assert app.locate_next_error()
+    assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：示例")
 
 
 # ---------------------------------------------------------------- 图片行
@@ -1090,6 +1086,29 @@ def test_open_folder_asks_for_a_directory_first(app: gui.App, monkeypatch) -> No
 # ---------------------------------------------------------------------------
 # 队列轮询：导出进度/日志、挑饼干的两条出口（v0.21.2 补）
 # ---------------------------------------------------------------------------
+
+
+def test_poll_export_yields_to_tk_and_preserves_log_order(app: gui.App, monkeypatch) -> None:
+    from xdao.ui.export import EVENT_BATCH_SIZE
+
+    scheduled = []
+    monkeypatch.setattr(app.root, "after", lambda delay, callback: scheduled.append((delay, callback)))
+    app._exporting = True
+    try:
+        for number in range(EVENT_BATCH_SIZE + 1):
+            app._export_queue.put(("log", f"日志 {number:03d}"))
+        app._poll_export()
+        assert app._export_queue.qsize() == 1
+        delay, resume = scheduled.pop()
+        assert 0 < delay < 50
+        resume()
+        assert app._export_queue.empty()
+        records = app.log_text.get("1.0", "end-1c").splitlines()
+        assert [line[-3:] for line in records if "日志 " in line] == [
+            f"{number:03d}" for number in range(EVENT_BATCH_SIZE + 1)
+        ]
+    finally:
+        app._exporting = False
 
 
 def test_poll_export_shows_progress_and_writes_logs(app: gui.App) -> None:

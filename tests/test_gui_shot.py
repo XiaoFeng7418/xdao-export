@@ -317,9 +317,9 @@ def test_written_png_has_the_right_header_and_ending(artifacts_dir: Path) -> Non
 
 def test_alpha_channel_is_dropped(artifacts_dir: Path) -> None:
     path = artifacts_dir / "shot.png"
-    gui_shot.write_png(path, raw_of(2, 1, b"\x11\x22\x33\xff"), 2, 1)
+    gui_shot.write_png(path, b"\x11\x22\x33\xff\x44\x55\x66\x00", 2, 1)
     _, body = [chunk for chunk in _read_chunks(path.read_bytes()) if chunk[0] == b"IDAT"][0]
-    assert zlib.decompress(body) == b"\x00\x11\x22\x33\x11\x22\x33"
+    assert zlib.decompress(body) == b"\x00\x33\x22\x11\x66\x55\x44"
 
 
 def test_write_png_refuses_a_short_buffer(artifacts_dir: Path) -> None:

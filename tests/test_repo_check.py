@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -256,3 +257,25 @@ def test_a_checksum_that_cannot_be_read_is_not_reported_as_fine(monkeypatch, cap
     assert "读不到" in out
     assert ".sha256 与" not in out
     assert "1 项需要处理" in out
+
+
+def test_local_mode_requires_no_token_or_network(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(repo_check, "gh_token", lambda: pytest.fail("不应请求令牌"))
+    monkeypatch.setattr(repo_check, "request_json", lambda *a: pytest.fail("不应联网"))
+    monkeypatch.setattr(repo_check, "worktree_changes", lambda root: [])
+    monkeypatch.setattr(repo_check, "local_tree", lambda root: {
+        path.relative_to(root).as_posix(): "sha"
+        for path in [*root.glob("*.md"), *(root / "docs" / "releases").glob("*.md")]
+    })
+    assert repo_check.main(["--json"]) == 0
+    findings = json.loads(capsys.readouterr().out)
+    assert all(row["level"] == repo_check.OK for row in findings)
+    assert any("未检查远端" in row["message"] for row in findings)
+
+
+@pytest.mark.parametrize("tree", [{}, {"README.md": "sha"}])
+def test_local_mode_rejects_an_empty_or_incomplete_head(monkeypatch, capsys, tree) -> None:
+    monkeypatch.setattr(repo_check, "local_tree", lambda root: tree)
+    monkeypatch.setattr(repo_check, "worktree_changes", lambda root: [])
+    assert repo_check.main([]) == 1
+    assert repo_check.BAD in capsys.readouterr().out

@@ -5,6 +5,7 @@
 
 用法：
     python tools/gui_shot.py [输出文件] [--width 1060] [--height 760]
+    python tools/gui_shot.py .test-artifacts/tk-light.png --demo=light --width 1320 --height 900
 
 两道护栏（2026-10-02 加）—— 这工具以前会「截出一张纯黑图，还报成功」：
 
@@ -42,6 +43,7 @@ USAGE = """用法：python tools/gui_shot.py [输出文件] [--width N] [--heigh
 
 把主窗口抓成 PNG，用于人工核对界面（纯标准库 GDI 截图）。
 默认 1060x760，默认写到 .test-artifacts/gui-shot.png。
+--demo=light 或 --demo=dark 使用虚构示例，不读取用户配置或执行导出。
 窗口实际尺寸由系统决定，屏幕上放不下时会被夹小，工具会照实报出来。
 """
 
@@ -140,7 +142,10 @@ def write_png(path: Path, raw: bytes, width: int, height: int) -> None:
     rows = []
     for y in range(height):
         row = raw[y * width * 4 : (y + 1) * width * 4]
-        rows.append(b"\x00" + bytes(row[i] for i in range(width * 4) if i % 4 != 3))
+        # GDI 的 BI_RGB 32 位像素是小端 BGRA，PNG 的真彩色行则是 RGB。
+        rgb = bytearray(width * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = row[2::4], row[1::4], row[0::4]
+        rows.append(b"\x00" + rgb)
     body = zlib.compress(b"".join(rows), 6)
 
     def chunk(kind: bytes, data: bytes) -> bytes:
@@ -211,7 +216,7 @@ def grab_until_painted(
         sleep(min(interval, remaining))
 
 
-def build_window(width: int, height: int):
+def build_window(width: int, height: int, *, demo: str | None = None):
     """按请求尺寸建出主窗口（真 Tk）。返回 root，调用方负责 destroy。"""
     import tkinter as tk
 
@@ -219,7 +224,31 @@ def build_window(width: int, height: int):
     from xdao import gui
 
     root = tk.Tk()
-    gui.App(root)  # noqa: F841  —— 构建界面本身就是要截的东西
+    if demo:
+        # 只替换磁盘和后台工作，所有控件、日志与进度都走实际界面代码。
+        class Preview(gui.App):
+            def refresh_cache_info(self):
+                self.cache_info_var.set(r"缓存：3 个串 · 42 张图片 · 8.6 MB · D:\阅读\X岛备份\.cache")
+
+        settings = gui.AppSettings(theme_name=demo, output_dir=r"D:\阅读\X岛备份", ui_font_scale=1.3)
+        app = Preview(root, settings=settings, maintenance=False)
+        app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001\n12345678\nhttps://bog.ac/t/7001234")
+        app.clear_log()
+        for message in (
+            "开始批量导出 3 个串 · HTML（单文件）",
+            "[1/3]  50000001 · 读取本地缓存",
+            "已保存：周末的城市漫步.html",
+            "[2/3]  12345678 · 抓取完成，共 86 楼",
+            "已保存：春天的摄影练习.html",
+            "[3/3]  7001234 · 已内嵌 18 张图片",
+            "已保存：书架上的新朋友.html",
+            "导出完成 · 已保存 3 个串",
+        ):
+            app.log(message)
+        app._present_activity("已完成", "可打开导出目录查看成品。", "ok", 3, 3)
+        app.progress_bar.set_value(3, 3)
+    else:
+        gui.App(root)
     # 位置压在屏幕左上角、别超出可视区，否则截出来的图下半截是桌面
     root.geometry(f"{width}x{height}+40+20")
     return root
@@ -229,6 +258,7 @@ def capture(
     width: int,
     height: int,
     *,
+    demo: str | None = None,
     libs=None,
     timeout: float = PAINT_TIMEOUT,
     interval: float = PAINT_INTERVAL,
@@ -237,7 +267,7 @@ def capture(
 ) -> tuple[bytes, int, int]:
     """开窗口 → 等它画出来 → 抓像素 → 关窗口。"""
     try:
-        root = build_window(width, height)
+        root = build_window(width, height, demo=demo) if demo else build_window(width, height)
     except Exception as exc:  # tkinter.TclError：没有显示环境 / 开不出窗口
         raise ShotError(f"开不了窗口：{exc}") from exc
     try:
@@ -283,7 +313,7 @@ def parse_args(argv: list[str]) -> tuple[Path, int, int] | None:
         if item.startswith("--"):
             name, _, inline = item[2:].partition("=")
             if name not in ("width", "height"):
-                raise ShotError(f"不认识的参数 {item!r}（只有 --width / --height / --help）")
+                raise ShotError(f"不认识的参数 {item!r}（只有 --width / --height / --demo=light|dark / --help）")
             if inline:
                 value = inline
             else:
@@ -307,6 +337,9 @@ def parse_args(argv: list[str]) -> tuple[Path, int, int] | None:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
+        demo = next((arg for arg in argv if arg in ("--demo=light", "--demo=dark")), None)
+        if demo:
+            argv.remove(demo)
         parsed = parse_args(argv)
     except ShotError as exc:
         print(f"× {exc}")
@@ -318,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
 
     output, width, height = parsed
     try:
-        raw, real_width, real_height = capture(width, height)
+        raw, real_width, real_height = capture(width, height, demo=demo.split("=")[1] if demo else None)
         if output.exists() and output.is_dir():
             raise ShotError(f"输出路径是个目录：{output}")
         output.parent.mkdir(parents=True, exist_ok=True)

@@ -81,7 +81,7 @@ for extra in (["--version"], ["--selftest"]):
 
 **3. `version-consistency` 只比版本号（低—中）**
 
-它只检查「tag 名 == `xdao.__version__`」。`docs/RELEASE_NOTES_vX.md` 是否存在、README 的
+它只检查「tag 名 == `xdao.__version__`」。`docs/releases/RELEASE_NOTES_vX.md` 是否存在、README 的
 「最新版 vX」与附件表 zip 名是否一致、`packaging/使用说明.txt` 里有没有该版本号
 —— 这些都由 `tools/build_zip.py:153 check_docs()` 在打包时核，但**打包成功不等于
 Release 正文与附件正确**（发布正文是 `tools/make_release.py` 另外贴的）。

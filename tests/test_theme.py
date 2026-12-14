@@ -24,13 +24,7 @@ from xdao.widgets import Card, draw_round_rect, round_rect_points
 @pytest.fixture(scope="module")
 def window() -> tk.Tk:
     """真根窗口（隐藏、不显示）；没有显示环境时跳过整组样式用例。"""
-    problem = conftest.display_problem()
-    if problem is not None:
-        pytest.skip(f"没有可用的显示环境：{problem}")
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
-        pytest.skip(f"没有可用的显示环境：{exc}")
+    root = conftest.make_root()
     root.withdraw()
     yield root
     root.destroy()
@@ -141,7 +135,7 @@ def test_font_candidates_are_ordered_by_preference() -> None:
     assert "Consolas" in theme.MONO_FONT_CANDIDATES
 
 
-def test_resolve_fonts_without_window_keeps_working() -> None:
+def test_resolve_fonts_without_window_keeps_working(monkeypatch) -> None:
     """没有根窗口时也要能调用（否则打包/无界面环境会崩）。"""
     ui, mono = theme.resolve_fonts(None)
     assert isinstance(ui, str) and ui
@@ -153,6 +147,30 @@ def test_resolve_fonts_without_window_keeps_working() -> None:
             raise RuntimeError("窗口尚未创建")
 
     theme.apply_titlebar(MissingWindow())  # type: ignore[arg-type]
+
+    # 模拟不同代的 DWM。无需桌面，Linux CI 也能验证旧版回退与 Win11 圆角。
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    attributes = {}
+
+    def record(hwnd, key, pointer, size):
+        attributes[key] = pointer._obj.value
+        return int(key == 20)
+
+    api = Mock()
+    api.dwmapi.DwmSetWindowAttribute.side_effect = record
+    monkeypatch.setattr(ctypes, "windll", api, raising=False)
+    version = SimpleNamespace(build=19041)
+    monkeypatch.setattr(theme, "sys", SimpleNamespace(platform="win32", getwindowsversion=lambda: version))
+    theme.apply_titlebar(Mock(), theme.LIGHT)
+    assert attributes == {20: 0, 19: 0}
+    version.build = 22000
+    theme.apply_titlebar(Mock(), theme.DARK)
+    assert attributes[20] == attributes[19] == 1
+    assert attributes[33] == 2
+    assert attributes[35] == theme._colorref(theme.DARK.bg)
 
 
 def test_font_detection_is_cached_after_the_root_is_gone(window: tk.Tk, monkeypatch) -> None:

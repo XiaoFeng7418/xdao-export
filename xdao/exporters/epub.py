@@ -55,18 +55,20 @@ CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
 </container>
 """
 
-STYLE_CSS = """/* 尽量少做样式干预，交给阅读器处理排版。 */
-body { font-family: "Microsoft YaHei", "Noto Sans CJK SC", serif; line-height: 1.6; }
-h1 { font-size: 1.2em; }
-.post-title { font-size: 1.15em; font-weight: bold; }
-.post-meta { font-size: 0.8em; color: #666; margin-bottom: 0.6em; }
-.post-meta span { margin-right: 0.6em; }
-.badge-po { color: #b45309; font-weight: bold; }
-.badge-admin { color: #b91c1c; font-weight: bold; }
+STYLE_CSS = """/* 保留阅读器的底色、前景色和默认字号。 */
+body { font-family: "Noto Serif CJK SC", "Songti SC", serif; line-height: 1.8; }
+h1, .post-title { font-size: 1.25em; line-height: 1.4; font-weight: bold; page-break-after: avoid; }
+.post { max-width: 38em; margin: 0 auto 1.5em; overflow-wrap: break-word; }
+.post-meta { font-size: .85em; line-height: 1.6; margin-bottom: 1em; padding-bottom: .55em;
+  border-bottom: .06em solid currentColor; page-break-after: avoid; }
+.post-meta span { margin-right: .55em; }
+.badge-po, .badge-admin { border: .08em solid currentColor; border-radius: .25em;
+  padding: .05em .35em; font-weight: bold; }
+.badge-admin { border-style: double; }
 .cookie { font-family: Consolas, monospace; }
-.post-body p { margin: 0 0 0.6em; }
-.post-body img { max-width: 100%; height: auto; }
-.post { margin-bottom: 1.2em; }
+.post-body p { margin: 0 0 .8em; orphans: 2; widows: 2; }
+.post-body blockquote { margin: .8em 0; padding-left: 1em; border-left: .2em solid currentColor; }
+.post-body img { display: block; max-width: 100%; height: auto; margin: 1em auto; page-break-inside: avoid; }
 """
 
 
@@ -82,9 +84,7 @@ def _font_size(value, fallback=None):
 def _style_css(font_size) -> str:
     """按字号生成样式表。
 
-    没设字号时原样返回 :data:`STYLE_CSS` —— 老配置升级上来，EPUB 内部的
-    ``style.css`` 与 v0.15.0 之前逐字节一致（用例钉着这一点）；设了就只在
-    body 规则里多一条 ``font-size``，其余样式交给阅读器。
+    没设字号时交给阅读器控制，设了就只在 body 规则里增加字号。
     """
     if font_size is None:
         return STYLE_CSS

@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -250,6 +251,19 @@ def _tk_module():
 _DISPLAY_PROBE: dict[str, str | None] = {}
 
 
+def _create_tk_root(timeout: float):
+    """Windows 反复建窗时偶尔读不到 Tk 脚本，只重试 Tk 初始化。"""
+    tkinter = _tk_module()
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return tkinter.Tk()
+        except tkinter.TclError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
 def display_problem(timeout: float = 5.0) -> str | None:
     """探一次有没有可用的显示环境；能建窗口返回 None，否则返回失败原因。
 
@@ -258,31 +272,31 @@ def display_problem(timeout: float = 5.0) -> str | None:
     ``tests/test_gui_entry.py`` 有 110 条 setup 各 5.04 秒（CI 的 ubuntu 矩阵
     12 分钟里 9 分钟是这个空转）。探一次、全班秒跳，行为与跳过理由都不变。
 
-    注意：确认「能建」时不缓存结论，各模块该重试还是重试 —— 真桌面上
-    ``Tk()`` 偶发抖动是已验证过的，那种情况重试就能过。
+    缓存的是显示环境探测结果。每次真正建窗仍需处理 Tk 初始化的短暂失败。
     """
     if "reason" in _DISPLAY_PROBE:
         return _DISPLAY_PROBE["reason"]
-    import time
-
     tkinter = _tk_module()
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            root = tkinter.Tk()
-        except tkinter.TclError as exc:  # pragma: no cover - 取决于运行环境
-            if time.monotonic() >= deadline:
-                _DISPLAY_PROBE["reason"] = str(exc)
-                return _DISPLAY_PROBE["reason"]
-            time.sleep(0.2)
-            continue
+    try:
+        root = _create_tk_root(timeout)
+    except tkinter.TclError as exc:
+        _DISPLAY_PROBE["reason"] = str(exc)
+    else:
         try:
             root.withdraw()
             root.destroy()
         except tkinter.TclError:  # pragma: no cover - 已经没了
             pass
         _DISPLAY_PROBE["reason"] = None
-        return None
+    return _DISPLAY_PROBE["reason"]
+
+
+def make_root(timeout: float = 5.0):
+    """无显示环境时整组跳过。探测成功后，建窗持续失败必须报错。"""
+    problem = display_problem(timeout)
+    if problem is not None:
+        pytest.skip(f"没有可用的显示环境：{problem}")
+    return _create_tk_root(timeout)
 
 
 def _tk_objects() -> list:
@@ -338,6 +352,8 @@ def _silence_tk_variables() -> None:
     def _quiet_del(self) -> None:  # pragma: no cover - 只在退出时可能被调到
         return None
 
+    if "tkinter" not in sys.modules:
+        return
     try:
         _tk_module().Variable.__del__ = _quiet_del
     except Exception:  # pragma: no cover - 这机器上没有 tkinter
@@ -412,7 +428,8 @@ def _settle_threads_before_interpreter_shutdown():
     兜底 —— 这样解释器收尾时既没有 Tcl 调用，也没有 stderr 竞争。
     """
     yield
-    destroyed = _destroy_leftover_tk()
+    # CLI-only environments may have no Tcl/Tk. Only clean up a loaded module.
+    destroyed = _destroy_leftover_tk() if "tkinter" in sys.modules else 0
 
     for _ in range(3):
         alive = [

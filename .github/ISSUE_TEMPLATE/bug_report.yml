@@ -1,13 +1,13 @@
-name: 报一个问题
-description: 程序崩了、导出不对劲、界面显示不对——用这张表单说清楚
+name: Bug 反馈
+description: 报告启动、导出、阅读器或界面问题
 title: "[问题] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        谢谢反馈。这类工具的问题九成与**本机环境**和**具体那一次操作**有关，
-        下面几栏填得越具体，越容易一次定位。
+        公开反馈请使用演示数据。截图和日志请先遮盖账号、饼干、串号、本机路径与私人内容。
+        涉及隐私或安全的问题请先阅读 [安全反馈](https://github.com/XiaoFeng7418/xdao-export/security/policy)。
 
         填之前请先看一眼 [使用与排错指南](https://github.com/XiaoFeng7418/xdao-export/blob/master/docs/USAGE.md)
         与包里的 `使用说明.txt`，常见问题（登录、导出目录写不进去、PDF 渲染）那里都有说明。
@@ -17,7 +17,7 @@ body:
     attributes:
       label: 程序版本
       description: 窗口标题栏、`使用说明.txt` 首行，或命令行 `python main.py --version` 都能看到
-      placeholder: 例如 0.22.0
+      placeholder: 例如 0.24.2，源码版请附短提交号
     validations:
       required: true
 
@@ -40,6 +40,13 @@ body:
       placeholder: 例如 Windows 11 23H2 / 缩放 150%
     validations:
       required: true
+
+  - type: input
+    id: context
+    attributes:
+      label: 导出格式与显示环境（可选）
+      description: 导出问题请注明格式、图片模式及打开成品的软件。显示问题请注明窗口尺寸、主题与界面字号。
+      placeholder: HTML，内嵌图片，深色，默认字号
 
   - type: textarea
     id: what
@@ -67,8 +74,7 @@ body:
     attributes:
       label: 日志
       description: |
-        程序目录下的 `xdao-export.log` 最有用（一路记着抓取与导出的每一步）。
-        导出目录里如果有 `导出报告-*.txt`，也一并贴上。
+        只贴与问题有关的几行 `xdao-export.log` 或 `导出报告-*.txt`。
         **贴之前请把串号、饼干（userhash）、本机路径删掉或改成占位符。**
       render: text
     validations:
@@ -80,7 +86,7 @@ body:
       label: 诊断脚本的输出（可选）
       description: |
         包里有 `诊断写入-双击运行.cmd`，双击跑完会留下一个结果文件；
-        「导出目录写不进去」类的问题请把它贴上来。
+        如涉及目录写入失败，请仅摘录脱敏后的错误信息。
       render: text
     validations:
       required: false

@@ -734,13 +734,27 @@ def test_apply_config_takes_timeout_retries_and_proxy(monkeypatch) -> None:
 
 
 def test_apply_config_keeps_the_same_opener_when_nothing_changed(monkeypatch) -> None:
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    settings = _NullSettings(timeout=20, retries=2, throttle=0.08, proxy="")
     client = XdaoClient()
     opener = client._opener
-
-    client.apply_config(_NullSettings(timeout=20, retries=2, throttle=0.08, proxy=""))
-
+    client.apply_config(settings)
     assert client._opener is opener
+
+    # 设置仍留空时，实际环境代理发生变化才需要重建。
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example.invalid:8080")
+    client.apply_config(settings)
+    assert client.proxy == "http://proxy.example.invalid:8080"
+    assert client._opener is not opener
+    proxied = client._opener
+    client.apply_config(settings)
+    assert client._opener is proxied
+
+    monkeypatch.delenv("HTTP_PROXY")
+    client.apply_config(settings)
+    assert client.proxy == ""
+    assert client._opener is not proxied
 
 
 def test_request_retries_a_429_and_then_succeeds(monkeypatch) -> None:

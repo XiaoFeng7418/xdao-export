@@ -1,0 +1,111 @@
+"""按发言者筛选的选择窗口。"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+
+from .. import theme
+from ..widgets import Card
+
+
+class CookiePicker(tk.Toplevel):
+    """从当前串第一页里挑选要筛选的饼干。"""
+
+    def __init__(
+        self,
+        master: tk.Tk,
+        counter: dict[str, int],
+        po_hash: str,
+        target_var: tk.StringVar,
+    ) -> None:
+        from .. import gui
+
+        super().__init__(master)
+        gui._set_dialog_appearance(self)
+        self.target_var = target_var
+        self.title("挑选饼干")
+        self.geometry(f"{theme.gap(110)}x{theme.gap(110)}")
+        self.minsize(theme.gap(95), theme.gap(90))
+        self.transient(master)
+        self.grab_set()
+
+        outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
+        outer.pack(fill="both", expand=True)
+
+        ttk.Label(outer, text="第一页出现的饼干", style="Section.TLabel").pack(
+            anchor="w", pady=(0, theme.gap(2))
+        )
+        card = Card(outer, padding=theme.gap(3), stretch=True)
+        card.pack(fill="both", expand=True)
+        ttk.Label(
+            card.body,
+            text="勾选后点「应用」，多个饼干会以空格分隔写入筛选框。",
+            style="CardMuted.TLabel",
+            justify="left",
+        ).pack(anchor="w")
+
+        buttons = ttk.Frame(card.body, style="Card.TFrame")
+        buttons.pack(side="bottom", fill="x", pady=(theme.gap(2.5), 0))
+        list_frame = ttk.Frame(card.body, style="Card.TFrame")
+        list_frame.pack(fill="both", expand=True, pady=(theme.gap(2), 0))
+        canvas = tk.Canvas(
+            list_frame,
+            bg=gui._PAL.surface,
+            highlightthickness=1,
+            highlightbackground=gui._PAL.border,
+            highlightcolor=gui._PAL.accent,
+        )
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=gui._PAL.surface)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width - 2))
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        existing = set(target_var.get().replace(",", " ").split())
+        self.vars: dict[str, tk.BooleanVar] = {}
+        for cookie, count in sorted(counter.items(), key=lambda kv: -kv[1]):
+            label = f"{cookie}（{count} 楼）"
+            if cookie == po_hash:
+                label += "  ← PO"
+            var = tk.BooleanVar(value=cookie in existing)
+            tk.Checkbutton(
+                inner,
+                text=label,
+                variable=var,
+                bg=gui._PAL.surface,
+                activebackground=gui._PAL.surface_hover,
+                fg=gui._PAL.text,
+                activeforeground=gui._PAL.text,
+                selectcolor=gui._PAL.accent_soft,
+                highlightthickness=1,
+                highlightbackground=gui._PAL.surface,
+                highlightcolor=gui._PAL.accent,
+                bd=0,
+                anchor="w",
+                font=gui.SMALL_FONT,
+            ).pack(anchor="w", padx=theme.gap(2), pady=theme.gap(0.5), fill="x")
+            self.vars[cookie] = var
+
+        cancel = ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy)
+        apply = ttk.Button(buttons, text="应用", command=self._apply)
+        select_all = ttk.Button(
+            buttons, text="全选", style="Secondary.TButton", command=lambda: self._set_all(True)
+        )
+        clear = ttk.Button(
+            buttons, text="全不选", style="Secondary.TButton", command=lambda: self._set_all(False)
+        )
+        gui.fold_buttons_when_narrow(buttons, [select_all, clear], [cancel, apply])
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _set_all(self, value: bool) -> None:
+        for var in self.vars.values():
+            var.set(value)
+
+    def _apply(self) -> None:
+        chosen = [cookie for cookie, var in self.vars.items() if var.get()]
+        self.target_var.set(" ".join(chosen))
+        self.destroy()

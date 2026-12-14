@@ -1,0 +1,246 @@
+"""Exercise desktop tasks offline without a renderer or a real user profile."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from xdao.cache import CachedThread, ThreadMeta
+from xdao.client import Post
+from xdao.desktop import options, tasks
+from xdao.desktop.service import Service, Task
+from xdao.settings import AppSettings
+from xdao.sites import ThreadPage
+from xdao.watcher import WatchResult
+
+
+@pytest.fixture
+def desktop(artifacts_dir):
+    config = AppSettings(output_dir=str(artifacts_dir), _path=artifacts_dir / 'config.json')
+    return Service(config, lambda action: None)
+
+
+def result(service, action, **data):
+    reply = service.command(action, data)
+    assert 'error' not in reply, reply
+    return reply['result']
+
+
+def join(service):
+    service.worker.join(5)
+    assert not service.worker.is_alive()
+    return result(service, 'poll')
+
+
+def posts():
+    return [Post(1000, 'Alpha', '', '', '正文<br>正文', '', '', '', 0, is_po=True),
+            Post(1001, 'Beta', '', '', '另一条回复', '', '', '', 0)]
+
+
+def fetched(_self, entry, **kwargs):
+    return CachedThread(ThreadMeta(int(entry), '标题' + entry, 'Alpha', 1), posts())
+
+
+def test_init_and_logs_only_expose_public_fields(desktop):
+    desktop.settings.userhash = 'private-value'
+    desktop.settings.proxy = 'private-address'
+    desktop.settings.extra = {'private-field': True}
+    data = result(desktop, 'init')
+    assert data['settings']['signed_in']
+    assert 'private' not in json.dumps(data)
+    task = Task('preview', desktop.settings)
+    for _ in range(510):
+        task.log('private-value private-address' + 'a' * 2000)
+    assert len(task.snapshot()['events']) == 500
+    events = task.snapshot(509)['events']
+    assert len(events) == 1 and 'private' not in events[0][3] and len(events[0][3]) == 1024
+
+
+def test_appearance_and_preferences_preserve_unknown_fields(desktop):
+    desktop.settings.extra = {'existing': 41}
+    desktop.settings.userhash = 'local-only'
+    result(desktop, 'preferences', options={'pdf_paper': 'a4', 'page_workers': 1}, mode='dark')
+    assert result(desktop, 'init')['settings']['appearance'] == 'dark'
+    result(desktop, 'theme', mode='system')
+    assert result(desktop, 'init')['settings']['appearance'] == 'system'
+    disk = json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))
+    assert disk['extra']['existing'] == 41 and disk['userhash'] == 'local-only'
+    assert disk['theme'] == 'dark' and disk['pdf_paper'] == 'a4' and disk['page_workers'] == 1
+
+
+@pytest.mark.parametrize('field,value', [
+    ('proxy', 'unknown'), ('extra', {}), ('userhash', ''), ('output_dir', 'elsewhere'),
+    ('page_workers', True), ('page_workers', 7), ('timeout', float('nan')),
+    ('pdf_scale', '4'), ('pdf_page_ranges', 'abc'), ('pdf_background', 'false'),
+])
+def test_invalid_settings_do_not_write_anything(desktop, field, value):
+    assert 'error' in desktop.command('preferences', {'options': {field: value}, 'mode': 'light'})
+    assert not desktop.settings.config_path.exists()
+
+
+@pytest.mark.parametrize('text', ['0', '²', 'bad', 'https://example.org/t/12345', '1' * 2049, {}, None])
+def test_bad_lists_do_not_create_workers(desktop, text):
+    assert 'error' in desktop.command('export', dict(text=text, options={}))
+    assert desktop.task is None
+
+
+def test_preview_one_page_respects_scope_and_does_not_write(desktop, monkeypatch):
+    calls = []
+
+    def fetch(client, number, page):
+        calls.append((number, page))
+        return ThreadPage(number, '标题', 'Alpha', 1, 2, posts()).to_payload()
+
+    adapter = SimpleNamespace(fetch_page=fetch, raise_for_error=lambda *a: None)
+    monkeypatch.setattr(tasks, 'get_site_adapter', lambda site: adapter)
+    result(desktop, 'preview', text='1000\n1001', options={'scope': 'po'})
+    state = join(desktop)
+    assert calls == [(1000, 1)]
+    assert len(state['preview']['posts']) == 1
+    assert state['preview']['posts'][0]['text'] == '正文\n正文'
+    assert not list(desktop.directory.iterdir())
+
+
+def test_preview_caps_data_and_filters_author_without_renumbering(desktop, monkeypatch):
+    many = posts() * 50
+    many[1].content = '字' * 20000
+    page = ThreadPage(1000, '标题', 'Alpha', 100, 4, many)
+    adapter = SimpleNamespace(fetch_page=lambda *a: page.to_payload(), raise_for_error=lambda *a: None)
+    monkeypatch.setattr(tasks, 'get_site_adapter', lambda site: adapter)
+    result(desktop, 'preview', text='https://bog.ac/t/1000', options={'include_hashes': 'Beta'})
+    data = join(desktop)['preview']
+    assert data['site'] == 'bog' and len(data['posts']) == 30
+    assert data['posts'][0]['floor'] == 2 and len(data['posts'][0]['text']) == 4001
+
+
+@pytest.mark.parametrize(('fmt', 'extension'), [('html', 'html'), ('txt', 'txt'), ('markdown', 'md'), ('epub', 'epub')])
+def test_real_offline_export_and_inclusive_cutoff(desktop, monkeypatch, fmt, extension):
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    result(desktop, 'export', text='1000\n1000\n1001\n1002', options={
+        'format_key': fmt, 'until_thread_id': '1001', 'filename_template': '{id}', 'image_mode': 'drop',
+    })
+    state = join(desktop)
+    assert state['done'] == state['total'] == 2, state
+    assert {p.stem for p in desktop.directory.glob('*.' + extension)} == {'1000', '1001'}, state
+
+
+def test_merged_export_report_and_worker_fallback(desktop, monkeypatch):
+    def partial(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.retry_note = '达到页数上限'
+        fetcher.page_workers = 1
+        assert kwargs['max_pages'] == 2
+        return item
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'html', 'merge_export': True, 'max_pages': 2})
+    state = join(desktop)
+    assert '不完整' in state['message'] and state['workers'] == 1, state
+    assert len(list(desktop.directory.glob('*.html'))) == 1
+    assert len(list(desktop.directory.glob('*.txt'))) == 1
+    assert json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))['page_workers'] == 1
+
+
+def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
+    def fail_first(fetcher, entry, **kwargs):
+        if entry == '1000':
+            raise OSError('unavailable')
+        return fetched(fetcher, entry)
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fail_first)
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'txt'})
+    state = join(desktop)
+    assert '成功 1 个串，失败 1 个' in state['message']
+    assert any(level == 'error' for _, _, level, _ in state['events'])
+
+
+def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def delayed(settings, entries, directory, pinned, task):
+        started.set()
+        release.wait(4)
+
+    monkeypatch.setattr(tasks, 'export', delayed)
+    result(desktop, 'export', text='1000', options={})
+    assert started.wait(3)
+    try:
+        result(desktop, 'cancel')
+        for action in ('watch', 'export', 'folder', 'add', 'classic'):
+            assert '等待' in desktop.command(action, {})['error']
+    finally:
+        release.set()
+    assert join(desktop)['cancelled']
+    assert not desktop.busy
+
+
+def test_pickers_use_native_choices_and_preserve_folder(desktop):
+    path = desktop.directory / 'list.txt'
+    path.write_text('1000\n1000\n# sample\n1001', encoding='utf-8-sig')
+    desktop.choose = lambda action: path if action == 'import' else path.parent
+    assert result(desktop, 'import') == '1000\n1001'
+    assert str(result(desktop, 'cacheFolder')) == str(path.parent) and not desktop.pinned
+    assert result(desktop, 'folder') == str(path.parent) and desktop.pinned
+    opened = []
+    desktop.open_folder = opened.append
+    result(desktop, 'open', path='ignored')
+    assert opened == [str(path.parent.resolve())]
+
+
+def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
+    path = desktop.directory / 'watch.json'
+    desktop.choose = lambda action: path
+    for _ in range(2):
+        state = result(desktop, 'add', text='1000\nhttps://bog.ac/t/1000', options={'format_key': 'txt'})
+        assert len(state['targets']) == 2
+    assert result(desktop, 'init')['settings']['appearance'] == 'system'
+    result(desktop, 'saveWatch')
+    result(desktop, 'remove', index=0)
+    assert len(result(desktop, 'loadWatch')['targets']) == 2
+    calls = []
+
+    def once(client, target, output, **kwargs):
+        calls.append((target.resolved_site, target.format_key, kwargs['verify_cached']))
+        return WatchResult(target=target)
+
+    monkeypatch.setattr(tasks.watcher, 'check_once', once)
+    result(desktop, 'once', options={'verify_cached': True, 'notify': False})
+    assert join(desktop)['done'] == 2
+    assert sorted(calls) == [('bog', 'txt', True), ('xdao', 'txt', True)]
+
+
+def test_monitor_stops_and_respects_interval(desktop, monkeypatch):
+    active = threading.Event()
+
+    def watch(client, targets, output, interval, stop_event, **kwargs):
+        assert interval == 18 and len(targets) == 1
+        active.set()
+        stop_event.wait(3)
+
+    monkeypatch.setattr(tasks.watcher, 'watch_forever', watch)
+    result(desktop, 'add', text='1000', options={'image_mode': 'folder'})
+    assert desktop._targets()[0].image_mode == 'folder'
+    result(desktop, 'watch', options={'watch_interval': 18, 'notify': False})
+    assert active.wait(2)
+    result(desktop, 'cancel')
+    assert join(desktop)['message'] == '已停止监控'
+
+
+def test_unknown_commands_and_invalid_selections_are_rejected(desktop):
+    assert 'error' in desktop.command('unknown', {})
+    assert 'error' in desktop.command('remove', {'index': -1})
+    assert 'error' in desktop.command('once', {'options': {}})
+    assert 'error' in desktop.command('poll', {'after': -1})
+    assert 'error' in desktop.command('export', {'options': {'format_key': 'pdf', 'image_mode': 'folder'}, 'text': '1000'})
+    assert options.parse_entries('1000\n1000\nhttps://bog.ac/t/1000') == ['1000', 'https://bog.ac/t/1000']
+
+
+def test_bad_preferences_cannot_replace_an_existing_file(desktop):
+    old = desktop.settings
+    old._path = Path(old.output_dir)
+    assert 'error' in desktop.command('theme', {'mode': 'dark'})
+    assert desktop.settings is old and old.theme_name == 'light'

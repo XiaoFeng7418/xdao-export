@@ -215,9 +215,10 @@ class XdaoClient:
         self._throttle_interval = max(
             0.0, float(getattr(settings, "throttle", self._throttle_interval) or 0.0)
         )
-        proxy = (getattr(settings, "proxy", "") or "").strip()
+        # 留空时与初始化一样先解析环境代理，用实际生效的值判断连接是否需要重建。
+        proxy = (getattr(settings, "proxy", "") or "").strip() or self._proxy_from_env()
         if proxy != (self.proxy or ""):
-            self.proxy = proxy or self._proxy_from_env()
+            self.proxy = proxy
             handlers: list[urllib.request.BaseHandler] = []
             if self.proxy:
                 handlers.append(

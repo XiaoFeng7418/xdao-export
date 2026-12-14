@@ -18,7 +18,9 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
+from .dwm import _colorref as _colorref, style_frame
 from .theme_rules import (
     FONT_SCALE_CHOICES,
     FONT_SCALE_MAX,
@@ -73,60 +75,68 @@ class Palette:
     shadow: str  # 卡片投影
 
 
+#: 两套配色按 Windows 11 的「窗口底 → 卡片 → 输入区」三层来分：
+#:
+#: - 浅色：窗口底是带一点冷调的浅灰，卡片纯白，输入区比卡片再沉一档；
+#:   1px 描边很淡，只负责分区，悬停 / 可点的控件边界用 ``border_strong``（对白底 ≥ 3:1）。
+#: - 深色：深灰分层而不是死黑；正文用 #e8eaed 而不是纯白，长时间看日志不刺眼；
+#:   输入区比卡片更深（凹陷感），描边是低对比的灰，不出现发亮的白线。
+#: - 主色沿用 Windows 11 默认强调蓝（浅色 #005fb8）；深色的主色、语义色都提亮到能在
+#:   深底上读清。所有正文 / 语义色对三层底色的对比度都 ≥ 4.5（tests/test_theme.py 核对）。
 LIGHT = Palette(
     name="light",
-    bg="#eff1f4",
+    bg="#f3f4f6",
     surface="#ffffff",
-    surface_sunken="#f5f7fa",
-    surface_hover="#e9edf3",
-    border="#dce2ea",
-    border_strong="#a2afc1",
-    text="#192333",
-    muted="#475569",
-    faint="#58687d",
-    accent="#245bc4",
-    accent_hover="#1d4dac",
-    accent_active="#153e95",
-    accent_soft="#e6efff",
+    surface_sunken="#f7f8fa",
+    surface_hover="#eef0f3",
+    border="#e1e4e9",
+    border_strong="#818b99",
+    text="#1b1f24",
+    muted="#4a5361",
+    faint="#5b6676",
+    accent="#005fb8",
+    accent_hover="#1a6fc0",
+    accent_active="#004c99",
+    accent_soft="#e3effb",
     on_accent="#ffffff",
-    ok="#12653f",
-    ok_soft="#e3f3eb",
-    warn="#895300",
-    warn_soft="#fff0d5",
-    danger="#ac2940",
-    danger_soft="#fae8ec",
-    disabled_surface="#e6e9ee",
-    disabled_text="#737e8e",
-    track="#e2e7ee",
-    shadow="#d7dce4",
+    ok="#0f7a3c",
+    ok_soft="#dff3e6",
+    warn="#8a5300",
+    warn_soft="#fff3d1",
+    danger="#c42b1c",
+    danger_soft="#fde7e9",
+    disabled_surface="#eceef1",
+    disabled_text="#8c939d",
+    track="#e2e5ea",
+    shadow="#d9dde3",
 )
 
 DARK = Palette(
     name="dark",
-    bg="#1c1e23",
-    surface="#252830",
-    surface_sunken="#1e2229",
-    surface_hover="#313641",
-    border="#373c47",
-    border_strong="#616d81",
-    text="#f2f4f8",
-    muted="#bac3cf",
-    faint="#9aa6b8",
+    bg="#1e2024",
+    surface="#282b30",
+    surface_sunken="#1a1c20",
+    surface_hover="#33373d",
+    border="#383c43",
+    border_strong="#737b87",
+    text="#e8eaed",
+    muted="#b3b9c2",
+    faint="#969da8",
     accent="#9bbcff",
-    accent_hover="#b5cdff",
-    accent_active="#80a9fc",
-    accent_soft="#293d62",
-    on_accent="#121a2a",
-    ok="#73d6a6",
-    ok_soft="#203c32",
-    warn="#f3c06c",
-    warn_soft="#483920",
-    danger="#ff9bac",
-    danger_soft="#482c36",
-    disabled_surface="#30343d",
-    disabled_text="#8691a1",
-    track="#393f4a",
-    shadow="#181a1e",
+    accent_hover="#b4ceff",
+    accent_active="#84aaf7",
+    accent_soft="#263550",
+    on_accent="#0f1a2e",
+    ok="#6fcf97",
+    ok_soft="#1d3a2b",
+    warn="#f0c066",
+    warn_soft="#43361d",
+    danger="#ff9aa6",
+    danger_soft="#472a31",
+    disabled_surface="#2d3035",
+    disabled_text="#7f8792",
+    track="#363a41",
+    shadow="#141518",
 )
 
 PALETTES = {LIGHT.name: LIGHT, DARK.name: DARK}
@@ -240,8 +250,12 @@ def resolve_fonts(root: tk.Misc | None = None) -> tuple[str, str]:
 
 
 # 字号（点）。正文 10 是 Windows 上最舒服的默认值。
-SIZE_TITLE = 21
-SIZE_METRIC = 17
+#
+# 梯度按「一屏里一眼分得出四层」来定：窗口标题 18 粗 → 对话框标题 12 粗 →
+# 卡片 / 区域标题 11 粗 → 正文 10 → 辅助说明与日志 9。进度百分比单独一档 20 粗，
+# 右栏扫一眼就能读到数字。标题从 21 收到 18：顶栏矮下来，左栏多出可视高度。
+SIZE_TITLE = 18
+SIZE_METRIC = 20
 SIZE_HEADING = 12
 SIZE_SUBHEAD = 11
 SIZE_BODY = 10
@@ -337,9 +351,10 @@ def mono(size: int = SIZE_SMALL, *, bold: bool = False) -> tuple:
 # ---------------------------------------------------------------- 间距与圆角
 
 #: 一档间距 = 4px，取用时统一用 ``gap(n)``，不要直接写像素。
+#: 圆角按 Windows 11：卡片 / 浮层 8px，输入框一类的控件 4px。
 GAP_UNIT = 4
-RADIUS = 10
-RADIUS_SMALL = 6
+RADIUS = 8
+RADIUS_SMALL = 4
 
 #: 主窗口左栏（输入串/导出目录）的固定宽度。
 #:
@@ -370,6 +385,25 @@ def gap(steps: float = 1) -> int:
     高分屏上跟着系统缩放一起放大，否则 150% 时控件会挤在一起。
     """
     return int(round(GAP_UNIT * steps * DPI_SCALE))
+
+
+def indicator_size() -> int:
+    """复选 / 单选指示器的边长：16px 起（Windows 11 的同类控件是 16～20px），跟着缩放走。"""
+    return max(12, gap(4))
+
+
+def mix(color: str, other: str, amount: float) -> str:
+    """把 ``color`` 往 ``other`` 混 ``amount``（0～1），返回 ``#rrggbb``。
+
+    按钮的悬停 / 按下要「比底色再深（浅色）或再亮（深色）一档」：往正文色混一点
+    就同时满足两套配色，不用为每个状态各加一个调色板字段。
+    """
+    amount = min(max(float(amount), 0.0), 1.0)
+    first = [int(color[index:index + 2], 16) for index in (1, 3, 5)]
+    second = [int(other[index:index + 2], 16) for index in (1, 3, 5)]
+    return "#" + "".join(
+        f"{round(a + (b - a) * amount):02x}" for a, b in zip(first, second, strict=True)
+    )
 
 
 # ---------------------------------------------------------------- ttk 样式
@@ -403,6 +437,7 @@ STYLE_NAMES = (
     "TButton",
     "Secondary.TButton",
     "Ghost.TButton",
+    "Card.Ghost.TButton",
     "Danger.TButton",
     "TEntry",
     "TCombobox",
@@ -421,6 +456,8 @@ STYLE_NAMES = (
     "Horizontal.TProgressbar",
     "Vertical.TScrollbar",
     "Horizontal.TScrollbar",
+    "Card.Vertical.TScrollbar",
+    "Card.Horizontal.TScrollbar",
 )
 
 
@@ -445,9 +482,18 @@ def color_map(old: Palette, new: Palette) -> dict[str, str]:
 
 
 def apply_titlebar(window: tk.Misc, pal: Palette | None = None) -> None:
-    """在支持的 Windows 上给 Tk 的原生窗口框架同步主题。"""
+    """在支持的 Windows 上让系统标题栏跟着界面配色走。
+
+    - Windows 10 2004 起：深色配色时把标题栏切成深色（属性 20；更早的 1809～1909 用 19）；
+    - Windows 11 起：再把标题栏底色、标题文字与 1px 窗口边框设成窗口底色，
+      标题栏和内容区连成一片（Windows 10 不认这几项，调用会返回错误码，忽略即可）；
+    - 换完属性要求系统重画一次非客户区，否则运行中切换配色时标题栏要等到下次激活才变。
+
+    任何一步失败都静默放过：这是装饰性能力，不能挡住开窗，也不能影响测试替身。
+    """
     if sys.platform != "win32" or tk is None:
         return
+    pal = pal or PALETTE
     try:
         import ctypes
         from ctypes import wintypes
@@ -457,21 +503,20 @@ def apply_titlebar(window: tk.Misc, pal: Palette | None = None) -> None:
         get_ancestor.argtypes = (wintypes.HWND, wintypes.UINT)
         get_ancestor.restype = wintypes.HWND
         hwnd = get_ancestor(window.winfo_id(), 2)
-        if hwnd:
-            set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
-            set_attribute.argtypes = (
-                wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
-            )
-            set_attribute.restype = ctypes.c_long
-            # DWMWA_USE_IMMERSIVE_DARK_MODE。旧系统不支持时保留原生外观。
-            dark = wintypes.BOOL((pal or PALETTE).name == "dark")
-            set_attribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        if not hwnd:
+            return
+        style_frame(hwnd, sys.getwindowsversion().build, is_dark=pal.name == "dark",
+                    bg=pal.bg, text=pal.text, border=pal.border)
     except Exception:  # noqa: BLE001 —— 装饰性能力失败不能挡住开窗或测试替身
         pass
 
 
 def _style_combobox_lists(root: tk.Misc, pal: Palette) -> None:
-    """新候选列表读选项库，已经打开过的列表换肤时也同步。"""
+    """新候选列表读选项库，已经打开过的列表换肤时也同步。
+
+    候选列表是原生 ``Listbox``：底色、文字、选中色之外，字体也要跟界面同一套
+    （不设的话列表用 Tk 默认字体，与输入框里的字不是一个字号）。
+    """
     options = {
         "background": ("background", pal.surface),
         "foreground": ("foreground", pal.text),
@@ -480,6 +525,8 @@ def _style_combobox_lists(root: tk.Misc, pal: Palette) -> None:
         "borderWidth": ("borderwidth", 0),
         "highlightThickness": ("highlightthickness", 0),
         "selectBorderWidth": ("selectborderwidth", 0),
+        "activeStyle": ("activestyle", "none"),
+        "font": ("font", font(SIZE_BODY)),
     }
     try:
         for pattern, (_, value) in options.items():
@@ -572,7 +619,7 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
     style.configure("Title.TLabel", background=pal.bg, foreground=pal.text, font=font(SIZE_TITLE, bold=True))
     style.configure("Subtitle.TLabel", background=pal.bg, foreground=pal.muted, font=font(SIZE_SMALL))
     style.configure(
-        "Section.TLabel", background=pal.bg, foreground=pal.text, font=font(SIZE_SUBHEAD, bold=True)
+        "Section.TLabel", background=pal.bg, foreground=pal.text, font=font(SIZE_HEADING, bold=True)
     )
     style.configure("Muted.TLabel", background=pal.bg, foreground=pal.muted, font=font(SIZE_SMALL))
     style.configure("Faint.TLabel", background=pal.bg, foreground=pal.faint, font=font(SIZE_SMALL))
@@ -619,13 +666,13 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
     style.configure(
         "TCombobox",
         fieldbackground=pal.surface_sunken,
-        background=pal.surface_hover,
+        background=pal.surface_sunken,
         foreground=pal.text,
         arrowcolor=pal.muted,
         bordercolor=pal.border,
         lightcolor=pal.border,
         darkcolor=pal.border,
-        padding=gap(1),
+        padding=(gap(1.5), gap(1)),
     )
     style.map(
         "TCombobox",
@@ -633,9 +680,20 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
         lightcolor=field_border,
         darkcolor=field_border,
         fieldbackground=field_colors,
-        background=[("disabled", pal.disabled_surface), ("pressed", pal.accent_soft)],
+        # 箭头那一格与输入区同底，不再是一块突兀的灰方块；悬停与按下各有一档反馈。
+        background=[
+            ("disabled", pal.disabled_surface),
+            ("pressed", pal.accent_soft),
+            ("active", pal.surface_hover),
+        ],
         foreground=[("disabled", pal.disabled_text)],
-        arrowcolor=[("disabled", pal.disabled_text), ("active", pal.accent)],
+        arrowcolor=[("disabled", pal.disabled_text), ("pressed", pal.accent), ("active", pal.accent)],
+        # 只读下拉框拿到焦点时不再把整段文字涂成主色块：焦点由描边表示，文字保持可读。
+        selectbackground=[
+            ("readonly", "active", pal.surface_hover),
+            ("readonly", pal.surface_sunken),
+        ],
+        selectforeground=[("readonly", pal.text)],
     )
     style.configure(
         "ComboboxPopdownFrame", background=pal.surface, bordercolor=pal.border_strong,
@@ -657,7 +715,7 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
             focusthickness=1,
             font=font(SIZE_BODY),
             padding=(gap(0.5), gap(0.75)),
-            indicatorsize=gap(3),
+            indicatorsize=indicator_size(),
             indicatormargin=(gap(0.5), gap(0.25), gap(1.5), gap(0.25)),
             indicatorbackground=pal.surface_sunken,
             indicatorforeground=pal.on_accent,
@@ -686,6 +744,21 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
             lowerbordercolor=indicator_border,
         )
     _style_indicators(root, style, pal)
+
+    # 分段选择仍用真正的单选按钮，保留键盘、焦点和同一 StringVar 的互斥语义。
+    segment = "Segment.TRadiobutton"
+    style.layout(segment, style.layout("TButton"))
+    style.configure(
+        segment, background=pal.surface_sunken, foreground=pal.muted, font=font(SIZE_BODY),
+        bordercolor=pal.border, borderwidth=1, relief="flat", padding=(gap(2.5), gap(0.75)),
+        focuscolor=pal.accent, focusthickness=1, anchor="center", width=0,
+    )
+    segment_fill = [("selected", pal.accent_soft), ("active", pal.surface_hover), ("!active", pal.surface_sunken)]
+    style.map(
+        segment, background=segment_fill, lightcolor=segment_fill, darkcolor=segment_fill,
+        foreground=[("disabled", pal.disabled_text), ("selected", pal.accent), ("active", pal.text)],
+        bordercolor=[("focus", pal.accent), ("selected", mix(pal.surface, pal.accent, 0.38))],
+    )
 
     # 表格（监控列表）
     style.configure(
@@ -770,46 +843,73 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
         thickness=gap(1.5),
     )
 
-    # 细滚动条的滑块在悬停时加强对比。
-    for orient in ("Vertical", "Horizontal"):
-        style.configure(
-            f"{orient}.TScrollbar",
-            background=pal.border_strong,
-            troughcolor=pal.bg,
-            bordercolor=pal.bg,
-            arrowcolor=pal.muted,
-            lightcolor=pal.border_strong,
-            darkcolor=pal.border_strong,
-            relief="flat",
-            borderwidth=0,
-            width=gap(2.5),
-        )
-        style.map(
-            f"{orient}.TScrollbar",
-            background=[("pressed", pal.accent), ("active", pal.muted)],
-        )
+    # 细滚动条：去掉两头的箭头和滑块上的三道握纹，只留滑槽 + 滑块（Windows 11 的样子）；
+    # 滑块平时是浅一档的灰（日志还没满一屏时滑块占满整条，用 border_strong 会是一根发黑的柱子），
+    # 悬停加深到 border_strong，拖动时变主色。``Card.*`` 那一套滑槽与卡片同底，
+    # 用在日志 / 自检 / 列表这些卡片里的文本区旁边，不再露出一条窗口底色。
+    thumb_rest = mix(pal.border, pal.border_strong, 0.5)
+    for orient, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+        layout = [(f"{orient}.Scrollbar.trough", {
+            "sticky": sticky,
+            "children": [(f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
+        })]
+        for prefix, trough in (("", pal.bg), ("Card.", pal.surface)):
+            name = f"{prefix}{orient}.TScrollbar"
+            style.layout(name, layout)
+            style.configure(
+                name,
+                background=thumb_rest,
+                troughcolor=trough,
+                bordercolor=trough,
+                arrowcolor=pal.muted,
+                lightcolor=thumb_rest,
+                darkcolor=thumb_rest,
+                gripcount=0,
+                arrowsize=gap(2.5),
+                relief="flat",
+                borderwidth=0,
+                width=gap(2.5),
+            )
+            thumb = [("pressed", pal.accent), ("active", pal.border_strong)]
+            style.map(name, background=thumb, lightcolor=thumb, darkcolor=thumb)
     return style
 
 
 def _style_buttons(style: ttk.Style, pal: Palette) -> None:
+    """四种按钮 + 卡片上的幽灵按钮。
+
+    - 主按钮（``TButton``）：主色实底，悬停变浅、按下变深，禁用退成浅灰轨道色；
+    - 次按钮：浅灰实底 + 1px 柔和描边，悬停 / 按下各往正文色混一档（浅色变深、深色变亮）；
+    - 幽灵按钮：平时与所在底色一致（只有文字），悬停才出底色 ——
+      ``Ghost.TButton`` 放在窗口底上，``Card.Ghost.TButton`` 放在卡片上；
+    - 焦点：描边换成主色，内圈再画一道 1px 焦点框，键盘操作时一眼看得出焦点在哪。
+    """
     # clam 的内层 focus 元素会绘制焦点框；主按钮用与文字相同的高对比色。
     button_common = dict(borderwidth=1, focusthickness=1, relief="flat", anchor="center", width=0)
+    secondary = pal.surface_hover
     for name, base, fg, hover, pressed, border, focus, padding, face in (
         (
             "TButton", pal.accent, pal.on_accent, pal.accent_hover, pal.accent_active,
             pal.accent, pal.on_accent, (gap(4), gap(1.75)), font(SIZE_BODY, bold=True),
         ),
         (
-            "Secondary.TButton", pal.surface_hover, pal.text, pal.surface_sunken, pal.border,
-            pal.border, pal.accent, (gap(3), gap(1.25)), font(SIZE_SMALL, bold=True),
+            "Secondary.TButton", secondary, pal.text, mix(secondary, pal.text, 0.06),
+            mix(secondary, pal.text, 0.12), pal.border, pal.accent,
+            (gap(3), gap(1.25)), font(SIZE_SMALL, bold=True),
         ),
         (
-            "Ghost.TButton", pal.bg, pal.muted, pal.surface_hover, pal.border,
+            "Ghost.TButton", pal.bg, pal.muted, pal.surface_hover, mix(pal.surface_hover, pal.text, 0.08),
             pal.bg, pal.accent, (gap(2), gap(1)), font(SIZE_SMALL),
         ),
         (
-            "Danger.TButton", pal.danger_soft, pal.danger, pal.surface_hover, pal.border,
-            pal.danger, pal.danger, (gap(3), gap(1.25)), font(SIZE_SMALL, bold=True),
+            "Card.Ghost.TButton", pal.surface, pal.muted, pal.surface_hover,
+            mix(pal.surface_hover, pal.text, 0.08), pal.surface, pal.accent,
+            (gap(2), gap(1)), font(SIZE_SMALL),
+        ),
+        (
+            "Danger.TButton", pal.danger_soft, pal.danger, mix(pal.danger_soft, pal.danger, 0.12),
+            mix(pal.danger_soft, pal.danger, 0.22), pal.danger, pal.danger,
+            (gap(3), gap(1.25)), font(SIZE_SMALL, bold=True),
         ),
     ):
         style.configure(
@@ -818,17 +918,20 @@ def _style_buttons(style: ttk.Style, pal: Palette) -> None:
         )
         disabled = pal.track if name == "TButton" else pal.disabled_surface
         fill = [("disabled", disabled), ("pressed", pressed), ("active", hover)]
+        ghost = name.endswith("Ghost.TButton")
         style.map(
             name, background=fill, lightcolor=fill, darkcolor=fill,
             foreground=[
                 ("disabled", pal.disabled_text),
-                ("active", pal.text if name == "Ghost.TButton" else fg),
+                ("active", pal.text if ghost else fg),
             ],
             bordercolor=[("disabled", disabled), ("focus", focus), ("active", hover)],
         )
 
 
-def _indicator_png(size: int, *, radio: bool, selected: bool, active: bool, disabled: bool,
+# 仅缓存不可变的 PNG 字节，PhotoImage 始终由各自的 Tcl 解释器持有。
+@lru_cache(maxsize=128)
+def _indicator_png(size: int, *, spacing: int, radio: bool, selected: bool, active: bool, disabled: bool,
                    pal: Palette) -> bytes:
     """画小型透明指示器；3 倍采样让圆角和勾号在各种系统 DPI 下保持清晰。"""
     fill = pal.accent if selected else pal.surface_sunken
@@ -842,7 +945,7 @@ def _indicator_png(size: int, *, radio: bool, selected: bool, active: bool, disa
               for name, value in (("fill", fill), ("border", border), ("mark", mark))}
     center = size / 2
     radius = min(2.5 * size / 12, center)
-    image_width = size + gap(2)
+    image_width = size + spacing
 
     def inside(x: float, y: float, inset: float) -> bool:
         if radio:
@@ -909,7 +1012,7 @@ def _style_indicators(root: tk.Misc, style: ttk.Style, pal: Palette) -> None:
         for state, (selected, active, disabled) in states.items():
             key = (kind, state)
             data = _indicator_png(
-                max(10, gap(3)), radio=kind == "Radio", selected=selected,
+                indicator_size(), spacing=gap(2), radio=kind == "Radio", selected=selected,
                 active=active, disabled=disabled, pal=pal,
             )
             if key in images:
@@ -943,6 +1046,22 @@ def _style_indicators(root: tk.Misc, style: ttk.Style, pal: Palette) -> None:
         style.layout(style_name, replace(style.layout(style_name)))
 
 
+def indicator_image(widget: tk.Misc, kind: str = "Check", state: str = "normal") -> tk.PhotoImage | None:
+    """取 :func:`apply_theme` 画好的指示器图，给原生 ``tk.Checkbutton`` 复用同一套外观。
+
+    ``kind`` 是 ``"Check"`` / ``"Radio"``，``state`` 是 ``normal`` / ``selected`` /
+    ``active`` / ``selected_active`` / ``disabled`` / ``selected_disabled``。
+    图在换肤时原地重画（同一个 Tk 图像对象），已经用上它的控件会自动跟着变；
+    主题还没装上（或已拆掉）时返回 ``None``，调用方退回原生外观即可。
+    """
+    try:
+        owner = widget._root()  # noqa: SLF001 —— 图像挂在根窗口上，见 _style_indicators
+    except (AttributeError, tk.TclError):
+        return None
+    images = getattr(owner, "_xdao_indicator_images", None) or {}
+    return images.get((kind, state))
+
+
 def style_colors(style: ttk.Style, name: str) -> dict:
     """读回某个样式的配色（测试用：确认样式真的配上了颜色）。"""
     return {
@@ -967,6 +1086,9 @@ __all__ = [
     "font_scale_for_label",
     "font_scale_label",
     "gap",
+    "indicator_image",
+    "indicator_size",
+    "mix",
     "mono",
     "normalize_dpi_scale",
     "normalize_font_scale",

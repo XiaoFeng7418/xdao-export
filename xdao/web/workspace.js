@@ -1,0 +1,198 @@
+// Only a small set of named commands ever crosses the native boundary.
+async function request(action, data = {}) {
+  const reply = await window.pywebview.api.desktop(action, data);
+  if (reply.error) throw Error(reply.error);
+  return reply.result;
+}
+const report = error => notify(error.message || "桌面操作未完成。");
+function bind(id, handler) {
+  $("#" + id).onclick = async event => {
+    event.preventDefault();
+    try { await handler(); } catch (error) { report(error); }
+  };
+}
+function values(form) {
+  const result = {};
+  for (const input of $(form).elements) {
+    if (!input.name || input.type === "radio" && !input.checked) continue;
+    if (input.type === "checkbox") result[input.name] = input.checked;
+    else if (input.type === "number" && !input.name.startsWith("pdf_")) result[input.name] = Number(input.value);
+    else result[input.name] = input.value;
+  }
+  return result;
+}
+function populate(form, prefs) {
+  for (const input of $(form).elements) {
+    if (!input.name || !(input.name in prefs)) continue;
+    const value = prefs[input.name];
+    if (input.type === "checkbox") input.checked = value;
+    else if (input.type === "radio") input.checked = input.value === value;
+    else input.value = value;
+  }
+}
+function destination(path) {
+  $("#folder").title = path;
+  $("#folder span").textContent = path;
+}
+function listTargets(labels) {
+  const list = $("#targets");
+  list.replaceChildren();
+  labels.forEach((label,index) => {
+    const row = document.createElement("li");
+    row.className = "row";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "quiet";
+    remove.title = `移除 ${label}`;
+    remove.setAttribute("aria-label", remove.title);
+    remove.append(icon("trash"));
+    remove.onclick = () => editList("remove",{index}).catch(report);
+    row.append(label,remove);
+    list.append(row);
+  });
+  $("#once").disabled = $("#loop").disabled = $("#saveWatch").disabled = !labels.length;
+}
+async function editList(action, data) {
+  const response = await request(action,data);
+  if (response?.targets) listTargets(response.targets);
+  if (response?.note) notify(response.note);
+}
+function filterLog(row) {
+  const level = $("#level").value;
+  row.hidden = level !== "all" && ![level,"error"].includes(row.dataset.level);
+}
+function appendLog(events) {
+  const list = $("#logs");
+  const pinned = list.scrollHeight - list.scrollTop - list.clientHeight < 32;
+  const chunk = document.createDocumentFragment();
+  for (const [,stamp,level,text] of events) {
+    const row = document.createElement("li"), time = document.createElement("time");
+    row.dataset.level = level;
+    time.textContent = stamp;
+    row.append(time,text);
+    filterLog(row);
+    chunk.append(row);
+  }
+  list.append(chunk);
+  while (list.children.length > 500) list.firstChild.remove();
+  if (pinned) list.scrollTop = list.scrollHeight;
+}
+function lock(active) {
+  for (const id of ["start","import","preview","watch","folder","settings","account","open"]) {
+    $("#"+id).disabled = active;
+  }
+  $("#cancel").hidden = !active;
+  $("#cancel").disabled = false;
+  $("progress").hidden = !active;
+}
+let prefs;
+let revision = 0;
+function invalidate() {
+  revision++;
+  if (reading) showPreview(null);
+}
+function payload() {
+  return {text:$("#thread").value,options:values("#export")};
+}
+async function start(kind) {
+  if ($("#start").disabled) return;
+  const watching = kind === "once" || kind === "watch";
+  if (!$(watching ? "#watches" : "#export").reportValidity()) return;
+  const data = watching ? {options:values("#watches")} : payload();
+  const version = revision;
+  lock(true);
+  try {
+    await request(kind,data);
+    $("#monitor").close();
+    tab(kind !== "preview");
+    if (kind === "preview") showPreview(null);
+    $("#status").hidden = false;
+    $("output").textContent = "正在准备…";
+    $("#cancel").textContent = kind === "watch" ? "停止监控" : "取消";
+    $("progress").removeAttribute("value");
+    let after = 0;
+    for (;;) {
+      const state = await request("poll", {after});
+      if (state.events.length) {
+        appendLog(state.events);
+        after = state.events.at(-1)[0];
+      }
+      if (state.directory) destination(state.directory);
+      if (state.workers) {
+        prefs.page_workers = state.workers;
+        $("[name=page_workers]").value = state.workers;
+      }
+      $("output").textContent = state.running && $("#cancel").disabled
+        ? "正在停止，请等待当前操作结束…" : state.message;
+      if (state.total) {
+        $("progress").max = state.total;
+        $("progress").value = state.done;
+      }
+      if (!state.running) {
+        if (state.preview && !state.cancelled && revision === version) showPreview(state.preview);
+        if (kind === "preview" && !state.failed) $("#status").hidden = true;
+        if (state.failed) tab(true);
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve,kind === "watch" ? 900 : 220));
+    }
+  } finally {
+    lock(false);
+  }
+}
+async function connect() {
+  const initial = await request("init");
+  prefs = initial.settings;
+  mode = prefs.appearance;
+  for (const form of ["#export","#prefs","#watches"]) populate(form,prefs);
+  formatChanged();
+  destination(initial.directory);
+  listTargets(initial.targets);
+  $("#version").textContent = `X岛串导出 · v${initial.version}`;
+  $("#account").replaceChildren(icon("person"),prefs.signed_in ? "已登录" : "未登录");
+  $("#thread").oninput = invalidate;
+  for (const name of ["scope","include_hashes"]) $(`[name=${name}]`).oninput = invalidate;
+  $("#preferences").onclose = () => populate("#prefs",{...prefs,appearance:mode});
+  $("#level").onchange = () => all("#logs li").forEach(filterLog);
+  bind("clear",() => $("#logs").replaceChildren());
+  bind("save", async () => {
+    if (!$("#prefs").reportValidity()) return;
+    const {appearance,...options} = values("#prefs");
+    await request("preferences",{options,mode:appearance});
+    prefs = {...prefs,...options};
+    mode = appearance;
+    await applyTheme();
+    $("#preferences").close();
+    notify("设置已保存");
+  });
+  bind("cacheFolder",async () => {
+    const path = await request("cacheFolder");
+    if (path) $("[name=cache_dir]").value = path;
+  });
+  bind("folder",async () => destination(await request("folder")));
+  bind("open",() => request("open"));
+  for (const id of ["classic","account"]) bind(id,() => request("classic"));
+  bind("import",async () => {
+    const text = await request("import");
+    if (text) {
+      const field = $("#thread");
+      const combined = [field.value.trim(),text].filter(Boolean).join("\n");
+      if (combined.length > field.maxLength) throw Error("清单过长，请分批导入。");
+      field.value = combined;
+      invalidate();
+    }
+  });
+  bind("add",() => editList("add",payload()));
+  for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
+  for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
+  bind("cancel",async () => {
+    $("#cancel").disabled = true;
+    try {
+      await request("cancel");
+    } catch (error) {
+      $("#cancel").disabled = false;
+      throw error;
+    }
+  });
+  lock(false);
+}

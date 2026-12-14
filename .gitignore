@@ -42,3 +42,5 @@ xdao-export-v*-win64.zip*
 .coverage
 .coverage.*
 
+# Stray literalized Windows system-drive cache path
+/%SystemDrive%/

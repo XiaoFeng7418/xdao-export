@@ -1287,6 +1287,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # 没有任何串号参数 → 启动图形界面。
+    mode = os.environ.get("XDAO_UI", "auto").strip().lower() or "auto"
+    supported = sys.platform == "win32" and sys.version_info >= (3, 11)
+    if mode == "webview" or (mode == "auto" and supported):
+        from xdao.desktop.launcher import run_desktop
+
+        return run_desktop(automatic=mode == "auto")
+
     from xdao.gui import run
 
     run()

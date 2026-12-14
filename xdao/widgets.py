@@ -185,8 +185,10 @@ class Card(tk.Frame):
             return
         canvas.delete("bg")
         pal = theme.PALETTE
+        # 描边画在最外一圈像素上（0 与 width-1）。早先用 0.5 / width-0.5：Windows 上的 Tk
+        # 把 .5 往外取整，右边和下边那条 1px 线正好落到画布外面，只剩圆角处几段残影。
         draw_round_rect(
-            canvas, 0.5, 0.5, width - 0.5, height - 0.5, self._radius,
+            canvas, 0, 0, width - 1, height - 1, self._radius,
             fill=pal.surface, outline="" if self._subtle else pal.border, width=1, tags="bg",
         )
         if self._accent:
@@ -256,12 +258,15 @@ class StatusPill(tk.Canvas):
         if width <= 2 or height <= 2 or not self._text:
             return
         background, foreground = self._tone_colors()
+        # 「中性」那档的浅灰底放在窗口底上几乎看不出边界，补一圈柔和描边；
+        # 其它几档本身就是有颜色的浅底，不需要描边。
+        outline = theme.PALETTE.border if self._tone not in ("ok", "warn", "danger", "accent") else ""
         draw_round_rect(
-            self, 0.5, 0.5, width - 0.5, height - 0.5, height / 2 - 1,
-            fill=background, outline="",
+            self, 0, 0, width - 1, height - 1, (height - 1) / 2,
+            fill=background, outline=outline,
         )
         pad = theme.gap(2)
-        dot = theme.gap(1.25)
+        dot = theme.gap(1.5)
         self.create_oval(
             pad, (height - dot) / 2, pad + dot, (height + dot) / 2,
             fill=foreground, outline="",
@@ -420,18 +425,28 @@ class FlatText(tk.Frame):
 
     def set_enabled(self, enabled: bool) -> None:
         """同时切换编辑状态和禁用配色。"""
-        pal = theme.PALETTE
         self.text.configure(
             state=tk.NORMAL if enabled else tk.DISABLED,
-            bg=pal.surface_sunken if enabled else pal.disabled_surface,
-            fg=pal.text if enabled else pal.disabled_text,
             takefocus=int(enabled),
         )
+        self._apply_field_colors()
         self._redraw()
 
     def refresh_palette(self) -> None:
         """主题切换时刷新聚焦描边。"""
+        self._apply_field_colors()
         self._redraw()
+
+    def _field_colors(self) -> tuple[str, str]:
+        """``(底色, 文字色)``：禁用 → 灰底灰字；聚焦 → 抬到卡片面（比平时亮一档）；平时 → 凹陷底。"""
+        pal = theme.PALETTE
+        if self.text.cget("state") == tk.DISABLED:
+            return pal.disabled_surface, pal.disabled_text
+        return (pal.surface if self._focused else pal.surface_sunken), pal.text
+
+    def _apply_field_colors(self) -> None:
+        background, foreground = self._field_colors()
+        self.text.configure(bg=background, fg=foreground)
 
     @staticmethod
     def _measure_linespace(text_font: tuple) -> int:
@@ -444,6 +459,7 @@ class FlatText(tk.Frame):
 
     def _set_focus(self, focused: bool) -> None:
         self._focused = focused
+        self._apply_field_colors()
         self._redraw()
 
     def _set_hover(self, hovered: bool) -> None:
@@ -475,8 +491,9 @@ class FlatText(tk.Frame):
         else:
             outline = pal.border_strong if self._hovered else pal.border
         canvas.configure(bg=pal.surface)
+        # 与 Card 同理：描边落在最外一圈像素（0 与 width-1），否则右、下两边会被裁掉。
         draw_round_rect(
-            canvas, 0.5, 0.5, width - 0.5, height - 0.5, self._radius,
+            canvas, 0, 0, width - 1, height - 1, self._radius,
             fill=self.text.cget("bg"), outline=outline, width=1, tags="border",
         )
         canvas.tag_raise(self._window)
@@ -496,6 +513,21 @@ class SectionHeading(tk.Frame):
                 self, text=subtitle, bg=theme.PALETTE.surface, fg=theme.PALETTE.faint,
                 font=theme.font(theme.SIZE_SMALL), anchor="w", justify="left",
             ).pack(anchor="w", pady=(theme.gap(0.5), 0))
+
+
+class Divider(tk.Frame):
+    """1px 的平直分隔线（横向或竖向），颜色取当前配色的柔和描边。
+
+    不用 ``ttk.Separator`` 的原因：clam 主题把它画成凹陷的 3D 线（上一道暗影、下一道
+    高光），在白卡片上只剩一道发黑的硬线（实测 #84888c，比描边色深一大截），深色下
+    又是一道发亮的白线。一个 1px 的 ``tk.Frame`` 就是最平的线，换肤迁移也认得它的底色。
+    """
+
+    def __init__(self, master: tk.Misc, *, orient: str = "horizontal", **kwargs) -> None:
+        size = {"height": 1} if orient == "horizontal" else {"width": 1}
+        super().__init__(
+            master, bg=theme.PALETTE.border, highlightthickness=0, bd=0, **size, **kwargs
+        )
 
 
 class LinkLabel(tk.Label):
@@ -532,6 +564,7 @@ class LinkLabel(tk.Label):
 
 __all__ = [
     "Card",
+    "Divider",
     "FlatText",
     "LinkLabel",
     "ModernProgress",

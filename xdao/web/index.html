@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <!-- pywebview builds bridge wrappers with new Function. Only packaged scripts are hashed. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{{app.js.hash}}' 'unsafe-eval'; style-src 'sha256-{{app.css.hash}}' 'sha256-{{reader.hash}}'; frame-src about:; form-action 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>X岛串导出</title>
+  <style>{{app.css}}</style>
+</head>
+<body>
+  <nav aria-label="工作区">
+    <svg class="brand" viewBox="0 0 40 40" aria-label="X岛串导出" role="img">
+      <rect width="40" height="40" rx="12" fill="currentColor"/>
+      <g fill="none" stroke="var(--on-accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M8 24 19 11l5 6m-9 8 11-13 6 8M8 29q6-5 12-2t12-3"/>
+      </g>
+    </svg>
+    <button id="home" title="导出工作区" data-icon="layers" aria-current="page">导出</button>
+    <button id="watch" title="串监控管理" data-icon="pulse">监控</button>
+    <div class="spacer"></div>
+    <button id="theme" title="切换配色" data-icon="moon" disabled>深色</button>
+    <button id="settings" title="全局设置" data-icon="settings">设置</button>
+  </nav>
+  <main>
+    <header class="row">
+      <h1>新建导出</h1>
+      <button id="account" class="quiet" data-icon="person" title="在经典界面管理登录">未登录</button>
+    </header>
+    <form id="export" autocomplete="off">
+      <div class="scroll form-body">
+        <div>
+          <label for="thread">串地址或串号</label>
+          <div class="entry">
+            <textarea id="thread" rows="3" maxlength="131072" spellcheck="false" placeholder="粘贴 X 岛、B 岛链接或串号，每行一个"></textarea>
+            <div class="row">
+              <button type="button" data-icon="import" class="quiet" id="import">导入清单</button>
+              <button type="button" data-icon="eye" class="quiet tint" id="preview" title="加载第一个串的首页">预览</button>
+            </div>
+          </div>
+        </div>
+        <fieldset><legend>导出格式</legend>
+          <div class="formats">
+            <label><input type="radio" name="format_key" value="html" checked><span data-icon="code">HTML</span></label>
+            <label><input type="radio" name="format_key" value="pdf"><span data-icon="file">PDF</span></label>
+            <label><input type="radio" name="format_key" value="epub"><span data-icon="book">EPUB</span></label>
+            <label><input type="radio" name="format_key" value="txt"><span data-icon="text">TXT</span></label>
+            <label title="Markdown"><input type="radio" name="format_key" value="markdown"><span data-icon="markdown">MD</span></label>
+          </div>
+        </fieldset>
+        <div class="pair">
+          <label>导出范围<select name="scope"><option value="all">全部楼层</option><option value="po">只看 PO</option></select></label>
+          <label>图片处理<select name="image_mode"><option value="embed">内嵌图片</option><option value="url">仅保留链接</option><option value="drop">丢弃图片</option><option value="folder">同名目录</option></select></label>
+        </div>
+        <details id="advanced">
+          <summary data-icon="sliders">高级选项<span class="spacer"></span><i data-icon="down"></i></summary>
+          <div class="stack">
+            <div class="pair">
+              <label>每串最多页数<input type="number" min="0" name="max_pages" value="0" placeholder="0 表示不限" title="0 表示不限"></label>
+              <label>截止串号（含它）<input name="until_thread_id" maxlength="2048" placeholder="按清单顺序"></label>
+            </div>
+            <label>作者筛选<input name="include_hashes" maxlength="4096" placeholder="饼干用空格或逗号分隔，优先于导出范围"></label>
+            <label>文件名模板<input name="filename_template" maxlength="255" placeholder="例如 {id} - {title}"></label>
+            <div class="checks">
+              <label><input type="checkbox" name="use_cache" checked>续用缓存</label>
+              <label><input type="checkbox" name="skip_existing">跳过已有</label>
+              <label><input type="checkbox" name="merge_export">合并导出</label>
+            </div>
+          </div>
+        </details>
+      </div>
+      <footer>
+        <div class="row destination">
+          <button type="button" id="folder" class="quiet" data-icon="folder" title="选择导出目录"><span>选择导出目录</span></button>
+          <button type="button" class="quiet" id="open" data-icon="external" title="打开导出目录" aria-label="打开导出目录"></button>
+        </div>
+        <button id="start" class="primary" data-icon="download" disabled>开始导出<kbd>Ctrl ↵</kbd></button>
+      </footer>
+    </form>
+  </main>
+  <aside>
+    <header class="row">
+      <button aria-pressed="true" id="readTab" data-icon="book">阅读预览</button>
+      <button aria-pressed="false" id="logTab" data-icon="terminal">任务日志</button>
+      <span class="spacer"></span>
+      <button id="expand" class="quiet" data-icon="expand" title="专注阅读" aria-label="专注阅读" aria-pressed="false"></button>
+    </header>
+    <section id="reader">
+      <div class="paper" data-empty="true">
+        {{island.svg}}
+        <div id="empty"><h2>在这里预览串内容</h2><p>输入串号后点「预览」，即可阅读第一页。</p></div>
+        <iframe title="隔离的正文预览" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
+      </div>
+      <small data-icon="shield" id="readerInfo">隔离预览 · 仅加载文字</small>
+    </section>
+    <section id="activity" hidden>
+      <div class="row"><select id="level" aria-label="日志级别"><option value="all">全部日志</option><option value="warn">提醒和错误</option><option value="error">仅错误</option></select>
+        <button class="quiet" id="clear" data-icon="trash">清空</button></div>
+      <ol class="scroll" id="logs" aria-label="任务日志"></ol>
+    </section>
+    <div id="status" hidden>
+      <progress></progress>
+      <div class="row"><output aria-live="polite"></output><button id="cancel">取消</button></div>
+    </div>
+  </aside>
+  <dialog id="preferences" aria-labelledby="preferences-title">
+    <header class="row"><h2 id="preferences-title">全局设置</h2><button class="quiet close" data-icon="close" aria-label="关闭"></button></header>
+    <form id="prefs" autocomplete="off">
+      <div class="scroll stack">
+        <div class="pair">
+          <label>外观<select name="appearance"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+          <label>正文字号（px）<input name="export_font_size" type="number" min="10" max="28" required value="14"></label>
+        </div>
+        <div><label for="cache_dir">缓存目录</label>
+          <div class="row"><input id="cache_dir" name="cache_dir" placeholder="默认跟随导出目录" maxlength="1024">
+            <button id="cacheFolder" type="button" class="quiet" data-icon="folder" aria-label="选择缓存目录" title="选择缓存目录"></button></div>
+        </div>
+        <details><summary data-icon="network">网络与并发<span class="spacer"></span><i data-icon="down"></i></summary>
+          <div class="stack pair">
+            <label>超时（秒）<input name="timeout" type="number" min="1" step="any" required></label>
+            <label>重试次数<input name="retries" type="number" min="0" required></label>
+            <label>请求间隔（秒）<input name="throttle" type="number" min="0.001" step="any" required></label>
+            <label>同时抓取页数<input name="page_workers" type="number" min="1" max="6" required></label>
+          </div>
+        </details>
+        <details><summary data-icon="file">PDF 版式<span class="spacer"></span><i data-icon="down"></i></summary>
+          <div class="stack pair">
+            <label>纸张<select name="pdf_paper"><option value="default">跟随网页</option><option value="a4">A4</option><option value="a3">A3</option><option value="a5">A5</option><option value="letter">Letter</option><option value="legal">Legal</option></select></label>
+            <label>方向<select name="pdf_orientation"><option value="portrait">纵向</option><option value="landscape">横向</option></select></label>
+            <label>页边距<select name="pdf_margin"><option value="default">跟随网页</option><option value="none">无边距</option><option value="narrow">窄</option><option value="normal">常规</option><option value="wide">宽</option></select></label>
+            <label>自定边距（mm）<input name="pdf_margin_mm" type="number" min="0" max="50" step="any" placeholder="优先于预设"></label>
+            <label>缩放比例<input name="pdf_scale" type="number" min="0.5" max="2" step="any" required></label>
+            <label>页码范围<input name="pdf_page_ranges" placeholder="例如 1-3,5"></label>
+            <label><input type="checkbox" name="pdf_background">打印背景</label>
+          </div>
+        </details>
+        <button type="button" id="classic" data-icon="external">切换到经典版 · 登录、代理、自检与更新</button>
+      </div>
+      <footer class="row"><small id="version"></small><button class="primary" id="save">保存设置</button></footer>
+    </form>
+  </dialog>
+  <dialog id="monitor" aria-labelledby="monitor-title">
+    <header class="row"><h2 id="monitor-title">串监控</h2><button class="quiet close" data-icon="close" aria-label="关闭"></button></header>
+    <form id="watches">
+      <div class="scroll stack">
+        <div class="row"><button type="button" id="add" data-icon="plus">添加当前清单</button>
+          <div class="row"><button type="button" id="loadWatch" class="quiet" data-icon="import">导入</button><button type="button" id="saveWatch" class="quiet" data-icon="download">导出</button></div>
+        </div>
+        <ul id="targets"></ul>
+        <div class="pair">
+          <label>检查间隔（秒）<input name="watch_interval" type="number" min="15" required value="300"></label>
+          <label>通知间隔（秒）<input name="notify_interval" type="number" min="1" required value="900"></label>
+          <label><input name="verify_cached" type="checkbox">复查已缓存的页</label>
+          <label><input name="notify" type="checkbox">桌面通知</label>
+        </div>
+      </div>
+      <footer class="row"><button id="once">检查一轮</button><button class="primary" id="loop" data-icon="pulse">开始监控</button></footer>
+    </form>
+  </dialog>
+  <div id="toast" role="alert" hidden></div>
+  <script>{{app.js}}</script>
+</body>
+</html>

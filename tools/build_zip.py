@@ -6,7 +6,8 @@ code-signing workflow, which requires CI-built artifacts.
 
 Usage::
 
-    python tools/build_zip.py
+    python tools/build_zip.py --desktop
+    python tools/build_zip.py  # Classic Tk only
     python tools/build_zip.py --out D:\\out
     python tools/build_zip.py --release-dir D:\\release
 
@@ -129,7 +130,11 @@ def has_bom(path: Path) -> bool:
     return data[:3] == b"\xef\xbb\xbf" and data[3:6] != b"\xef\xbb\xbf"
 
 
-def license_environment(python: str) -> dict:
+DESKTOP_PACKAGES = ("pywebview", "pythonnet", "clr-loader", "cffi", "pycparser", "bottle",
+                    "typing-extensions", "proxy-tools")
+
+
+def license_environment(python: str, *, desktop: bool = False) -> dict:
     """向实际执行 PyInstaller 的解释器查询版本和许可来源（不能用宿主解释器代替）。"""
     script = """
 import importlib.metadata, json, ssl, sys
@@ -138,12 +143,18 @@ dist = importlib.metadata.distribution('pyinstaller')
 copying = next((dist.locate_file(p) for p in dist.files or [] if p.name == 'COPYING.txt'), None)
 license = next((p for p in (Path(sys.base_prefix) / 'LICENSE.txt',
                            Path(sys.base_prefix) / 'LICENSE') if p.is_file()), None)
+desktop_licenses = {}
+for name in sys.argv[1:]:
+    package = importlib.metadata.distribution(name)
+    paths = [str(package.locate_file(p)) for p in package.files or [] if 'licenses' in p.parts]
+    desktop_licenses[name] = [package.version, paths]
 print(json.dumps({'python': sys.version.split()[0], 'openssl': ssl.OPENSSL_VERSION,
+                  'desktop': desktop_licenses,
                   'pyinstaller': dist.version, 'python_license': str(license or ''),
                   'pyinstaller_license': str(copying or '')}))
 """
     done = subprocess.run(
-        [python, "-c", script], capture_output=True, text=True,
+        [python, "-c", script, *(DESKTOP_PACKAGES if desktop else ())], capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=30,
     )
     if done.returncode:
@@ -191,6 +202,25 @@ def copy_third_party_licenses(stage: Path, environment: dict) -> list[str]:
     else:
         missing.append(f"MISSING: standalone upstream license/notice for {environment['openssl']}")
 
+    if environment.get("desktop"):
+        for name in DESKTOP_PACKAGES:
+            version, paths = environment["desktop"][name]
+            if name == "proxy-tools":  # The wheel omits its upstream BSD notice.
+                lines.append(f"{name} {version} (Werkzeug-derived, both authors in upstream BSD notice below)")
+                continue
+            if not paths:
+                raise SystemExit(f"Required desktop license missing: {name}")
+            for path in map(Path, paths):
+                if not path.is_file() or not path.stat().st_size:
+                    raise SystemExit(f"Invalid desktop license: {name}/{path.name}")
+                copy(path, f"{name}-{path.name}", f"{name} {version} distribution")
+        desktop = ROOT / "packaging" / "licenses" / "desktop"
+        notices = json.loads((desktop / "sources.json").read_text(encoding="utf-8"))
+        for name in ("proxy-tools-LICENSE.txt", "WebView2-LICENSE.txt", "WebView2-NOTICE.txt"):
+            if sha256_file(desktop / name) != notices[name]["sha256"]:
+                raise SystemExit(f"Desktop notice checksum mismatch: {name}")
+            copy(desktop / name, name, notices[name]["url"])
+
     for name in ("_tcl_data", "_tk_data"):
         relative = f"_internal/{name}/license.terms"
         path = stage / relative
@@ -222,7 +252,7 @@ def zip_members(root: Path, stage: Path):
 def check_docs(repo: Path, version: str) -> list[str]:
     """打包前先把「文档跟上了没有」问一遍，返回问题清单（空就是没问题）。"""
     problems: list[str] = []
-    notes = repo / "docs" / f"RELEASE_NOTES_v{version}.md"
+    notes = repo / "docs" / "releases" / f"RELEASE_NOTES_v{version}.md"
     if not notes.exists():
         problems.append(f"缺少 {notes.relative_to(repo).as_posix()}（发布说明要先写）")
     elif version not in notes.read_text(encoding="utf-8-sig"):
@@ -320,18 +350,26 @@ def kill_leftover_exe() -> None:
     )
 
 
-def pyinstaller_command(python: str, version_file: Path, work: Path, out: Path) -> list[str]:
+def pyinstaller_command(
+    python: str, version_file: Path, work: Path, out: Path, *, desktop: bool = False,
+) -> list[str]:
     """拼出这次打包要跑的 PyInstaller 命令行（纯函数，方便用例断言）。
 
     ``--pdfdiag`` is imported lazily by ``main.py`` and is not detected by PyInstaller's
     static analysis. Explicitly listing ``tools.pdf_diag`` includes it in the package.
     """
+    # Opt in explicitly so a desktop dependency installed in the developer environment
+    # does not silently add the desktop host to the classic-only build.
+    ui = ["--exclude-module", "webview"]
+    if desktop:
+        ui = ["--add-data", f"{ROOT / 'xdao' / 'web'}:xdao/web", "--hidden-import", "webview.platforms.edgechromium"]
     return [
         python, "-m", "PyInstaller",
         "--onedir", "--windowed", "--clean", "--noconfirm",
         "--version-file", str(version_file),
         # 延迟导入的排障模块：不点名就不会被打进包
         "--hidden-import", "tools.pdf_diag",
+        *ui,
         # spec 与中间产物都放到临时目录：仓库里的 *.spec 是历史文件，别让这次打包改到它
         "--specpath", str(work),
         "--workpath", str(work / "build"),
@@ -341,9 +379,11 @@ def pyinstaller_command(python: str, version_file: Path, work: Path, out: Path) 
     ]
 
 
-def build_pyinstaller(repo: Path, python: str, version_file: Path, work: Path, out: Path) -> Path:
+def build_pyinstaller(
+    repo: Path, python: str, version_file: Path, work: Path, out: Path, *, desktop: bool = False,
+) -> Path:
     """跑 PyInstaller，返回它产出的程序目录（`<out>/xdao-export`）。"""
-    command = pyinstaller_command(python, version_file, work, out)
+    command = pyinstaller_command(python, version_file, work, out, desktop=desktop)
     done = subprocess.run(
         command, cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
@@ -352,6 +392,21 @@ def build_pyinstaller(repo: Path, python: str, version_file: Path, work: Path, o
         print((done.stderr or "")[-2000:], file=sys.stderr)
         raise SystemExit(f"PyInstaller 失败（退出码 {done.returncode}）")
     return out / "xdao-export"
+
+
+def verify_desktop_files(internal: Path) -> None:
+    """PyInstaller does not treat missing hidden imports as fatal."""
+    for name in (
+        "xdao/web/index.html", "xdao/web/app.js", "xdao/web/app.css",
+        "xdao/web/reader.css", "xdao/web/island.svg", "xdao/web/workspace.js",
+        "webview/js/api.js", "webview/js/finish.js", "webview/lib/Microsoft.Web.WebView2.Core.dll",
+        "webview/lib/Microsoft.Web.WebView2.WinForms.dll",
+        "webview/lib/runtimes/win-x64/native/WebView2Loader.dll",
+        "pythonnet/runtime/Python.Runtime.dll",
+    ):
+        path = internal / name
+        if not path.is_file() or not path.stat().st_size:
+            raise SystemExit(f"Missing desktop component: {name}")
 
 
 def publish_release(root: Path, zip_path: Path, sidecar: Path, release_dir: Path) -> list[Path]:
@@ -391,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001 —— 编码修不好也不该挡住打包
             pass
     parser = argparse.ArgumentParser(description="打免安装包并生成 .sha256")
+    parser.add_argument("--desktop", action="store_true", help="打包 WebView2 桌面端及经典 Tk 备用界面")
     parser.add_argument("--out", default="dist", help="产物目录（默认 ./dist）")
     parser.add_argument(
         "--release-dir",
@@ -419,20 +475,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PE 版本信息：CompanyName={AUTHOR} / ProductVersion={version}", flush=True)
 
         print("PyInstaller 打包中…", flush=True)
-        dist = build_pyinstaller(repo, args.python, version_file, work, out / "pyinstaller")
+        dist = build_pyinstaller(repo, args.python, version_file, work, out / "pyinstaller", desktop=args.desktop)
 
         root = out / payload_root_name(version)
         stage = root / payload_dir_name(version)
-        kill_leftover_exe()
         if root.exists():
+            kill_leftover_exe()
             shutil.rmtree(root)
         stage.mkdir(parents=True)
         shutil.copytree(dist / "_internal", stage / "_internal")
+        if args.desktop:
+            verify_desktop_files(stage / "_internal")
         shutil.copy2(dist / LAUNCHER_NAME, stage / LAUNCHER_NAME)
         for source, name in EXTRA_FILES:
             shutil.copy2(repo / source, stage / name)
 
-        missing_licenses = copy_third_party_licenses(stage, license_environment(args.python))
+        missing_licenses = copy_third_party_licenses(stage, license_environment(args.python, desktop=args.desktop))
         print("第三方许可：THIRD_PARTY_LICENSES/README.txt（版本、来源和 SHA256）", flush=True)
         for note in missing_licenses:
             print(f"  ! {note}", flush=True)

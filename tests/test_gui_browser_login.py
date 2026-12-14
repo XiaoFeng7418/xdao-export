@@ -263,19 +263,7 @@ class _FakeSession:
 
 
 def _make_root(timeout: float = 5.0) -> tk.Tk:
-    """建一个 Tk 根窗口；没有可用显示环境时跳过（照 tests/test_window.py）。"""
-    problem = conftest.display_problem(timeout)
-    if problem is not None:
-        pytest.skip(f"没有可用的显示环境：{problem}")
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            root = tk.Tk()
-            break
-        except tk.TclError as exc:  # pragma: no cover - 只在无显示环境的机器上
-            if time.monotonic() >= deadline:
-                pytest.skip(f"没有可用的显示环境：{exc}")
-            time.sleep(0.2)
+    root = conftest.make_root(timeout)
     # 挪到屏幕外：测试窗口不该在用户眼前跳。
     root.geometry("+3000+3000")
     root.update()

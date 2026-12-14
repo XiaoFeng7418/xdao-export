@@ -8,18 +8,20 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [Windows 桌面版](desktop.md) | WebView2 工作区、阅读预览、切换经典版与双界面构建 |
 | [使用指南](USAGE.md) | 登录、格式与图片模式、CLI 参数、监控、缓存和排错 |
 | [隐私说明 · Privacy policy](PRIVACY.md) | 中英文隐私说明、Cookie 保存及联网边界 |
-| [代码签名现状](SIGNING.md) | 当前未签名状态、完整性校验和待启用流程 |
+| [代码签名现状](SIGNING.md) | 当前未签名状态、完整性校验和历史流程 |
 | [MIT License](../LICENSE) | 项目许可与版权 |
 
-界面预览：[浅色模式](screenshot.png) · [深色模式](screenshot-dark.png)。截图展示 v0.24.0 的真实界面，使用演示配置。
+界面预览：[浅色模式](screenshot.png) · [深色模式](screenshot-dark.png)。两张图均来自 Windows 桌面版的真实 WebView2 窗口，使用虚构串内容与演示配置。
 
 ## 版本与维护记录
 
-- [v0.24.2 发布说明](RELEASE_NOTES_v0.24.2.md)：当前版本说明与附件名称。
-- [v0.23.0 发布说明](RELEASE_NOTES_v0.23.0.md)：历史版本的界面与文件名修复记录。
-- [官方发布](https://github.com/XiaoFeng7418/xdao-export/releases)：当前免安装包；历史变更说明见本目录的 `RELEASE_NOTES_v*.md`。
+- [更新记录](../CHANGELOG.md) · [贡献指南](../CONTRIBUTING.md) · [安全反馈](../SECURITY.md)
+- [v0.25.0 发布说明](releases/RELEASE_NOTES_v0.25.0.md)：当前版本说明与附件名称。
+- [v0.23.0 发布说明](releases/RELEASE_NOTES_v0.23.0.md)：历史版本的界面与文件名修复记录。
+- [官方发布](https://github.com/XiaoFeng7418/xdao-export/releases)：当前免安装包；历史变更说明见[历史归档](releases/)。
 - [维护规范](../MAINTENANCE.md)：架构、界面设计系统、公开材料约定、测试与发布护栏。
 - [项目技术说明](../HANDOFF.md)：功能边界、模块职责、完整测试清单。
 
@@ -41,11 +43,13 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| [`tools/gui_shot.py`](../tools/gui_shot.py) | Windows 主窗口截图；只抓主窗口，不含弹窗 |
+| [`tools/desktop_shot.py`](../tools/desktop_shot.py) | WebView2 离线交互、预览隔离与明暗截图 |
+| [`tools/desktop_probe.py`](../tools/desktop_probe.py) | 测量源码或解压后 EXE 的窗口可见与前端就绪耗时 |
+| [`tools/gui_shot.py`](../tools/gui_shot.py) | 经典 Tk 主窗口截图 |
 | [`tools/build_zip.py`](../tools/build_zip.py) | 构建免安装包并生成 SHA256 附件 |
-| [`tools/repo_check.py`](../tools/repo_check.py) | 只读比对 GitHub 仓库、Release 与本地状态；需要网络与认证 |
+| [`tools/repo_check.py`](../tools/repo_check.py) | 默认离线检查本地提交与版本材料，传 `--repo` 需网络与认证 |
 | [`tools/clean_scratch.py`](../tools/clean_scratch.py) | 检查/清理测试残留，先使用 `--dry-run` 阅读目标 |
 | [`诊断写入.ps1`](../诊断写入.ps1) / [`双击入口`](../诊断写入-双击运行.cmd) | 随包写入诊断工具，保留在根目录以维持打包引用 |
 | [`.github/`](../.github/) | CI 工作流、issue 表单与 PR 模板 |
 
-这些路径保持现状；使用工具前先读脚本说明。维护报告与历史发布说明通过导航归类，不移动随包工具或重写历史记录。
+诊断脚本保留在仓库根目录。使用工程工具前请阅读各脚本的参数说明。

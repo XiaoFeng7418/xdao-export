@@ -5,7 +5,7 @@
 1. ``xdao/__init__.py`` 的注释（``v0.13.18 ↔ 0.13.18``）与 ``__version__`` 本身；
 2. ``README.md`` 的「最新版 **vX** 提供免安装包」加上附件表里的 zip 名；
 3. ``packaging/使用说明.txt`` 的第 1 行，以及「- 本版版本号：X」那条（会随包发出去）；
-4. ``docs/RELEASE_NOTES_vX.md`` —— 文件得存在，标题得是 ``# vX…``，还得写明附件叫什么。
+4. ``docs/releases/RELEASE_NOTES_vX.md`` —— 文件得存在，标题得是 ``# vX…``，还得写明附件叫什么。
 
 CI 里那个 `版本号与最新 Release 一致` 只比 tag 与 ``xdao.__version__``，
 上面这四处文档落点没人管：漏改一处，程序和包里就写着两个版本号，
@@ -106,9 +106,9 @@ def test_manual_header_and_version_note_match() -> None:
 
 def test_release_notes_for_this_version_exist() -> None:
     """发布说明：文件要在、标题要对、还得写明附件叫什么（发版脚本靠它）。"""
-    path = ROOT / "docs" / f"RELEASE_NOTES_v{VERSION}.md"
+    path = ROOT / "docs" / "releases" / f"RELEASE_NOTES_v{VERSION}.md"
 
-    assert path.exists(), f"缺少 docs/RELEASE_NOTES_v{VERSION}.md（发版前要写一份）"
+    assert path.exists(), f"缺少 docs/releases/RELEASE_NOTES_v{VERSION}.md（发版前要写一份）"
 
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     title = _first_nonblank(lines)

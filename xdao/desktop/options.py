@@ -1,0 +1,98 @@
+"""Validated settings and explicit public fields shared by the desktop forms."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+
+from .. import pdf_opts
+from ..cache import PAGE_WORKERS_MAX, parse_thread_id
+from ..exporters import EXPORTERS
+from ..settings import EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings
+from ..threadlist import ThreadListError, parse_thread_list
+from .bridge import identify
+
+EXPORT = ('format_key', 'scope', 'image_mode', 'max_pages', 'until_thread_id', 'include_hashes',
+          'filename_template', 'merge_export', 'skip_existing', 'use_cache')
+PREFERENCES = ('export_font_size', 'cache_dir', 'page_workers', 'retries', 'timeout', 'throttle',
+               'pdf_paper', 'pdf_orientation', 'pdf_margin', 'pdf_margin_mm', 'pdf_scale',
+               'pdf_page_ranges', 'pdf_background')
+WATCH = ('watch_interval', 'verify_cached', 'notify', 'notify_interval')
+LIMITS = {
+    'export_font_size': (EXPORT_FONT_SIZE_MIN, EXPORT_FONT_SIZE_MAX), 'page_workers': (1, PAGE_WORKERS_MAX),
+    'max_pages': (0, 1000000), 'timeout': (1, 3600), 'retries': (0, 100), 'throttle': (0.001, 3600),
+    'watch_interval': (15, 365 * 24 * 60 * 60), 'notify_interval': (1, 365 * 24 * 60 * 60),
+}
+CHOICES = {'format_key': tuple(EXPORTERS), 'scope': ('all', 'po'), 'image_mode': ('embed', 'url', 'drop', 'folder')}
+MAX_INPUT = 131072
+
+
+def parse_entries(text: str) -> list[str]:
+    if not isinstance(text, str) or len(text) > MAX_INPUT:
+        raise ValueError('清单过长，请分批导出。')
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if line and not line.startswith(('#', '//')) and not identify(line):
+            raise ValueError(f'第 {number} 行无法识别，请检查串号或网址。')
+    try:
+        entries = parse_thread_list(text)
+    except ThreadListError as exc:
+        raise ValueError(str(exc)) from exc
+    return entries
+
+
+def appearance(settings: AppSettings) -> str:
+    extra = settings.extra if isinstance(settings.extra, dict) else {}
+    if extra.get('desktop_follow_system', not settings.config_path.exists()):
+        return 'system'
+    return settings.theme_name
+
+
+def set_mode(settings: AppSettings, mode: str) -> AppSettings:
+    if mode not in ('light', 'dark', 'system'):
+        raise ValueError('无效的外观设置。')
+    extra = dict(settings.extra) if isinstance(settings.extra, dict) else {}
+    extra['desktop_follow_system'] = mode == 'system'
+    return replace(settings, extra=extra, theme_name=settings.theme_name if mode == 'system' else mode)
+
+
+def public_settings(settings: AppSettings) -> dict:
+    data = {key: getattr(settings, key) for key in EXPORT + PREFERENCES + WATCH}
+    for key, options in CHOICES.items():
+        if data[key] not in options:
+            data[key] = options[0]
+    data['watch_interval'] = max(15, settings.watch_interval)
+    return dict(data, appearance=appearance(settings), signed_in=bool(settings.userhash))
+
+
+def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppSettings:
+    if not isinstance(data, dict) or data.keys() - set(fields):
+        raise ValueError('不支持的设置项。')
+    clean = {}
+    for key, value in data.items():
+        if key in LIMITS:
+            low, high = LIMITS[key]
+            if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
+                raise ValueError(f'{key} 应在 {low} 到 {high} 之间。')
+            if key in ('export_font_size', 'page_workers', 'max_pages', 'retries') and not isinstance(value, int):
+                raise ValueError(f'{key} 必须是整数。')
+        elif isinstance(getattr(current, key), bool):
+            if not isinstance(value, bool):
+                raise ValueError('开关值无效。')
+        elif not isinstance(value, str) or len(value) > 4096 or '\x00' in value:
+            raise ValueError('文本设置无效。')
+        else:
+            value = value.strip()
+            if key in CHOICES and value not in CHOICES[key]:
+                raise ValueError('选项无效。')
+        clean[key] = value
+    settings = replace(current, **clean)
+    if fields == EXPORT:
+        if settings.until_thread_id and not parse_thread_id(settings.until_thread_id):
+            raise ValueError('截止串号无效。')
+        if settings.image_mode == 'folder' and settings.format_key not in ('html', 'markdown'):
+            raise ValueError('仅 HTML 或 Markdown 能将图片保存到同名目录。')
+    if fields == PREFERENCES:
+        pdf_opts.require_valid_pdf_options(settings.pdf_paper, settings.pdf_orientation, settings.pdf_margin,
+                                           settings.pdf_margin_mm, settings.pdf_scale, settings.pdf_page_ranges)
+    return settings

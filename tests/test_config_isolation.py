@@ -100,13 +100,7 @@ def test_the_real_config_file_is_not_touched_by_this_module():
 def _tk_or_skip():
     """拿一个真 Tk 根窗口；这机器上起不来就跳过（CI 的 Linux 矩阵就是这样）。"""
     tkinter = pytest.importorskip("tkinter", reason="没有可用的显示环境")
-    problem = conftest.display_problem()
-    if problem is not None:
-        pytest.skip(f"没有可用的显示环境：{problem}")
-    try:
-        root = tkinter.Tk()
-    except Exception as exc:  # pragma: no cover - 无头机器
-        pytest.skip(f"没有可用的显示环境：{exc}")
+    root = conftest.make_root()
     root.withdraw()
     return tkinter, root
 
@@ -202,11 +196,7 @@ def test_display_problem_remembers_a_missing_display(monkeypatch):
 
 
 def test_display_problem_remembers_a_working_display_too(monkeypatch):
-    """能建窗口时也把结论存住：否则每条界面用例都白开一个探针窗口。
-
-    真桌面上 ``Tk()`` 偶发抖动由各模块自己的重试兜（它们照旧重试），不必让
-    探针也去重试 —— 探针的职责只是回答「当前环境实际有没有显示环境」。
-    """
+    """能建窗口时也把结论存住，避免每条界面用例都另开一个探针窗口。"""
     fake = _WorkingTk()
     monkeypatch.setattr(conftest, "_DISPLAY_PROBE", {})
     monkeypatch.setattr(conftest, "_tk_module", lambda: fake)
@@ -214,3 +204,23 @@ def test_display_problem_remembers_a_working_display_too(monkeypatch):
     assert conftest.display_problem(timeout=0.0) is None
     assert conftest.display_problem(timeout=0.0) is None
     assert fake.attempts == 1, f"只该探一次，实际试了 {fake.attempts} 次"
+
+
+def test_tk_root_retries_after_a_successful_display_probe(monkeypatch):
+    """探针通过后偶尔读不到 Tk 脚本，重试应拿到真窗口或抛出最后一次异常。"""
+    from unittest.mock import Mock
+
+    fake = _WorkingTk()
+    window = _FakeWindow()
+    create = Mock(side_effect=[fake.TclError("spinbox.tcl"), window, fake.TclError("tk.tcl")])
+    monkeypatch.setattr(fake, "Tk", create)
+    monkeypatch.setattr(conftest, "_DISPLAY_PROBE", {"reason": None})
+    monkeypatch.setattr(conftest, "_tk_module", lambda: fake)
+    waits = []
+    monkeypatch.setattr("time.sleep", waits.append)
+
+    assert conftest.make_root() is window
+    assert len(waits) == 1
+    with pytest.raises(fake.TclError, match="tk.tcl"):
+        conftest.make_root(timeout=0.0)
+    assert create.call_count == 3
