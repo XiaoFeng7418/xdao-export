@@ -34,7 +34,7 @@
 - **公开文档**：更新中英文首页、文档导航、使用指南与深浅色实机截图，补充下载、隐私
   和反馈入口；版本、附件名与随包使用说明统一为 v0.23.0。
 - **自动检查**：Windows 必须实际初始化 Tk 并运行界面用例，初始化失败不能以整组跳过
-  冒充通过；Linux 无显示环境仍允许显式跳过界面用例。
+  冒充通过；守卫覆盖夹具与测试执行阶段；Windows 显示环境故障会让 CI 报红，Linux 无显示环境由工作流声明后允许跳过界面用例。
 - **验收范围**：本次核对离线逻辑与桌面界面。X岛服务异常，真站导出验证暂缓；不能据
   离线用例或界面启动宣称当前站点登录、抓取或导出已恢复。发布前后仍按本文流程核对
   构建、附件、旧版更新检查与下载回验。
@@ -229,7 +229,11 @@ $env:TK_LIBRARY='<项目 Python>\tcl\tk8.6'
 $pypi = '<项目 Python>\python.exe'
 & $pypi -m pip install -r requirements/desktop.txt pyinstaller==6.22.2
 & $pypi -m pip check
-& $py -X utf8 tools/build_zip.py --desktop --python $pypi --out dist
+& $py -X utf8 tools/build_zip.py --desktop --require-licenses --python $pypi --out dist
+#    正式构建启用 --require-licenses。构建环境升级后，若缺少对应的 OpenSSL 许可，
+#    请按实际版本补齐 packaging/licenses/openssl-<版本>/ 下的 LICENSE.txt、README.md
+#    和记录来源及 SHA256 的 sources.json。重复打包前请关闭正在使用该输出目录的程序，
+#    或用 --out 另选目录。脚本不会强制结束其他同名进程。
 
 # 3) 组装免安装包（exe + _internal + 使用说明.txt），压缩成
 #    xdao-export-vX.Y.Z-win64.zip

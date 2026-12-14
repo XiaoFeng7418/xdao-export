@@ -160,6 +160,26 @@ def test_worktree_changes_reports_edits_and_untracked_files(tmp_path: Path) -> N
     assert sorted(repo_check.worktree_changes(repo)) == ["tracked.txt", "untracked.txt"]
 
 
+def test_git_reports_original_paths_even_when_quoting_is_enabled(tmp_path: Path) -> None:
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, env=GIT_ENV, encoding="utf-8"
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("config", "core.quotePath", "true")
+    git("config", "status.renames", "true")
+    original = "打包 说明.txt"
+    (tmp_path / original).write_text("contents", encoding="utf-8")
+    git("add", original)
+    git("commit", "-q", "-m", "init")
+    assert repo_check.local_tree(tmp_path) == {original: git("rev-parse", f"HEAD:{original}")}
+
+    git("mv", original, "新版 说明.txt")
+    (tmp_path / " 草稿.txt").write_text("draft", encoding="utf-8")
+    assert sorted(repo_check.worktree_changes(tmp_path)) == [" 草稿.txt", "新版 说明.txt"]
+
+
 def test_a_clean_run_says_everything_is_fine(monkeypatch, capsys) -> None:
     code, out = _run_main(monkeypatch, capsys)
     assert code == 0

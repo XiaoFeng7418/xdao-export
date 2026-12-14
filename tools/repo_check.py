@@ -70,29 +70,35 @@ def local_tree(repo_dir: Path) -> dict[str, str]:
     「怎么起 git 子进程」收在 :func:`xdao.github_api.git_in` 里（三处封装共用一份）；
     它**不抛异常**，失败怎么处理由这里决定：读不到树要出诊断结论，所以抛 ``ApiError``。
     """
-    out = git_in(repo_dir, "ls-tree", "-r", "HEAD")
+    out = git_in(repo_dir, "ls-tree", "-r", "-z", "HEAD")
     if out.returncode != 0:
         raise ApiError(f"读取本地树失败：{out.stderr.strip()}")
     result = {}
-    for line in out.stdout.strip().splitlines():
-        head, _, path = line.partition("\t")
-        result[path] = head.split()[2]
+    # -z 直接输出 UTF-8 路径，不受 core.quotePath 或路径内空格、引号的影响。
+    for record in out.stdout.split("\0"):
+        if not record:
+            continue
+        head, _, path = record.partition("\t")
+        _, kind, sha = head.split()
+        if kind == "blob":
+            result[path] = sha
     return result
 
 
 def worktree_changes(repo_dir: Path) -> list[str]:
     """工作区相对 HEAD 的改动（改过的、暂存的、未跟踪的都算），返回路径列表。"""
-    out = git_in(repo_dir, "status", "--porcelain")
+    out = git_in(repo_dir, "status", "--porcelain=v1", "-z")
     if out.returncode != 0:
         raise ApiError(f"读工作区状态失败：{out.stderr.strip()}")
     names: list[str] = []
-    for line in out.stdout.splitlines():
-        if not line.strip():
+    records = iter(out.stdout.split("\0"))
+    for record in records:
+        if not record:
             continue
-        name = line[3:].strip()
-        if " -> " in name:
-            name = name.split(" -> ", 1)[1]
-        names.append(name)
+        names.append(record[3:])
+        # porcelain v1 的 -z 格式先报目标名，重命名与复制再另附一个源路径。
+        if "R" in record[:2] or "C" in record[:2]:
+            next(records, None)
     return names
 
 

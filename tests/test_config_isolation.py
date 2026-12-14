@@ -181,6 +181,41 @@ class _WorkingTk:
         return _FakeWindow()
 
 
+def test_display_skips_in_gui_calls_fail_only_on_non_headless_runners(monkeypatch, capsys):
+    """Tk call-phase display failures fail Windows but not declared headless CI."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(conftest, "_skips", [])
+    monkeypatch.setenv("XDAO_HEADLESS", "0")
+    display = SimpleNamespace(
+        when="call",
+        skipped=True,
+        longrepr=("tests/test_window.py", 1, "没有可用的显示环境：临时回归探针"),
+        nodeid="tests/test_window.py::test_tk_call",
+    )
+    clean_tree = SimpleNamespace(
+        when="call",
+        skipped=True,
+        longrepr="Skipped: No packaged artifact for v0.25.1 is available to inspect.",
+        nodeid="tests/test_build_zip.py::test_pe_product_version_reads_the_exe_of_this_repository_when_there_is_one",
+    )
+    conftest.pytest_report_teststatus(display, None)
+    conftest.pytest_report_teststatus(clean_tree, None)
+
+    session = SimpleNamespace(exitstatus=0)
+    conftest.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1
+    assert "test_tk_call" in capsys.readouterr().out
+
+    monkeypatch.setattr(conftest, "_skips", [])
+    monkeypatch.setenv("XDAO_HEADLESS", "1")
+    conftest.pytest_report_teststatus(display, None)
+    conftest.pytest_report_teststatus(clean_tree, None)
+    headless = SimpleNamespace(exitstatus=0)
+    conftest.pytest_sessionfinish(headless, 0)
+    assert headless.exitstatus == 0
+
+
 def test_display_problem_remembers_a_missing_display(monkeypatch):
     """探到没有显示环境就把结论存住：第二次直接返回，不再去建窗口。"""
     fake = _NoDisplayTk()

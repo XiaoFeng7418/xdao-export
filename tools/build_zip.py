@@ -6,7 +6,7 @@ code-signing workflow, which requires CI-built artifacts.
 
 Usage::
 
-    python tools/build_zip.py --desktop
+    python tools/build_zip.py --desktop --require-licenses
     python tools/build_zip.py  # Classic Tk only
     python tools/build_zip.py --out D:\\out
     python tools/build_zip.py --release-dir D:\\release
@@ -255,13 +255,15 @@ def check_docs(repo: Path, version: str) -> list[str]:
     notes = repo / "docs" / "releases" / f"RELEASE_NOTES_v{version}.md"
     if not notes.exists():
         problems.append(f"缺少 {notes.relative_to(repo).as_posix()}（发布说明要先写）")
-    elif version not in notes.read_text(encoding="utf-8-sig"):
-        problems.append(f"{notes.name} 里没提到版本号 {version}")
+    elif not re.match(rf"# v{re.escape(version)}(?=\s|[:：]|$)", notes.read_text(encoding="utf-8-sig").lstrip()):
+        problems.append(f"{notes.name} 的标题版本号不是 {version}")
     manual = repo / "packaging" / "使用说明.txt"
     if not manual.exists():
         problems.append("缺少 packaging/使用说明.txt")
-    elif version not in manual.read_text(encoding="utf-8-sig"):
-        problems.append(f"packaging/使用说明.txt 里没提到版本号 {version}")
+    else:
+        heading = manual.read_text(encoding="utf-8-sig").lstrip().partition("\n")[0].strip()
+        if heading != f"{PRODUCT_NAME} v{version}（免安装版）":
+            problems.append(f"packaging/使用说明.txt 的标题版本号不是 {version}")
     init = repo / "xdao" / "__init__.py"
     if f'__version__ = "{version}"' not in init.read_text(encoding="utf-8"):
         problems.append(f"xdao/__init__.py 里的 __version__ 不是 {version}")
@@ -329,25 +331,16 @@ def version_check(
     ``ProductVersion``（抓不到就是 None）。有些环境（CI 的 runner）抓不到
     ``--windowed`` 程序的 stdout，那时只能按 PE 版本判。
     """
-    if version in output:
-        return True, ""
-    if pe_version and pe_version.startswith(version):
+    # PE 的四段形式只允许额外的补零；任一来源明确报出别的版本都应失败。
+    if pe_version and pe_version not in (version, f"{version}.0"):
+        return False, f"应为 {version}，exe 的 ProductVersion 是 {pe_version}"
+    if output.strip():
+        if output.strip() == f"{PRODUCT_NAME} {version}":
+            return True, ""
+        return False, f"--version 的输出与预期版本 {version} 不一致"
+    if pe_version:
         return True, f"抓不到 --version 的输出，改按 exe 的 ProductVersion 判：{pe_version}"
     return False, f"--version 没报出 {version}，exe 的 ProductVersion 是 {pe_version}"
-
-
-def kill_leftover_exe() -> None:
-    """清掉还在跑的打包版进程。
-
-    An earlier packaged process can keep DLL files in ``_internal`` open and prevent
-    the build directory from being removed.
-    """
-    if os.name != "nt":
-        return
-    subprocess.run(
-        ["taskkill", "/F", "/IM", LAUNCHER_NAME],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
 
 
 def pyinstaller_command(
@@ -447,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
     parser = argparse.ArgumentParser(description="打免安装包并生成 .sha256")
     parser.add_argument("--desktop", action="store_true", help="打包 WebView2 桌面端及经典 Tk 备用界面")
+    parser.add_argument("--require-licenses", action="store_true", help="缺少对应版本的第三方许可时停止打包")
     parser.add_argument("--out", default="dist", help="产物目录（默认 ./dist）")
     parser.add_argument(
         "--release-dir",
@@ -480,8 +474,12 @@ def main(argv: list[str] | None = None) -> int:
         root = out / payload_root_name(version)
         stage = root / payload_dir_name(version)
         if root.exists():
-            kill_leftover_exe()
-            shutil.rmtree(root)
+            # 同名程序可能正在其他目录导出，不能按进程名强制关闭。
+            try:
+                shutil.rmtree(root)
+            except PermissionError as exc:
+                print(f"  × 无法清理 {root}。请关闭占用该目录的程序，或用 --out 指定其他目录。{exc}", flush=True)
+                return 1
         stage.mkdir(parents=True)
         shutil.copytree(dist / "_internal", stage / "_internal")
         if args.desktop:
@@ -494,6 +492,10 @@ def main(argv: list[str] | None = None) -> int:
         print("第三方许可：THIRD_PARTY_LICENSES/README.txt（版本、来源和 SHA256）", flush=True)
         for note in missing_licenses:
             print(f"  ! {note}", flush=True)
+
+        if args.require_licenses and missing_licenses:
+            print("  × 请先补齐对应版本的上游许可与来源摘要，再构建发布包。", flush=True)
+            return 1
 
         print("包内文件自检：", flush=True)
         for name in NEEDS_BOM:

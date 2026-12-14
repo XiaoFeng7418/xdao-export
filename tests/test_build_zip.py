@@ -200,6 +200,46 @@ def test_bom_list_only_covers_files_that_go_into_the_zip() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def build_output(tmp_path, monkeypatch):
+    # 仅替代 PyInstaller 和构建环境探测。组装、许可清单和发布判断走实际入口。
+    dist = tmp_path / "app"
+    (dist / "_internal").mkdir(parents=True)
+    (dist / "xdao-export.exe").write_bytes(b"exe")
+    monkeypatch.setattr(build_zip, "build_pyinstaller", lambda *a, **kw: dist)
+    monkeypatch.setattr(build_zip, "read_version", lambda repo: "9.9.9")
+    monkeypatch.setattr(build_zip, "check_docs", lambda *a: [])
+    environment = _license_environment(tmp_path)
+    environment["openssl"] = "OpenSSL 99.99.99 test"
+    monkeypatch.setattr(build_zip, "license_environment", lambda *a, **kw: environment)
+    monkeypatch.setattr(build_zip.subprocess, "run", lambda cmd, **kw: pytest.fail(f"意外启动进程 {cmd}"))
+    return tmp_path / "dist"
+
+
+def test_strict_build_stops_before_creating_an_incomplete_zip(build_output, capsys) -> None:
+    result = build_zip.main(["--require-licenses", "--out", str(build_output)])
+    assert result == 1
+    assert "OpenSSL 99.99.99" in capsys.readouterr().out
+    assert not list(build_output.glob("*.zip*"))
+
+
+def test_rebuild_reports_a_busy_directory_without_killing_processes(build_output, monkeypatch, capsys) -> None:
+    previous = build_output / "xdao-export-v9.9.9"
+    previous.mkdir(parents=True)
+    remove = build_zip.shutil.rmtree
+
+    def refuse_busy(path, *args, **kwargs):
+        if path == previous:
+            raise PermissionError("busy")
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(build_zip.shutil, "rmtree", refuse_busy)
+    assert build_zip.main(["--out", str(build_output)]) == 1
+    message = capsys.readouterr().out
+    assert str(previous) in message and "--out" in message
+    assert previous.is_dir()
+
+
 def test_release_dir_gets_the_three_pieces_and_replaces_the_old_tree(tmp_path: Path) -> None:
     """`--release-dir` copies the archive set and replaces an existing version folder."""
     out = tmp_path / "dist"
@@ -264,6 +304,18 @@ def test_check_docs_lists_every_thing_that_is_behind(tmp_path: Path) -> None:
     assert any("RELEASE_NOTES_v9.9.9.md" in text for text in problems)
     assert any("使用说明.txt" in text for text in problems)
     assert any("__init__.py" in text for text in problems)
+
+
+def test_check_docs_does_not_accept_a_version_in_the_history_or_a_longer_patch(tmp_path: Path) -> None:
+    repo = _fake_repo(tmp_path, "0.25.1")
+    notes = repo / "docs/releases/RELEASE_NOTES_v0.25.1.md"
+    notes.write_text("# v0.25.10 · 更新\n上一版 v0.25.1", encoding="utf-8")
+    manual = repo / "packaging/使用说明.txt"
+    manual.write_text("X岛串导出工具 v0.25.10（免安装版）\n- 本版版本号：0.25.1", encoding="utf-8-sig")
+    problems = build_zip.check_docs(repo, "0.25.1")
+    assert len(problems) == 2
+    assert any(notes.name in item for item in problems)
+    assert any(manual.name in item for item in problems)
 
 
 def test_check_docs_is_quiet_when_everything_is_in_step(tmp_path: Path) -> None:
@@ -354,6 +406,24 @@ def test_version_check_falls_back_to_the_pe_version_when_the_output_is_empty() -
     assert "ProductVersion" in note
 
 
+@pytest.mark.parametrize(("output", "pe_version"), [
+    ("X岛串导出工具 0.25.10", None),
+    ("", "0.25.10"),
+    ("", "0.25.1.1"),
+    ("X岛串导出工具 0.25.0", "0.25.1"),
+    ("X岛串导出工具 0.25.1", "0.25.0"),
+])
+def test_version_check_rejects_prefixes_and_conflicting_versions(output, pe_version) -> None:
+    ok, note = build_zip.version_check("0.25.1", output, pe_version)
+    assert not ok
+    assert "0.25.1" in note
+
+
+def test_version_check_accepts_zero_padded_pe_version_for_windowed_builds() -> None:
+    ok, note = build_zip.version_check("0.25.1", "  \n", "0.25.1.0")
+    assert ok and "ProductVersion" in note
+
+
 def test_version_check_rejects_a_pe_version_that_does_not_match() -> None:
     ok, note = build_zip.version_check("0.22.3", "", "0.22.2")
     assert ok is False
@@ -385,4 +455,4 @@ def test_pe_product_version_reads_the_exe_of_this_repository_when_there_is_one()
         pytest.skip(f"No packaged artifact for v{version} is available to inspect.")
     found = build_zip.pe_product_version(exe)
     assert found is not None
-    assert found.startswith(version)
+    assert found in (version, f"{version}.0")

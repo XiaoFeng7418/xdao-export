@@ -24,7 +24,7 @@ ARTIFACTS_ROOT = Path(__file__).resolve().parent.parent / ".test-artifacts"
 # 其实是 `tk.Tk()` 偶发抛 TclError，模块级夹具一挂就带走一整组界面用例
 # （`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）。
 # 最坏情况量到过 45 条无声消失，而报告里一个 failed 都没有。
-# 所以这里盯的是「跳过的是否只有那两条显式开关的实际运行环境用例」。
+# 所以这里盯的是「跳过的是否只有获准的真机用例或无头界面用例」。
 #
 # 两条使用约定：
 # 1) **跳过必须写 reason=**。白名单是按理由**文本**匹配的，`skipif(sys.platform != "win32")`
@@ -38,32 +38,27 @@ _SKIP_REASONS_ALLOWED = (
     "XDAO_LIVE_NOTIFY",
     "XDAO_PDF_TEST",
     "没有可用的显示环境",  # 无头机器上界面用例只能跳过（CI 的 Linux 矩阵就是这样）
+    "不给普通用户建符号链接",  # 仅该权限用例允许按账户权限跳过
+    "No packaged artifact for",  # 仅当前版本 PE 检查在干净源码树里允许跳过
+    "PATH 与 Git 安装目录里都没有 sh",  # 两项 shell 权限检查在缺少兼容 shell 时允许跳过
     "只有 Windows",
     "只有 macOS",
     "需要 Windows",
 )
-# 这个上限只管「实际运行环境用例的数量」：`_EXPECTED_SKIPS` 里那几个文件全是显式开关控制的，
-# 以后往里加实际运行环境用例（比如 PDF 渲染）会让跳过数自然变多，不该因此判成「不干净的运行」。
-# 2026-10-01 就因为上限还是 5、而 PDF 实际运行环境用例从 0 加到 4 条，全量跑出 6 条跳过被判红。
-# 真要防的「整组静默跳过界面用例」由上面那条 all() 兜住 —— 界面用例的 nodeid 不在
-# `_EXPECTED_SKIPS` 里，跳过时会走打印 + 退出码 1 那条路。
-_SKIP_SAFETY_LIMIT = 20
-
-# 「恰好就是这几条显式开关的实际运行环境用例」＝什么都不用说。其余任何跳过都要留下一行记录：
-# 少跑 1~5 条时最容易被当成全跑过了（实测 Tk 中途抖动一次带走 test_theme 那 10 条，
-# 也见过只带走个别函数级夹具的情况）。
-_EXPECTED_SKIPS = ("browser_login", "live_notify", "pdf_render")
+# 其他获准的环境跳过不会掩盖 Tk 显示环境故障。
 
 # 本次运行里跳过的用例（nodeid, 理由），由下面的 hook 收集。
 _skips: list[tuple[str, str]] = []
 
 
 def pytest_report_teststatus(report, config):
-    """收集跳过项。写成 hook 是因为它比 `-rs` 的文本解析稳。"""
-    if report.when == "setup" and report.skipped:
+    """收集所有阶段的跳过项，避免测试正文里的跳过绕过整套测试守卫。"""
+    if report.skipped:
         reason = ""
         if isinstance(report.longrepr, tuple) and len(report.longrepr) == 3:
             reason = str(report.longrepr[2])
+        else:
+            reason = str(report.longrepr).removeprefix("Skipped: ").strip()
         _skips.append((report.nodeid, reason))
     return None
 
@@ -73,9 +68,8 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 —— pytest 的
 
     两条规矩：
     - **白名单外的跳过**：直接报错（pytest 的 UsageError 会退出码 4），不能只打印；
-    - 白名单内但**不是那几条显式开关的运行环境用例**（无头机器整组跳过界面用例）：打印一句，
-      并把退出码改成 1 —— 2026-10-01 实测过一次：界面用例因显示环境抖了一下整组跳过
-      （上一秒还全绿），报告仍是「0 failed」；只打印的话 CI 依旧一片绿，没人会看见。
+    - Windows 上因没有显示环境而跳过的界面用例会失败；Linux 通过
+      ``XDAO_HEADLESS=1`` 声明无头环境后允许跳过。
     """
     if not _skips:
         return
@@ -89,25 +83,23 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001 —— pytest 的
         raise pytest.UsageError(
             "有测试被意外跳过——这类跳过会让「0 failed」名不副实，请先查清原因：\n" + lines
         )
-    if len(_skips) <= _SKIP_SAFETY_LIMIT and all(
-        any(token in node for token in _EXPECTED_SKIPS) for node, _ in _skips
-    ):
-        return  # 就是那两条实际运行环境用例，本来就不该跑
-    # 其余情况（界面用例整组跳过、或者只跳了少数几条）一律说一声，并且让这次运行算失败。
-    # 例外：CI 的 Linux 矩阵本来就跑不了界面用例（没有 $DISPLAY），由工作流显式声明
-    # ``XDAO_HEADLESS=1``；那种「按预期跳过」不算不干净，但话还是要说。
+    # 其他获准的真机、权限与构建产物跳过不等于界面用例没运行。
+    display_skips = [
+        (node, reason)
+        for node, reason in _skips
+        if "没有可用的显示环境" in reason
+    ]
+    if not display_skips:
+        return
     print(
-        f"\n[conftest] 本次跳过了 {len(_skips)} 条（界面/真机用例），未计入通过数。"
+        f"\n[conftest] 本次跳过了 {len(display_skips)} 条界面用例，未计入通过数。"
     )
     if os.environ.get("XDAO_HEADLESS") == "1":
         return
-    # 把「跳了哪几条」一并列出来：2026-10-01 真的抖过一次（界面用例整组没开起来），
-    # 当时只有一句「不是一次干净的运行」，看不出是哪些用例、也就没法判断原因。
-    # 用例不多时直接列 nodeid，太多就只列前几条（全列会把日志刷满）。
-    listed = "\n".join(f"  - {node}" for node, _ in _skips[:8])
-    more = f"\n  …另有 {len(_skips) - 8} 条" if len(_skips) > 8 else ""
+    listed = "\n".join(f"  - {node}" for node, _ in display_skips[:8])
+    more = f"\n  …另有 {len(display_skips) - 8} 条" if len(display_skips) > 8 else ""
     print(f"[conftest] 被跳过的用例：\n{listed}{more}")
-    print("[conftest] 这不是一次干净的运行（只有声明了 XDAO_HEADLESS=1 的无头环境才允许），请重跑。")
+    print("[conftest] Windows 桌面用例未能运行；请检查 Tk 显示环境。")
     session.exitstatus = 1
 
 
