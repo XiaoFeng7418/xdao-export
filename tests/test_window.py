@@ -24,36 +24,13 @@ from xdao.settings import AppSettings
 
 from tests import make_post
 
-from . import conftest
-from .conftest import ARTIFACTS_ROOT
-
-
-def make_root(timeout: float = 5.0) -> tk.Tk:
-    """建一个根窗口；失败时重试几秒再放弃。
-
-    桌面环境下反复创建和销毁 Tk 根窗口时，偶尔会出现 ``TclError``；重试用于应对该环境波动。
-    无头 CI 没有显示环境，调用方应跳过相关用例。
-    """
-    problem = conftest.display_problem(timeout)
-    if problem is not None:
-        raise tk.TclError(problem)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return tk.Tk()
-        except tk.TclError:  # pragma: no cover - 取决于运行环境
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.2)
+from .conftest import ARTIFACTS_ROOT, make_root
 
 
 @pytest.fixture(scope="module", autouse=True)
 def isolated_settings():
     """把 ``AppSettings.load()`` 换成读隔离配置，绝不碰用户真实的 ``%APPDATA%``。"""
-    try:
-        probe = make_root()
-    except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
-        pytest.skip(f"没有可用的显示环境：{exc}")
+    probe = make_root()
     probe.destroy()
 
     base = ARTIFACTS_ROOT / "window-layout"
@@ -94,10 +71,7 @@ def root_window():
     Windows 偶发创建失败（表现为整组用例被 skip），而窗口重建本身很贵。
     这里改成只建一次、用例之间清空子控件 —— 用例只看布局，不需要干净的事件循环。
     """
-    try:
-        root = make_root()
-    except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
-        pytest.skip(f"没有可用的显示环境：{exc}")
+    root = make_root()
     yield root
     root.destroy()
 

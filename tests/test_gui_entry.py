@@ -475,25 +475,6 @@ def test_pdf_page_ranges_text_normalizes_and_keeps_good_values():
 # ---------------------------------------------------------------------------
 
 
-def _make_root(timeout: float = 5.0) -> tk.Tk:
-    """建根窗口；偶发 ``TclError`` 是环境抖动，重试几秒再放弃。"""
-    problem = conftest.display_problem(timeout)
-    if problem is not None:
-        raise tk.TclError(problem)
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            root = tk.Tk()
-        except tk.TclError:  # pragma: no cover - 取决于运行环境
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.2)
-            continue
-        root.geometry("900x700+3000+3000")
-        root.update()
-        return root
-
-
 def _close(widget) -> None:
     try:
         if widget.winfo_exists():
@@ -504,11 +485,10 @@ def _close(widget) -> None:
 
 @pytest.fixture
 def dialog_root():
+    root = conftest.make_root()
     try:
-        root = _make_root()
-    except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
-        pytest.skip(f"没有可用的显示环境：{exc}")
-    try:
+        root.geometry("900x700+3000+3000")
+        root.update()
         yield root
     finally:
         _close(root)
