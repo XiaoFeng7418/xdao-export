@@ -21,9 +21,9 @@ from ._shared import (
     fetch_image,
     guess_mime,
     iter_post_image_urls,
+    markdown_image,
     plain_text,
     render_inline_content,
-    render_reference_markdown,
 )
 from .base import Exporter
 
@@ -94,7 +94,7 @@ class MarkdownBuilder(Exporter):
             return
         urls: list[str] = []
         for post in posts:
-            urls.extend(iter_post_image_urls(self._client, post))
+            urls.extend(iter_post_image_urls(self._client, post, include_data=False))
         self._images.prefetch(self._client, urls, check_cancel=self.check_cancel)
 
     def _render_post(
@@ -128,43 +128,31 @@ class MarkdownBuilder(Exporter):
         lines.append("> " + " · ".join(notes))
 
         embed_public = self._embed_public and thread.site != "xdao"
+        embedder = None
         if embed_public:
-            body = render_inline_content(
-                self._client, post.content, image_mode="embed", embedder=self._embedded_target
-            )
-        elif self.image_mode == "drop":
-            body = render_inline_content(self._client, post.content, image_mode="drop")
+            embedder = self._embedded_target
         elif self.image_mode == "folder":
-            body = render_inline_content(
-                self._client,
-                post.content,
-                image_mode="embed",
-                embedder=self._image_target,
-            )
-        else:
-            body = render_inline_content(self._client, post.content, image_mode="url")
-        if thread.site != "xdao":
-            body = render_reference_markdown(
-                body,
-                lambda post_id: (
-                    (f"#{anchor_prefix}{post_id}" if anchor_prefix else f"#p{post_id}")
-                    if post_id in (reference_targets or {})
-                    else ""
-                ),
-            )
+            embedder = self._image_target
+
+        def reference_link(post_id: int) -> str:
+            if not reference_targets or post_id not in reference_targets:
+                return ""
+            return f"#{anchor_prefix or 'p'}{post_id}"
+
+        body = render_inline_content(
+            self._client, post.content,
+            image_mode="embed" if embedder else self.image_mode,
+            embedder=embedder,
+            reference_link=reference_link if thread.site != "xdao" else None,
+        )
         if body:
             lines.append("")
             lines.append(body)
 
         # 正文之外的附件图单独附在正文后面。
         for attachment in attachment_image_urls(self._client, post) if self.image_mode != "drop" else []:
-            target = attachment
-            if embed_public:
-                target = self._embedded_target(attachment) or attachment
-            elif self.image_mode == "folder":
-                target = self._image_target(attachment) or attachment
             lines.append("")
-            lines.append(f"![图片]({target})")
+            lines.append(markdown_image(attachment, embedder))
 
         lines.append("")
         lines.append("---")

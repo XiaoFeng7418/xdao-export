@@ -211,6 +211,38 @@ def test_special_characters_stay_valid_and_readable(artifacts_dir: Path):
     assert "标签" in text
 
 
+def test_epub_announcement_links_are_real_xhtml_not_image_downloads(artifacts_dir: Path):
+    post = make_post(1001, (
+        '最<span>新</span>　<a href="https://example.org/p(a)?a=1&amp;b=2" onclick="bad()">'
+        '<b>公告</b> &amp; 说明</a>　<a href="https://example.org/code.png">二维码</a><br>'
+        '<a href="data:text/plain,bad">无效</a><a href="https://example.org/app">下载'
+    ))
+    client = FakeClient()
+    path = build_epub(artifacts_dir, ThreadData(1001, "标题", "", [post]), client=client)
+    with zipfile.ZipFile(path) as archive:
+        page = ET.fromstring(archive.read("OEBPS/text/post-0001.xhtml"))
+    assert [(a.attrib, a.text) for a in page.iter(f"{{{XHTML_NS}}}a")] == [
+        ({"href": "https://example.org/p(a)?a=1&b=2"}, "公告 & 说明"),
+        ({"href": "https://example.org/code.png"}, "二维码"),
+        ({"href": "https://example.org/app"}, "下载"),
+    ]
+    assert "最新　公告 & 说明　二维码" in "".join(page.itertext())
+    assert "无效" in "".join(page.itertext())
+    assert client.downloaded == []
+
+
+def test_epub_does_not_download_markdown_examples_in_post_text(artifacts_dir: Path):
+    example = "![图片](https://example.org/example.png)"
+    post = make_post(1001, f'示例<br>{example}<br><img src="https://example.org/real(1).png">尾行')
+    client = FakeClient()
+    path = build_epub(artifacts_dir, ThreadData(1001, "示例", "", [post]), client=client)
+    with zipfile.ZipFile(path) as archive:
+        page = ET.fromstring(archive.read("OEBPS/text/post-0001.xhtml"))
+    assert example in "".join(page.itertext())
+    assert client.downloaded == ["https://example.org/real(1).png"]
+    assert len(list(page.iter(f"{{{XHTML_NS}}}img"))) == 1
+
+
 # ---------- 图片 ----------
 
 

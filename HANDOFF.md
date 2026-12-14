@@ -39,7 +39,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 3151 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 3177 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 7 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
 其中经典界面相关的 319 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
@@ -130,15 +130,15 @@ xdao-export/
 │  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（48）
 │  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆（196）
 │  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（86，需真 Tk）
-│  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（54）
-│  ├─ test_exporters.py    HTML 行内样式与链接/TXT/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘（168；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
+│  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（57）
+│  ├─ test_exporters.py    HTML 行内样式与链接/TXT 外链与正文/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘（176；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
 │  ├─ test_watcher.py      监控与配置（37）
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（46）
-│  ├─ test_epub.py         EPUB，含没标题时的书名兜底（46）
+│  ├─ test_epub.py         EPUB，含书名兜底、正文链接与图片识别（48）
 │  ├─ test_export_report.py 缺页/缺图清单：只写有问题的串、地址封顶 20 条、不留空文件（6）
 │  ├─ test_human.py        时长文案：秒 / 分 / 小时，坏值与负数当 0（18）
 │  ├─ test_dpi.py          高分屏：探测与夹取、间距与左栏随 DPI 变大、字号不随 DPI（10）
-│  ├─ test_markdown.py     Markdown、目录模式的图片预取与去重（53）
+│  ├─ test_markdown.py     Markdown 链接、正文转义、目录模式的图片预取与去重（66）
 │  ├─ test_notifications.py 桌面通知（28）
 │  ├─ test_pdf.py          PDF 渲染与路由（46）
 │  ├─ test_pdf_opts.py     PDF 纸张/边距/缩放/页码选项（325）
@@ -182,6 +182,8 @@ xdao-export/
       ├─ __init__.py       EXPORTERS 注册表、create_exporter、公共函数再导出
       ├─ _shared.py        plain_text / sanitize_filename / ThreadData / derive_filename
       │                    / render_filename / render_inline_content / iter_post_image_urls
+      ├─ _inline.py        正文片段与 HTTP(S) 外链校验
+      ├─ _html_content.py  HTML 与 PDF 共用的行内样式和链接
       ├─ html.py           HtmlBuilder
       ├─ txt.py            TxtBuilder
       ├─ markdown.py       MarkdownBuilder
@@ -281,6 +283,8 @@ xdao-export/
 
 ### 7. 导出器约定
 
+- X 岛正文中的 HTTP(S) 文字链接按格式输出，TXT 在标签后补上不同的地址。文件名与桌面文字预览仍使用 `plain_text`。
+- EPUB 从正文片段直接生成 XHTML，只有图片标签和附件参与图片处理。已有的 `data:` 图片不计入下载进度或失败清单。`markdown_images_to_xhtml` 保留给显式转换 Markdown 图片的调用方。
 - 对外统一走 `exporters/__init__.py` 的 `create_exporter(format_key, client, progress=...,
   filename_template=..., image_mode=...)`，它按能力逐级回退参数。
 - 新增格式：实现 `build()` / `save()`，在 `EXPORTERS` 注册表登记，复用 `_shared.py` 的公共逻辑。

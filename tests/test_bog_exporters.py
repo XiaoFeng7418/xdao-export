@@ -99,6 +99,24 @@ def test_epub_renders_all_public_images_without_duplicate_payloads(mode: str, ar
                 assert sorted(fake.downloaded) == sorted(URLS)
 
 
+@pytest.mark.parametrize("mode", ["embed", "folder"])
+def test_markdown_downloads_only_remote_images_in_mixed_posts(mode, tmp_path):
+    thread = public_thread()
+    first = thread.posts[0]
+    uri = "data:image/png;base64," + base64.b64encode(SAMPLE_PNG).decode("ascii")
+    first.content += f'<img src="{uri}">'
+    first.images = [PostImage(URLS[0], ".png"), PostImage("DATA:" + uri[5:], ".png")]
+    fake = client()
+    messages = []
+    builder = MarkdownBuilder(fake, image_mode=mode, progress=messages.append)
+    text = builder.save(thread, output_dir=tmp_path).read_text(encoding="utf-8")
+    assert fake.downloaded == [URLS[0]] and builder.missing_images == []
+    assert text.count("![图片]") == 3 and text.lower().count("data:image/") == (3 if mode == "embed" else 2)
+    assert not any("base64" in message for message in messages)
+    if mode == "folder":
+        assert "正在下载 1 张图片…" in messages
+
+
 def test_txt_preserves_all_image_links_and_normalized_metadata() -> None:
     fake = client()
     text = TxtBuilder(fake).build(public_thread())
@@ -187,6 +205,20 @@ def test_filtered_bog_export_does_not_link_to_omitted_posts(builder_class) -> No
     text = builder_class(FakeClient(), image_mode="drop").build(thread, scope="po")
 
     assert "#p7001" not in text
+
+
+def test_external_anchor_does_not_override_bog_quote(artifacts_dir: Path) -> None:
+    thread = public_thread()
+    thread.posts[0].content = '<a href="https://example.org/t/7001">&gt;&gt;No.7001</a>'
+    markdown = MarkdownBuilder(client(), image_mode="drop").build(thread)
+    txt = TxtBuilder(client()).build(thread)
+    path = EpubBuilder(client(), image_mode="drop").save(thread, output_dir=artifacts_dir)
+    with zipfile.ZipFile(path) as archive:
+        xhtml = archive.read("OEBPS/text/post-0001.xhtml").decode("utf-8")
+    assert "[>>No.7001](#p7001)" in markdown
+    assert 'href="post-0002.xhtml#p7001"' in xhtml
+    assert ">>No.7001" in txt
+    assert all("example.org" not in result for result in (markdown, xhtml, txt))
 
 
 def test_filtered_epub_keeps_quote_text_without_a_dead_link(artifacts_dir: Path) -> None:
