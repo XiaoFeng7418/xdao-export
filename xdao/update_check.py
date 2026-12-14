@@ -216,7 +216,13 @@ def read_cache(path: Path | None = None) -> dict[str, Any] | None:
 
 
 def write_cache(
-    tag: str, url: str, path: Path | None = None, *, asset_url: str = ""
+    tag: str,
+    url: str,
+    path: Path | None = None,
+    *,
+    asset_url: str = "",
+    asset_name: str = "",
+    asset_size: int = 0,
 ) -> None:
     """记一笔。写不进去就算了 —— 不该因为记不住而报错。"""
     target = path or cache_path()
@@ -224,6 +230,8 @@ def write_cache(
         "tag": str(tag),
         "url": str(url),
         "asset_url": str(asset_url),
+        "asset_name": asset_name,
+        "asset_size": asset_size,
         "checked_at": time.time(),
     }
     try:
@@ -334,15 +342,7 @@ def check_for_update(
     if not force:
         cached = _fresh_cache(target, ttl)
         if cached is not None:
-            result = _result_from_tag(
-                str(cached.get("tag") or ""),
-                str(cached.get("url") or ""),
-                current,
-                reason="（24 小时内问过）",
-                asset_url=str(cached.get("asset_url") or ""),
-            )
-            result.from_cache = True
-            return result
+            return _result_from_release(cached, current, from_cache=True)
 
     query = fetcher or fetch_latest
     try:
@@ -357,53 +357,53 @@ def check_for_update(
         return UpdateResult(ok=False, current=current, reason=f"{type(exc).__name__}: {exc}")
     if not isinstance(info, ReleaseInfo) or not info.tag:
         return UpdateResult(ok=False, current=current, reason="接口没给出可用的版本号")
-    write_cache(info.tag, info.url, target, asset_url=info.asset_url)
-    return _result_from_tag(
+    write_cache(
         info.tag,
         info.url,
-        current,
+        target,
         asset_url=info.asset_url,
         asset_name=info.asset_name,
         asset_size=info.asset_size,
     )
+    return _result_from_release(info, current)
 
 
-def _result_from_tag(
-    tag: str,
-    url: str,
-    current: str,
-    *,
-    reason: str = "",
-    asset_url: str = "",
-    asset_name: str = "",
-    asset_size: int = 0,
+def _result_from_release(
+    info: ReleaseInfo, current: str, *, from_cache: bool = False
 ) -> UpdateResult:
-    if not tag:
-        return UpdateResult(ok=False, current=current, reason=reason or "没有版本号")
-    info = ReleaseInfo(
-        tag=tag,
-        url=url,
-        asset_url=asset_url,
-        asset_name=asset_name,
-        asset_size=asset_size,
-    )
+    # 软件可能刚升级过，只缓存发布信息，每次都要与当前版本重新比较。
     return UpdateResult(
         ok=True,
-        newer=is_newer(tag, current),
+        newer=is_newer(info.tag, current),
         current=current,
         latest=info,
-        reason=reason,
+        reason="（24 小时内问过）" if from_cache else "",
+        from_cache=from_cache,
     )
 
 
-def _fresh_cache(path: Path, ttl: float) -> dict[str, Any] | None:
+def _fresh_cache(path: Path, ttl: float) -> ReleaseInfo | None:
     payload = read_cache(path)
-    if not payload or not payload.get("tag"):
+    if not payload:
+        return None
+    tag = payload.get("tag")
+    if not isinstance(tag, str) or not tag.strip():
         return None
     try:
         checked_at = float(payload.get("checked_at"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if ttl < 0 or time.time() - checked_at > ttl:
+    # 系统时钟回拨或时间戳损坏时，不能让缓存一直有效。
+    if not 0 <= time.time() - checked_at <= ttl:
         return None
-    return payload
+
+    # 老缓存没有包名和大小，仍然可以用来提示版本。
+    name = payload.get("asset_name")
+    size = payload.get("asset_size")
+    return ReleaseInfo(
+        tag=tag,
+        url=str(payload.get("url") or ""),
+        asset_url=str(payload.get("asset_url") or ""),
+        asset_name=name if isinstance(name, str) else "",
+        asset_size=size if type(size) is int and 0 <= size < 2**63 else 0,
+    )

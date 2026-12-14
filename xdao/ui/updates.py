@@ -26,16 +26,16 @@ class UpdateController:
         """问一次 GitHub 有没有新版本。
 
         查完把结果写进运行日志：有新版本会带一个 ★，失败只说一句。
-        点按钮那次如果早就知道有新版本，会直接问「要不要打开下载页」；
-        启动时那次（``silent=True``）只写日志，不弹窗打扰。
+        启动时优先读缓存，只写日志。手动点「检查更新」时实时查询。
+        点「有新版本」时，先复核缓存中的版本，再用最新结果询问是否下载。
         """
         from .. import gui
 
         if self._checking_update or self._upgrading or not self._update_view_active():
             return
         result = self._update_result
-        if result is not None and not silent and getattr(result, "newer", False):
-            # 已经知道有新版本了，再点就直接问「去不去下载页」
+        offer_after_refresh = not silent and bool(getattr(result, "newer", False))
+        if offer_after_refresh and not getattr(result, "from_cache", False):
             self._offer_download(result)
             return
         self._checking_update = True
@@ -45,21 +45,20 @@ class UpdateController:
         # after() 会撞上 RuntimeError: main thread is not in main loop。
         self._update_queue = queue.Queue()
         gui.threading.Thread(
-            target=self._update_worker, args=(self._update_queue,), daemon=True
+            target=self._update_worker, args=(self._update_queue, not silent), daemon=True
         ).start()
-        self.root.after(120, self._poll_update)
+        self.root.after(120, self._poll_update, offer_after_refresh)
 
-    def _update_worker(self, box: queue.Queue) -> None:
+    def _update_worker(self, box: queue.Queue, force: bool = True) -> None:
         try:
             from .. import update_check
 
-            # force=True：点了按钮就是要现查，别拿一天的缓存糊弄人
-            result = update_check.check_for_update(force=True)
+            result = update_check.check_for_update(force=force)
         except Exception:  # noqa: BLE001 —— 查版本失败绝不能影响主流程
             result = None
         box.put(result)
 
-    def _poll_update(self) -> None:
+    def _poll_update(self, offer_after_refresh: bool = False) -> None:
         """在主线程里看一眼后台查完没有（和导出、监控用的是同一套做法）。"""
         if not self._update_view_active():
             self._checking_update = False
@@ -70,9 +69,16 @@ class UpdateController:
         try:
             result = box.get_nowait()
         except queue.Empty:
-            self.root.after(120, self._poll_update)
+            self.root.after(120, self._poll_update, offer_after_refresh)
             return
         self._update_done(result)
+        # 缓存可以提示新版，但下载地址必须来自这次主动查询。
+        if (
+            offer_after_refresh
+            and getattr(result, "newer", False)
+            and not getattr(result, "from_cache", False)
+        ):
+            self._offer_download(result)
 
     def _update_done(self, result: object) -> None:
         self._checking_update = False
@@ -85,6 +91,8 @@ class UpdateController:
         if result is None:
             return
         line = result.line() if hasattr(result, "line") else ""
+        if getattr(result, "from_cache", False):
+            line = f"[缓存] {line}"
         if getattr(result, "newer", False):
             self.log(f"★ {line}")
         elif getattr(result, "ok", False):
