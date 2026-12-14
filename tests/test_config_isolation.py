@@ -181,38 +181,39 @@ class _WorkingTk:
         return _FakeWindow()
 
 
-def test_display_skipped_during_call_marks_a_windows_run_dirty(monkeypatch, capsys):
-    """A Tk failure inside a test body must not pass silently on Windows."""
+def test_display_skips_in_gui_calls_fail_only_on_non_headless_runners(monkeypatch, capsys):
+    """Tk call-phase display failures fail Windows but not declared headless CI."""
     from types import SimpleNamespace
 
     monkeypatch.setattr(conftest, "_skips", [])
     monkeypatch.setenv("XDAO_HEADLESS", "0")
-    reason = "没有可用的显示环境：临时回归探针"
-    report = SimpleNamespace(
+    display = SimpleNamespace(
         when="call",
         skipped=True,
-        longrepr=("tests/test_window.py", 1, reason),
+        longrepr=("tests/test_window.py", 1, "没有可用的显示环境：临时回归探针"),
         nodeid="tests/test_window.py::test_tk_call",
     )
-
-    conftest.pytest_report_teststatus(report, None)
-    permission_reason = "这台机器不给普通用户建符号链接"
-    permission_report = SimpleNamespace(
+    clean_tree = SimpleNamespace(
         when="call",
         skipped=True,
-        longrepr=f"Skipped: {permission_reason}",
-        nodeid="tests/test_browser_login.py::test_sweep_leaves_a_symlink_with_our_name_alone",
+        longrepr="Skipped: No packaged artifact for v0.25.1 is available to inspect.",
+        nodeid="tests/test_build_zip.py::test_pe_product_version_reads_the_exe_of_this_repository_when_there_is_one",
     )
-    conftest.pytest_report_teststatus(permission_report, None)
-    assert conftest._skips == [
-        (report.nodeid, reason),
-        (permission_report.nodeid, permission_reason),
-    ]
+    conftest.pytest_report_teststatus(display, None)
+    conftest.pytest_report_teststatus(clean_tree, None)
 
     session = SimpleNamespace(exitstatus=0)
     conftest.pytest_sessionfinish(session, 0)
     assert session.exitstatus == 1
     assert "test_tk_call" in capsys.readouterr().out
+
+    monkeypatch.setattr(conftest, "_skips", [])
+    monkeypatch.setenv("XDAO_HEADLESS", "1")
+    conftest.pytest_report_teststatus(display, None)
+    conftest.pytest_report_teststatus(clean_tree, None)
+    headless = SimpleNamespace(exitstatus=0)
+    conftest.pytest_sessionfinish(headless, 0)
+    assert headless.exitstatus == 0
 
 
 def test_display_problem_remembers_a_missing_display(monkeypatch):
