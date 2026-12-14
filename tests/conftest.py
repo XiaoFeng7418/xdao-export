@@ -24,7 +24,7 @@ ARTIFACTS_ROOT = Path(__file__).resolve().parent.parent / ".test-artifacts"
 # 其实是 `tk.Tk()` 偶发抛 TclError，模块级夹具一挂就带走一整组界面用例
 # （`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）。
 # 最坏情况量到过 45 条无声消失，而报告里一个 failed 都没有。
-# 所以这里盯的是「跳过的是否只有那两条显式开关的实际运行环境用例」。
+# 所以这里盯的是「跳过的是否只有获准的真机用例或无头界面用例」。
 #
 # 两条使用约定：
 # 1) **跳过必须写 reason=**。白名单是按理由**文本**匹配的，`skipif(sys.platform != "win32")`
@@ -59,8 +59,8 @@ _skips: list[tuple[str, str]] = []
 
 
 def pytest_report_teststatus(report, config):
-    """收集跳过项。写成 hook 是因为它比 `-rs` 的文本解析稳。"""
-    if report.when == "setup" and report.skipped:
+    """收集所有阶段的跳过项，避免测试正文里的跳过绕过整套测试守卫。"""
+    if report.skipped:
         reason = ""
         if isinstance(report.longrepr, tuple) and len(report.longrepr) == 3:
             reason = str(report.longrepr[2])

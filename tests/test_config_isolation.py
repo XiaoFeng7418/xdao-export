@@ -181,6 +181,29 @@ class _WorkingTk:
         return _FakeWindow()
 
 
+def test_display_skipped_during_call_marks_a_windows_run_dirty(monkeypatch, capsys):
+    """A Tk failure inside a test body must not pass silently on Windows."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(conftest, "_skips", [])
+    monkeypatch.setenv("XDAO_HEADLESS", "0")
+    reason = "没有可用的显示环境：临时回归探针"
+    report = SimpleNamespace(
+        when="call",
+        skipped=True,
+        longrepr=("tests/test_window.py", 1, reason),
+        nodeid="tests/test_window.py::test_tk_call",
+    )
+
+    conftest.pytest_report_teststatus(report, None)
+    assert conftest._skips == [(report.nodeid, reason)]
+
+    session = SimpleNamespace(exitstatus=0)
+    conftest.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1
+    assert "test_tk_call" in capsys.readouterr().out
+
+
 def test_display_problem_remembers_a_missing_display(monkeypatch):
     """探到没有显示环境就把结论存住：第二次直接返回，不再去建窗口。"""
     fake = _NoDisplayTk()
