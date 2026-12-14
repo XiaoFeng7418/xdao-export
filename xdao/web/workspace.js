@@ -122,7 +122,8 @@ async function start(kind) {
         prefs.page_workers = state.workers;
         $("[name=page_workers]").value = state.workers;
       }
-      $("output").textContent = state.message;
+      $("output").textContent = state.running && $("#cancel").disabled
+        ? "正在停止，请等待当前操作结束…" : state.message;
       if (state.total) {
         $("progress").max = state.total;
         $("progress").value = state.done;
@@ -185,9 +186,13 @@ async function connect() {
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
   bind("cancel",async () => {
-    await request("cancel");
     $("#cancel").disabled = true;
-    $("output").textContent = "正在停止，请等待当前操作结束…";
+    try {
+      await request("cancel");
+    } catch (error) {
+      $("#cancel").disabled = false;
+      throw error;
+    }
   });
   lock(false);
 }

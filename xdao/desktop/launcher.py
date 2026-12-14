@@ -1,4 +1,4 @@
-"""Opt-in Windows host. Import pywebview only after the CLI dispatch is complete."""
+"""Windows desktop host. Import pywebview only after the CLI dispatch is complete."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -81,11 +82,12 @@ def _open(webview, probe: str) -> bool:
     webview.settings["ALLOW_DOWNLOADS"] = False
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
     title = f"{WINDOW_TITLE} · {probe}" if probe else WINDOW_TITLE
+    settings = AppSettings.load()
     html = document()
     window = webview.create_window(
         title, html=html, width=width, height=height, min_size=minimum,
         frameless=False, easy_drag=False, resizable=True, text_select=True,
-        background_color=PALETTES["light"][0],
+        background_color=PALETTES.get(settings.theme_name, PALETTES["light"])[0],
     )
     ready = threading.Event()
     closed = threading.Event()
@@ -101,7 +103,7 @@ def _open(webview, probe: str) -> bool:
                                            save_filename=suggested_filename() if action == "saveWatch" else "")
         return result[0] if result else None
 
-    service = Service(AppSettings.load(), choose)
+    service = Service(settings, choose)
 
     def desktop(action, data):
         if action == "classic":
@@ -138,10 +140,16 @@ def _open(webview, probe: str) -> bool:
             return False
         return True
 
+    def runtime_initialized(_sender, args):
+        if not args.IsSuccess:
+            failures.append("WebView2 Runtime 初始化失败。")
+            window.native.Close()
+
     def before_show():
         nonlocal hwnd
         try:
             view = window.native.webview
+            view.CoreWebView2InitializationCompleted += runtime_initialized
             view.NavigationStarting += navigation_guard(html)
             view.AllowExternalDrop = False
             hwnd = window.native.Handle.ToInt64()
@@ -175,7 +183,11 @@ def _open(webview, probe: str) -> bool:
     timer = threading.Thread(target=watchdog, daemon=True)
     timer.start()
     try:
-        webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True)
+        # pywebview removes its private profile on exit. Keep a unique parent alive
+        # so TemporaryDirectory can retry cleanup after WebView2 releases its handles.
+        with tempfile.TemporaryDirectory(prefix="xdao-web-", ignore_cleanup_errors=True) as temp:
+            webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True,
+                          storage_path=str(Path(temp) / "runtime"))
     finally:
         closed.set()
     if failures:
@@ -185,27 +197,33 @@ def _open(webview, probe: str) -> bool:
     return service.switch_to_classic
 
 
-def run_desktop() -> int:
+def run_desktop(*, automatic: bool = False) -> int:
+    """Explicit WebView requests and diagnostic probes must never silently start Tk."""
     probe = os.environ.get("XDAO_DESKTOP_PROBE", "")
     if len(probe) != 32 or not probe.isalnum():
         probe = ""
     try:
         if sys.platform != "win32" or sys.version_info < (3, 11):
-            raise RuntimeError("WebView2 桌面预览需要 Windows 和 Python 3.11 或更高版本。")
+            raise RuntimeError("WebView2 桌面端需要 Windows 和 Python 3.11 或更高版本。")
         import webview
 
-        if _open(webview, probe):
-            from ..gui import run
-
-            run()
-        return 0
+        classic = _open(webview, probe)
     except Exception as exc:
-        message = (f"桌面预览启动失败：{exc}\n请检查 WebView2 Runtime 和 requirements/desktop.txt。"
-                   "\n清除 XDAO_UI 或设为 tk 可使用经典界面。")
-        if sys.stderr is not None:
-            print(message, file=sys.stderr)
-        elif not probe and sys.platform == "win32":
-            import ctypes
+        if not automatic or probe:
+            message = (f"桌面端启动失败：{exc}\n请检查 WebView2 Runtime 和 requirements/desktop.txt。"
+                       "\n将 XDAO_UI 设为 tk 可使用经典界面。")
+            if sys.stderr is not None:
+                print(message, file=sys.stderr)
+            elif not probe and sys.platform == "win32":
+                import ctypes
 
-            ctypes.windll.user32.MessageBoxW(None, message, WINDOW_TITLE, 0x10)
-        return 1
+                ctypes.windll.user32.MessageBoxW(None, message, WINDOW_TITLE, 0x10)
+            return 1
+        classic = True
+        if sys.stderr is not None and not isinstance(exc, ModuleNotFoundError):
+            print(f"WebView2 不可用，正在打开经典界面（{type(exc).__name__}）。", file=sys.stderr)
+    if classic:
+        from ..gui import run
+
+        run()
+    return 0

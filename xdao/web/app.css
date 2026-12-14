@@ -103,7 +103,7 @@ body.focus { grid-template-columns:minmax(0,1fr); }
 #level { width:auto; padding:6px; margin:0; background:var(--paper); }
 #logs,#targets { list-style:none; }
 #logs { padding:8px 18px; border-radius:12px; background:var(--paper); border:1px solid var(--line); }
-#logs:empty::after,#targets:empty::after { display:block; color:var(--muted); text-align:center; padding:38px 0; content:'暂无匹配的日志'; }
+#logs:not(:has(li:not([hidden])))::after,#targets:empty::after { display:block; color:var(--muted); text-align:center; padding:38px 0; content:'暂无匹配的日志'; }
 #logs li { padding-block:10px; line-height:1.6; font-size:13px; overflow-wrap:anywhere; white-space:pre-wrap; }
 #logs li+li,#targets li+li { border-top:1px solid var(--line); }
 #logs time { color:var(--light); font:12px Consolas,monospace; padding-right:10px; }
@@ -118,6 +118,7 @@ dialog header { height:65px; }
 dialog .scroll { padding:10px var(--pad) 24px; flex:auto; }
 dialog footer { padding-block:16px; }
 #targets:empty::after { content:'将导出区的串添加到这里，按所选格式定时备份。'; padding:18px 0; font-size:13px; }
+#cacheFolder { margin-top:10px; }
 #targets li { padding:6px 0; overflow-wrap:anywhere; }
 #toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); max-width:min(450px,90vw); background:var(--text); color:var(--paper); font-size:14px; border-radius:10px; box-shadow:var(--shadow); padding:12px 18px; overflow-wrap:anywhere; white-space:pre-line; }
 @media(max-height:700px) {

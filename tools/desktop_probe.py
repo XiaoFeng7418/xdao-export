@@ -40,7 +40,7 @@ def measure(command: list[str], timeout: float) -> tuple[float, float]:
 def _measure(command: list[str], timeout: float, appdata: str) -> tuple[float, float]:
     marker = uuid.uuid4().hex
     title = f"{WINDOW_TITLE} · {marker}"
-    env = dict(os.environ, APPDATA=appdata, XDAO_UI="webview", XDAO_DESKTOP_PROBE=marker)
+    env = dict(os.environ, APPDATA=appdata, XDAO_UI="auto", XDAO_DESKTOP_PROBE=marker)
     start = time.perf_counter()
     proc = subprocess.Popen(command, cwd=ROOT, env=env)
     shown = None

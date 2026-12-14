@@ -358,7 +358,7 @@ def pyinstaller_command(
     static analysis. Explicitly listing ``tools.pdf_diag`` includes it in the package.
     """
     # Opt in explicitly so a desktop dependency installed in the developer environment
-    # can never silently turn a classic release into an experimental build.
+    # does not silently add the desktop host to the classic-only build.
     ui = ["--exclude-module", "webview"]
     if desktop:
         ui = ["--add-data", f"{ROOT / 'xdao' / 'web'}:xdao/web", "--hidden-import", "webview.platforms.edgechromium"]
@@ -445,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001 —— 编码修不好也不该挡住打包
             pass
     parser = argparse.ArgumentParser(description="打免安装包并生成 .sha256")
-    parser.add_argument("--desktop", action="store_true", help="同时打入可选的 WebView2 桌面预览")
+    parser.add_argument("--desktop", action="store_true", help="打包 WebView2 桌面端及经典 Tk 备用界面")
     parser.add_argument("--out", default="dist", help="产物目录（默认 ./dist）")
     parser.add_argument(
         "--release-dir",

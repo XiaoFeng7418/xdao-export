@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from xdao.desktop import launcher  # noqa: E402
+from xdao.cache import CachedThread, ThreadMeta  # noqa: E402
+from xdao.client import Post  # noqa: E402
+from xdao.desktop import launcher, tasks  # noqa: E402
+from xdao.settings import AppSettings  # noqa: E402
 
 SAMPLE = {
     "site": "xdao", "id": "12345678", "title": "海边的日子，和一座白色灯塔", "pages": 3, "replies": 47,
@@ -55,7 +58,8 @@ def wait_for(window, expression: str) -> None:
         if window.evaluate_js(expression):
             return
         time.sleep(0.05)
-    raise TimeoutError(expression)
+    detail = window.evaluate_js('[ $("#toast").textContent, $("output").textContent ]')
+    raise TimeoutError(f"{expression} {detail}")
 
 
 def inspect_window(window, out: Path) -> None:
@@ -83,16 +87,46 @@ def inspect_window(window, out: Path) -> None:
             assert read('document.body.classList.contains("focus")')
             run('$("#expand").click()')
     run('$("#thread").value="https://www.nmbxd.com/t/12345678"')
-    run('showPreview(' + json.dumps(SAMPLE) + ')')
+    run('$("#preview").click()')
+    wait_for(window, '!!reading && !$("#start").disabled')
+    assert read('reading.id === "12345678" && !!$("iframe").srcdoc')
     for theme, suffix in [("light", ""), ("dark", "-dark")]:
-        run(f'mode="{theme}"; applyTheme()')
+        if read('document.documentElement.dataset.theme') != theme:
+            run('$("#theme").click()')
         time.sleep(0.55)
         assert read(f'document.documentElement.dataset.theme === "{theme}"')
         capture(window, out / f"screenshot{suffix}.png")
-    run('showPreview({...reading, title:"<b>Title</b>", posts:[{text:"<em>Post</em>"}]})')
+    run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
+    assert read('!reading && $("iframe").hidden')
+    run('$("#preview").click()')
+    wait_for(window, '!!reading && !$("#start").disabled')
     time.sleep(0.18)
     assert read('''$("iframe").contentDocument === null && !$("iframe").sandbox.length &&
         $("iframe").srcdoc.includes("&lt;b&gt;Title") && $("iframe").srcdoc.includes("&lt;em&gt;Post")''')
+
+
+def exercise_controls(window, output: Path, watching: threading.Event) -> None:
+    run = window.run_js
+    run('$("#settings").click(); $("[name=export_font_size]").value=17; $("#save").click()')
+    wait_for(window, '!$("#preferences").open')
+    assert AppSettings.load().export_font_size == 17
+    run('$("[value=txt]").click(); window.dispatchEvent(new KeyboardEvent("keydown",{ctrlKey:true,key:"Enter"}))')
+    wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
+    assert len(list(output.glob("*.txt"))) == 1
+    run('$("#watch").click(); $("#add").click()')
+    wait_for(window, '!$("#loop").disabled && $("#targets").children.length === 1')
+    run('$("[name=notify]").checked=false; $("#loop").click()')
+    assert watching.wait(5)
+    wait_for(window, '!$("#cancel").hidden && !$("#monitor").open')
+    run('$("#cancel").click()')
+    wait_for(window, '!$("#start").disabled && $("output").textContent === "已停止监控"')
+    run('$("#watch").click(); $("#targets button").click()')
+    wait_for(window, '$("#loop").disabled && !$("#targets").children.length')
+    assert not AppSettings.load().watch_targets
+    run('$("#monitor").close(); $("#settings").click(); $("#classic").click()')
+    if not window.events.closed.wait(10):
+        raise TimeoutError("切换经典界面超时")
+    print("PASS: preview, isolation, themes, preferences, Ctrl+Enter export, monitoring and cancellation", flush=True)
 
 
 def main() -> int:
@@ -104,26 +138,61 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     create = webview.create_window
     errors = []
+    watching = threading.Event()
+    classic = []
+
+    def preview(settings, entry):
+        if entry == "1000":
+            return dict(SAMPLE, title="<b>Title</b>", posts=[dict(SAMPLE["posts"][0], text="<em>Post</em>")])
+        assert entry == SAMPLE["id"]
+        return SAMPLE
+
+    def fetch(_self, entry, **kwargs):
+        post = Post(1000, "Alpha", "", "", "离线导出样本", "", "", "", 0, is_po=True)
+        return CachedThread(ThreadMeta(int(entry), "测试", "Alpha", 1), [post])
+
+    def watch(client, targets, output, interval, stop_event, **kwargs):
+        watching.set()
+        if not stop_event.wait(12):
+            raise TimeoutError("监控未能取消")
+
+    def classic_app(root):
+        app = original_app(root, maintenance=False)
+        root.after(350, root.destroy)
+        classic.append(True)
+        return app
 
     def create_test_window(*a, **kw):
         window = create(*a, **kw)
+        window.create_confirmation_dialog = lambda *args: True
 
         def inspect():
             try:
                 inspect_window(window, args.out)
+                exercise_controls(window, output, watching)
             except Exception as exc:
                 errors.append(exc)
-            finally:
                 window.destroy()
 
         window.events.loaded += inspect
         return window
 
+    from xdao import gui
+
+    original_app = gui.App
     with tempfile.TemporaryDirectory() as appdata, patch.dict(os.environ, APPDATA=appdata), \
-            patch.object(webview, "create_window", create_test_window):
-        launcher._open(webview, "")
+            patch.object(webview, "create_window", create_test_window), patch.object(gui, "App", classic_app), \
+            patch.object(tasks, "preview", preview), patch.object(tasks.CachedThreadFetcher, "fetch", fetch), \
+            patch.object(tasks.watcher, "watch_forever", watch):
+        output = Path(appdata) / "output"
+        if not AppSettings(output_dir=str(output)).save():
+            raise RuntimeError("无法初始化演示配置")
+        status = launcher.run_desktop()
     if errors:
         raise errors[0]
+    if status or not classic:
+        raise RuntimeError("未能切换至经典界面")
+    print("PASS: WebView2 to Tk", flush=True)
     return 0
 
 

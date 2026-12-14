@@ -34,12 +34,47 @@ assert not set(sys.modules).intersection({'webview', 'pythonnet', 'clr', 'xdao.d
                    env=dict(os.environ, XDAO_UI="webview"))
 
 
-def test_launch_is_opt_in_after_cli_dispatch(monkeypatch):
+@pytest.mark.parametrize(("mode", "platform", "version", "expected"), [
+    (None, "win32", (3, 13), "auto"), ("auto", "win32", (3, 11), "auto"),
+    ("webview", "win32", (3, 13), "explicit"), ("tk", "win32", (3, 13), "tk"),
+    (None, "linux", (3, 13), "tk"), (None, "win32", (3, 10), "tk"),
+])
+def test_ui_selection_after_cli_dispatch(monkeypatch, mode, platform, version, expected):
     import main
 
-    monkeypatch.setenv("XDAO_UI", "webview")
-    monkeypatch.setattr(launcher, "run_desktop", lambda: 34)
-    assert main.main([]) == 34
+    if mode is None:
+        monkeypatch.delenv("XDAO_UI", raising=False)
+    else:
+        monkeypatch.setenv("XDAO_UI", mode)
+    calls = []
+    monkeypatch.setattr(main, "sys", SimpleNamespace(platform=platform, version_info=version))
+    monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
+    monkeypatch.setattr(launcher, "run_desktop", lambda automatic: calls.append("auto" if automatic else "explicit") or 0)
+    assert main.main([]) == 0
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("outcome", ["missing", "failed", "switch", "close"])
+def test_automatic_fallback_does_not_mask_probe_errors(monkeypatch, outcome):
+    calls = []
+    monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
+    monkeypatch.setitem(sys.modules, "webview", None if outcome == "missing" else SimpleNamespace())
+    monkeypatch.setattr(launcher, "sys", SimpleNamespace(platform="win32", version_info=(3, 13), stderr=sys.stderr))
+    monkeypatch.delenv("XDAO_DESKTOP_PROBE", raising=False)
+
+    def open_window(host, marker):
+        if outcome == "failed":
+            raise RuntimeError("Renderer unavailable")
+        return outcome == "switch"
+
+    monkeypatch.setattr(launcher, "_open", open_window)
+    assert launcher.run_desktop(automatic=True) == 0
+    assert calls == ([] if outcome == "close" else ["tk"])
+    if outcome in ("failed", "missing"):
+        assert launcher.run_desktop() == 1
+        monkeypatch.setenv("XDAO_DESKTOP_PROBE", "a" * 32)
+        assert launcher.run_desktop(automatic=True) == 1
+        assert calls == ["tk"]
 
 
 def test_host_is_lazy_and_reports_unavailable_platform(monkeypatch, capsys):
