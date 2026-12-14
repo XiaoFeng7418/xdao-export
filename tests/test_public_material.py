@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import subprocess
 import tokenize
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
 
+from xdao.appinfo import GITHUB_REPO
+
 ROOT = Path(__file__).resolve().parents[1]
-SELF = "tests/test_public_material.py"
 
 ALLOWED_THREADS = frozenset({"50000001", "50577215", "11689471", "12345678"})
 ALLOWED_USER_DIRS = frozenset({"你", "<你", "...", "me"})
@@ -27,22 +30,20 @@ ALLOWED_EMAIL_DOMAINS = frozenset(
     {"users.noreply.github.com", "example.com", "example.org", "example.net", "example.invalid"}
 )
 
-# Join sensitive literals so the guard does not report its own rule definitions.
-_PRIVATE_MARKERS = (
-    "".join(("\u6653", "\u98ce")),
-    "".join(("Phillip", " ", "Deng")),
-    "".join(("145", "15")),
-    "".join(("python", "3129")),
-    "".join(("\u5c0f", "\u73a9", "\u610f")),
-    "".join(("gh", "cli")),
-    "".join(("1920", "x", "1080")),
-    "".join(("1920", "\u00d7", "1080")),
+# Keep private names out of source (including fixtures) and failure reports.
+# A local release check may supply additional literal terms, one per line.
+POSIX_USER_DIR = re.compile(r"(?<![\w/.:])/(?:home|Users)/[^/\s]+/")
+_OWNER = GITHUB_REPO.split("/", 1)[0]
+_OWNER_PREFIX = _OWNER.rstrip("0123456789")
+USERNAME_VARIANT = re.compile(
+    rf"\b{re.escape(_OWNER_PREFIX)}(?!{re.escape(_OWNER[len(_OWNER_PREFIX):])})", re.IGNORECASE
 )
-PRIVATE_MARKER = re.compile(
-    r"\b" + "".join(("D", "S", "H")) + r"\b|" + "|".join(map(re.escape, _PRIVATE_MARKERS)),
-    re.IGNORECASE,
-)
-USERNAME_VARIANT = re.compile(r"\b" + "Xiao" + "Feng" + r"(?!7418)", re.IGNORECASE)
+
+
+@lru_cache(maxsize=1)
+def _local_markers(raw: str) -> tuple[str, ...]:
+    return tuple(term.strip().casefold() for term in raw.splitlines() if term.strip())
+
 
 _CONVERSATION_PARTS = (
     ("更换", "模型"), ("夜", "班"), ("我替", "用户"),
@@ -178,8 +179,8 @@ def _narrative_surfaces(relative: str, text: str) -> list[tuple[int, str]]:
     ]
 
 
-def _display(found: list[tuple[str, int, str]]) -> str:
-    return "\n".join(f"  {path}:{line}: {text[:180]}" for path, line, text in found)
+def _display(found: list[tuple[str, int]]) -> str:
+    return "\n".join(f"  {path}:{line}" for path, line in found)
 
 
 def _obviously_synthetic(value: str) -> bool:
@@ -187,7 +188,13 @@ def _obviously_synthetic(value: str) -> bool:
 
 
 def _has_private_marker(text: str) -> bool:
-    return bool(PRIVATE_MARKER.search(text) or USERNAME_VARIANT.search(text))
+    if POSIX_USER_DIR.search(text) or USERNAME_VARIANT.search(text):
+        return True
+    markers = _local_markers(os.environ.get("XDAO_PRIVATE_MARKERS", ""))
+    if not markers:
+        return False
+    folded = text.casefold()
+    return any(marker in folded for marker in markers)
 
 
 def _has_community_address(text: str) -> bool:
@@ -222,7 +229,7 @@ def _question_residue(text: str) -> bool:
 
 
 def test_public_material_has_no_private_identifiers_or_conversation_artifacts() -> None:
-    bad: list[tuple[str, int, str]] = []
+    bad: list[tuple[str, int]] = []
     for relative, text in _tracked_text_files():
         for number, line in enumerate(text.splitlines(), 1):
             if (
@@ -231,7 +238,7 @@ def test_public_material_has_no_private_identifiers_or_conversation_artifacts() 
                 or CHAT_ID.search(line)
                 or re.search("发" + "给我" + "|发" + "我" + "|我替" + "用户", line)
             ):
-                bad.append((relative, number, line.strip()))
+                bad.append((relative, number))
         for number, surface in _narrative_surfaces(relative, text):
             if (
                 CONVERSATION.search(surface)
@@ -241,16 +248,16 @@ def test_public_material_has_no_private_identifiers_or_conversation_artifacts() 
                 or FIRST_PERSON.search(surface)
                 or (USER_STORY_FILES.match(relative) and USER_STORY.search(surface))
             ):
-                bad.append((relative, number, surface.strip()))
+                bad.append((relative, number))
     assert not bad, "Private identifiers or conversation artifacts remain:\n" + _display(bad)
 
 
 def test_narrative_text_has_no_rhetorical_questions() -> None:
-    bad: list[tuple[str, int, str]] = []
+    bad: list[tuple[str, int]] = []
     for relative, text in _tracked_text_files():
         for number, surface in _narrative_surfaces(relative, text):
             if re.search(r"为什么|到底", surface) or _question_residue(surface):
-                bad.append((relative, number, surface.strip()))
+                bad.append((relative, number))
     assert not bad, "Question-style wording remains in documentation or source commentary:\n" + _display(bad)
 
 
@@ -279,7 +286,7 @@ def test_question_guard_preserves_url_queries_and_regex_syntax() -> None:
 
 
 def test_example_thread_identifiers_are_registered_or_synthetic() -> None:
-    bad: list[tuple[str, int, str]] = []
+    bad: list[tuple[str, int]] = []
     for relative, text in _tracked_text_files():
         for number, line in enumerate(text.splitlines(), 1):
             for match in BARE_ID.finditer(line):
@@ -290,32 +297,43 @@ def test_example_thread_identifiers_are_registered_or_synthetic() -> None:
                     continue
                 if re.search(r"字节数\s*$", line[: match.start()]):
                     continue
-                bad.append((relative, number, line.strip()))
+                bad.append((relative, number))
     for relative, text in _tracked_text_files():
         for number, line in enumerate(text.splitlines(), 1):
             for match in THREAD_IN_TEXT.finditer(line):
                 value = match.group(1) or match.group(2)
                 if value not in ALLOWED_THREADS and not _obviously_synthetic(value):
-                    bad.append((relative, number, line.strip()))
+                    bad.append((relative, number))
                     break
     assert not bad, "Unregistered thread identifiers remain:\n" + _display(bad)
 
 
+def test_privacy_guard_uses_local_markers_and_redacts_reports(monkeypatch) -> None:
+    monkeypatch.setenv("XDAO_PRIVATE_MARKERS", "  Fictional.Note  \n\nSample+Path")
+    assert _has_private_marker("prefix FICTIONAL.NOTE suffix")
+    assert _has_private_marker("Sample+Path")
+    assert not _has_private_marker("fictional-note")
+    assert _has_private_marker("/home/" + "exampleuser/Downloads")
+    assert _has_private_marker("/Users/" + "exampleuser/Documents")
+    assert not _has_private_marker("https://example.org/home/page")
+    assert _display([("doc.md", 8)]) == "  doc.md:8"
+
+
 def test_no_personal_directories_credentials_or_real_email_addresses() -> None:
-    bad: list[tuple[str, int, str]] = []
+    bad: list[tuple[str, int]] = []
     for relative, text in _tracked_text_files():
         for number, line in enumerate(text.splitlines(), 1):
             if _has_private_marker(line):
-                bad.append((relative, number, line.strip()))
+                bad.append((relative, number))
             for match in USER_DIR.finditer(line):
                 if match.group(1) not in ALLOWED_USER_DIRS:
-                    bad.append((relative, number, line.strip()))
+                    bad.append((relative, number))
             if TOKEN.search(line):
-                bad.append((relative, number, line.strip()))
+                bad.append((relative, number))
             for match in USERHASH.finditer(line):
                 if match.group(1) not in ALLOWED_USERHASHES:
-                    bad.append((relative, number, line.strip()))
+                    bad.append((relative, number))
             for match in EMAIL.finditer(line):
                 if match.group(1).lower() not in ALLOWED_EMAIL_DOMAINS:
-                    bad.append((relative, number, line.strip()))
+                    bad.append((relative, number))
     assert not bad, "Personal paths, credentials, or unapproved email addresses remain:\n" + _display(bad)

@@ -15,15 +15,15 @@
   <img src="docs/screenshot.png" alt="WebView2 workspace with export controls on the left and a thread preview with quoted replies on the right" width="100%">
 </picture>
 
-Windows screenshot from the 2026 source tree with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
+Windows desktop workspace with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-The project is stable and maintained as needed. The 2026 refresh is complete in source. The [v0.24.2 release](docs/releases/RELEASE_NOTES_v0.24.2.md) predates this interface. The desktop UI is in Chinese. [Run from source](#run-from-source) to try the workspace shown above.
+The project is stable and maintained as needed. The [v0.25.0 Windows release](docs/releases/RELEASE_NOTES_v0.25.0.md) opens the WebView2 workspace by default and falls back to the classic interface if the system runtime is unavailable. The desktop UI is in Chinese.
 
 ## Your first export in three steps
 
-1. **Download and unzip.** Get `xdao-export-v0.24.2-win64.zip` and `xdao-export-v0.24.2-win64.zip.sha256` from the official **v0.24.2** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
-2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. X island guests can read the first 100 pages. Choose “登录 / 设置饼干” to sign in for longer threads.
-3. **Choose a format and destination.** Try HTML with embedded images for a single offline file. Click “开始导出” and follow the progress and log on the right.
+1. **Download and unzip.** Get `xdao-export-v0.25.0-win64.zip` and `xdao-export-v0.25.0-win64.zip.sha256` from the official **v0.25.0** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
+2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. X island guests can read the first 100 pages. For longer threads, switch to classic mode from “设置” and sign in via “登录 / 设置饼干”.
+3. **Choose a format and destination.** Click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` to export.
 
 The portable build is unsigned. Check its source before opening it. Login cookies are stored **unencrypted** on your device.
 
@@ -33,8 +33,8 @@ The portable build is unsigned. Check its source before opening it. Login cookie
 Put the zip and checksum file in the same folder, then run in PowerShell:
 
 ```powershell
-Get-FileHash .\xdao-export-v0.24.2-win64.zip -Algorithm SHA256
-Get-Content .\xdao-export-v0.24.2-win64.zip.sha256
+Get-FileHash .\xdao-export-v0.25.0-win64.zip -Algorithm SHA256
+Get-Content .\xdao-export-v0.25.0-win64.zip.sha256
 ```
 
 The SHA256 values should match. This verifies the downloaded bytes against the published checksum; it does not replace checking the download source or protect against both release assets being replaced together.
@@ -56,7 +56,7 @@ Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox 
 
 | Goal | Try | Details |
 | --- | --- | --- |
-| Read offline | HTML with embedded images or an image folder | Keep reply numbers, references, author IDs and original-poster markers. The source version adds theme controls and a lightbox |
+| Read offline | HTML with embedded images or an image folder | Keep reply numbers, references, author IDs and original-poster markers. Switch themes or open images in a lightbox |
 | Read on an e-reader or print | EPUB or PDF | One EPUB per thread. PDF requires a local Chromium browser. If rendering fails, the app saves HTML and explains why |
 | Organize an archive | Markdown or TXT, with author and range filters | Customize filenames. Merge threads in HTML, PDF, Markdown or TXT |
 | Resume a batch | Cached pages and images, incremental updates | Retry failed items or skip existing exports |

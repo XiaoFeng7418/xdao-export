@@ -2,8 +2,9 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
-## 未发布 · 2026 桌面与阅读器更新
+## [v0.25.0](docs/releases/RELEASE_NOTES_v0.25.0.md) · 双界面桌面版与导出前预览
 
+- Windows 免安装包默认使用 WebView2，保留经典 Tk 界面和 CLI。支持隔离文字预览、专注阅读、任务日志筛选和串监控。
 - 主窗口重排导出步骤，增加日志错误定位、可折叠筛选和 Windows 主题适配。
 - 离线 HTML 支持跟随系统和手动切换主题，改进阅读导航、EPUB 排版和 PDF 打印样式。
 - 拆分界面与浏览器模块，保留原有入口和配置，限制连续日志刷新与图片预取的开销。

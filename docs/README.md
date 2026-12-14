@@ -14,12 +14,12 @@
 | [代码签名现状](SIGNING.md) | 当前未签名状态、完整性校验和历史流程 |
 | [MIT License](../LICENSE) | 项目许可与版权 |
 
-界面预览：[浅色模式](screenshot.png) · [深色模式](screenshot-dark.png)。两张图均来自 2026 源码版的真实 WebView2 窗口，使用虚构串内容与演示配置。
+界面预览：[浅色模式](screenshot.png) · [深色模式](screenshot-dark.png)。两张图均来自 Windows 桌面版的真实 WebView2 窗口，使用虚构串内容与演示配置。
 
 ## 版本与维护记录
 
 - [更新记录](../CHANGELOG.md) · [贡献指南](../CONTRIBUTING.md) · [安全反馈](../SECURITY.md)
-- [v0.24.2 发布说明](releases/RELEASE_NOTES_v0.24.2.md)：当前版本说明与附件名称。
+- [v0.25.0 发布说明](releases/RELEASE_NOTES_v0.25.0.md)：当前版本说明与附件名称。
 - [v0.23.0 发布说明](releases/RELEASE_NOTES_v0.23.0.md)：历史版本的界面与文件名修复记录。
 - [官方发布](https://github.com/XiaoFeng7418/xdao-export/releases)：当前免安装包；历史变更说明见[历史归档](releases/)。
 - [维护规范](../MAINTENANCE.md)：架构、界面设计系统、公开材料约定、测试与发布护栏。

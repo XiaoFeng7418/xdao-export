@@ -15,7 +15,7 @@
 1. 从 GitHub Release 下载 zip 与同名 `.sha256` 文件。
 2. 使用 `Get-FileHash` 或其他 SHA-256 工具计算 zip 摘要。
 3. 将计算结果与 `.sha256` 文件中的摘要比较；不一致时不要运行或分发该包。
-4. 也可以从源码执行 `python tools/build_zip.py` 重新构建并进行比较。
+4. 也可以从对应标签执行 `python tools/build_zip.py --desktop` 构建双界面包。构建环境与时间戳可能影响压缩包摘要。
 
 摘要校验只能确认下载字节与发布页附带的校验文件一致，不能替代对发布账户和来源的审查。
 

@@ -6,7 +6,7 @@
 ## 当前源码版维护要点
 
 - `xdao/gui.py` 与 `xdao/browser_login.py` 保留对外名称及兼容入口。布局与控制器在 `xdao/ui/`，浏览器发现和生命周期在 `xdao/browser/`。检查原模块上的 monkeypatch、源码断言与导入路径。
-- Windows 源码版在 CLI 分流后才加载 `xdao/desktop/launcher.py`。`auto` 优先选 WebView2，启动失败回退 Tk。不要在 CLI、核心模块或测试收集时导入 pywebview 或 .NET。
+- Windows 桌面版在 CLI 分流后才加载 `xdao/desktop/launcher.py`。`auto` 优先选 WebView2，启动失败回退 Tk。不要在 CLI、核心模块或测试收集时导入 pywebview 或 .NET。
 - `xdao/web/` 只放随包静态资源。正文用独立文档的文本节点渲染，保留空权限 `sandbox`、子文档 CSP 和主窗口导航限制。桥接命令、可修改和可返回的字段均使用显式清单。不要把登录凭据或代理配置交给页面。
 - 经典界面主线程用 `self.root.after(...)` 分批消费队列，后台线程不调用 Tk。颜色从当前 `_PAL` 取值。按 940×680 最小窗口及 Windows CI 的 1024×768 屏幕检查滚动、焦点和切换主题后的文字。
 - Windows 下按[桌面版指南](docs/desktop.md)安装依赖，运行 `python tools/desktop_shot.py`。检查 `.test-artifacts/desktop-shot/` 中的空状态及两套配色，确认无截断、错色与真实用户信息后，把 `screenshot.png`、`screenshot-dark.png` 复制到 `docs/`。
@@ -14,6 +14,7 @@
 - `python tools/repo_check.py` 只检查本地 HEAD、工作区和发布材料。传 `--repo XiaoFeng7418/xdao-export` 才检查 GitHub 默认分支与 Release。功能分支和默认分支可能有差异。
 - 发布说明放在 `docs/releases/`，每次发布在 `CHANGELOG.md` 按版本降序增加对应链接。维护两份首页的下载文件名与链接，更新测试表和统计。`tests/test_docs_facts.py` 同时核对索引与测试收集数。
 - CLI 和经典版保留标准库运行路径，Ruff 目标为 Python 3.10。Windows 桌面依赖由 `requirements/desktop.txt` 固定，单独的 Python 3.13 任务检查 WebView2。发布构建应带 `--desktop`，同时保留 Tk 作为备用界面。
+- 在暂存发布材料后运行 `python -m pytest -q tests/test_public_material.py`。本地可通过进程环境变量 `XDAO_PRIVATE_MARKERS` 逐行补充检查词。不要将私有值、拆分的片段或原文匹配结果写入仓库或 CI 日志。检查截图、社交预览图、提交与标签署名、发布正文以及解压后的附件。
 
 ## 历史改动（v0.24.0）
 

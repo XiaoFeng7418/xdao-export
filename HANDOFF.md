@@ -1,6 +1,6 @@
 # 项目技术说明
 
-> 更新时间：2026-12-14（基于 v0.24.2 的源码版）。本文档汇总项目架构、模块职责、测试与构建信息。
+> 更新时间：2026-12-14（v0.25.0）。本文档汇总项目架构、模块职责、测试与构建信息。
 
 ## 一、项目概述
 
@@ -24,7 +24,7 @@ v0.24.0 起也支持 B 岛（bog.ac）公开串：网址自动识别且无需登
 
 ## 二、当前状态
 
-2026 源码版在 Windows 优先使用系统 WebView2，经典 Tk 与命令行入口保留。启动选择、依赖、实机截图和构建方法见[桌面版指南](docs/desktop.md)。下面的版本记录与真站验收记录属于历史版本。
+v0.25.0 免安装包在 Windows 优先使用系统 WebView2，经典 Tk 与命令行入口保留。启动选择、依赖、实机截图和构建方法见[桌面版指南](docs/desktop.md)。下面的版本记录与真站验收记录属于历史版本。
 
 - `main.py` 先分流 CLI。桌面宿主再按需加载 pywebview。设置中的「切换到经典版」可进入登录、代理、自检和更新流程。
 - `xdao/desktop/service.py` 调度后台任务，`options.py` 校验表单与公开字段，`tasks.py` 调用现有站点、缓存、导出和监控模块。界面每次运行一个任务，日志最多保留 500 条。
@@ -39,7 +39,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 3118 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 3119 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 7 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
 其中经典界面相关的 317 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
@@ -104,7 +104,7 @@ xdao-export/
 │  ├─ test_cli.py          命令行参数与入口、--selftest/--check-update/--page-workers、批量估时与缺页清单、认不出串号时的退出码（94）
 │  ├─ test_config_isolation.py 用户配置守卫本身有效、配置文件字节不变、显示环境探测与建窗重试（11）
 │  ├─ test_config_compat.py 旧配置与旧模板的兼容：多余键被丢弃、写错的枚举回落、模板占位符不变、监控条目字段改名（26）
-│  ├─ test_public_material.py 公开材料：真串号 / 本机个人目录 / 凭据（10）
+│  ├─ test_public_material.py 公开材料：真串号 / 本机个人目录 / 凭据 / 报告脱敏（11）
 │  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（6）
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）

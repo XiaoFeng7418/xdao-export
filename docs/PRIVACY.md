@@ -1,6 +1,6 @@
 # Privacy policy · 隐私说明
 
-_Last updated 2026-11-21 · 最近更新 2026-11-21_
+_Last updated 2026-12-14 · 最近更新 2026-12-14_
 
 ## English
 
