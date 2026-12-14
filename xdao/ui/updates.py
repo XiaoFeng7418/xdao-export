@@ -13,6 +13,15 @@ class UpdateController:
 
     # ---------- 新版本检查 ----------
 
+    def _update_view_active(self) -> bool:
+        # 定时器挂在根窗口上，可能晚于它所属的那组控件销毁。
+        if self._closing:
+            return False
+        try:
+            return self._update_button is None or bool(self._update_button.winfo_exists())
+        except tk.TclError:
+            return False
+
     def check_update(self, silent: bool = False) -> None:
         """问一次 GitHub 有没有新版本。
 
@@ -22,7 +31,7 @@ class UpdateController:
         """
         from .. import gui
 
-        if self._checking_update or self._upgrading:
+        if self._checking_update or self._upgrading or not self._update_view_active():
             return
         result = self._update_result
         if result is not None and not silent and getattr(result, "newer", False):
@@ -52,6 +61,9 @@ class UpdateController:
 
     def _poll_update(self) -> None:
         """在主线程里看一眼后台查完没有（和导出、监控用的是同一套做法）。"""
+        if not self._update_view_active():
+            self._checking_update = False
+            return
         box = getattr(self, "_update_queue", None)
         if box is None:
             return

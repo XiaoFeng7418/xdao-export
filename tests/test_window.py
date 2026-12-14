@@ -87,7 +87,8 @@ def app(root_window: tk.Tk) -> gui.App:
     for child in root_window.winfo_children():
         child.destroy()
     root_window.geometry("1060x760+3000+3000")
-    instance = gui.App(root_window)
+    # 根窗口跨用例复用，旧实例的更新和清理定时器不能在后面的窗口里运行。
+    instance = gui.App(root_window, maintenance=False)
     for _ in range(3):
         root_window.update_idletasks()
         root_window.update()
@@ -397,7 +398,8 @@ def test_widget_fonts_match_the_theme_after_startup() -> None:
         "from xdao import gui, theme;"
         "import_at_import = gui.MONO_FONT[0];"
         "root = tk.Tk();root.geometry('900x700+3000+3000');"
-        "app = gui.App(root);"
+        "from xdao.settings import AppSettings;"
+        "app = gui.App(root, settings=AppSettings(), maintenance=False);"
         "root.update_idletasks();root.update();"
         "log = str(app.log_text.cget('font'));"
         "log_family = str(root.tk.splitlist(log)[0]);"
@@ -3721,6 +3723,33 @@ def test_export_dir_is_refused_when_the_field_is_empty(app: gui.App, monkeypatch
     assert app.prepare_export_dir() is None
     assert calls and calls[0][0] == "提示"
     assert "请选择导出目录" in calls[0][1]
+
+
+def test_delayed_update_ignores_destroyed_controls(app: gui.App, monkeypatch) -> None:
+    def fail_thread(*args, **kwargs):
+        pytest.fail("窗口已经拆除，不能再启动更新线程")
+
+    monkeypatch.setattr(gui.threading, "Thread", fail_thread)
+    app._update_button.destroy()
+    app.check_update(silent=True)
+    assert not app._checking_update
+
+    # 销毁前已经启动的检查也不应再刷新原来的日志控件。
+    app._checking_update = True
+    app._update_queue.put(object())
+    app._poll_update()
+    assert not app._checking_update
+    assert not app._update_queue.empty()
+
+
+def test_closing_stops_update_polling(app: gui.App, monkeypatch) -> None:
+    app._checking_update = True
+    app._closing = True
+    monkeypatch.setattr(app.root, "after", lambda *args: pytest.fail("关闭后不应继续轮询"))
+    app._poll_update()
+    assert not app._checking_update
+    app.check_update(silent=True)
+    assert not app._checking_update
 
 
 def test_check_update_does_nothing_while_one_is_already_running(app: gui.App) -> None:

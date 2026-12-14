@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.1](docs/releases/RELEASE_NOTES_v0.25.1.md) · 修复 HTML 公告格式与外链
+
+- 离线 HTML 保留公告的颜色、加粗和网页链接，深色模式下的红字、绿字和引用更易读。
+- 经典版在关闭窗口或移除控件后停止更新检查的界面回调。
+
 ## [v0.25.0](docs/releases/RELEASE_NOTES_v0.25.0.md) · 双界面桌面版与导出前预览
 
 - Windows 免安装包默认使用 WebView2，保留经典 Tk 界面和 CLI。支持隔离文字预览、专注阅读、任务日志筛选和串监控。
