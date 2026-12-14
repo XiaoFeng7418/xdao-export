@@ -353,6 +353,47 @@ def test_check_for_update_writes_the_cache_and_then_uses_it(cache_file: Path) ->
     assert len(fetch.calls) == 1, "命中缓存时不该再问一次接口"
 
 
+def test_cached_release_retains_package_details_and_rechecks_current_version(cache_file: Path) -> None:
+    info = update_check.ReleaseInfo(
+        tag="v1.0.0", url="https://example.invalid/release", asset_url="https://example.invalid/a.zip",
+        asset_name="a.zip", asset_size=2048,
+    )
+    fetch = _fetcher(info)
+    first = update_check.check_for_update(path=cache_file, current="0.9.0", fetcher=fetch)
+    again = update_check.check_for_update(path=cache_file, current="1.0.0", fetcher=fetch)
+    assert first.newer and not again.newer
+    assert again.from_cache and len(fetch.calls) == 1
+    assert again.latest == info
+    assert json.loads(again.to_json())["升级包字节数"] == 2048
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"asset_name": [], "asset_size": -5}, {"asset_size": "unknown"}, {"asset_size": True},
+])
+def test_legacy_or_incomplete_cache_keeps_the_release(cache_file: Path, extra: dict) -> None:
+    cached = {"tag": "v1.0.0", "url": "https://example.invalid/", "checked_at": time.time(), **extra}
+    cache_file.write_text(json.dumps(cached), encoding="utf-8")
+    result = update_check.check_for_update(path=cache_file, current="0.9.0", fetcher=_fetcher())
+    assert result.from_cache and result.newer
+    assert result.asset_name == "" and type(result.asset_size) is int and result.asset_size == 0
+
+
+@pytest.mark.parametrize("stamp", ["NaN", "Infinity", 10**20, pytest.param(10**400, id="overflow")])
+def test_invalid_or_future_timestamp_cannot_suppress_refresh(cache_file: Path, stamp) -> None:
+    cache_file.write_text(json.dumps({"tag": "v1.0.0", "checked_at": stamp}), encoding="utf-8")
+    fetch = _fetcher(update_check.ReleaseInfo(tag="v2.0.0"))
+    result = update_check.check_for_update(path=cache_file, current="1.0.0", fetcher=fetch)
+    assert result.newer and not result.from_cache and len(fetch.calls) == 1
+
+
+@pytest.mark.parametrize("tag", ["  ", ["v1.0.0"]])
+def test_invalid_cached_tag_triggers_a_refresh(cache_file: Path, tag) -> None:
+    cache_file.write_text(json.dumps({"tag": tag, "checked_at": time.time()}), encoding="utf-8")
+    fetch = _fetcher(update_check.ReleaseInfo(tag="v2.0.0"))
+    result = update_check.check_for_update(path=cache_file, current="1.0.0", fetcher=fetch)
+    assert result.newer and not result.from_cache and len(fetch.calls) == 1
+
+
 def test_check_for_update_ignores_a_stale_cache(cache_file: Path) -> None:
     update_check.write_cache("v9.9.9", "u", cache_file)
     stale = json.loads(cache_file.read_text(encoding="utf-8"))

@@ -1865,6 +1865,82 @@ def _call_update_worker(app, monkeypatch, result) -> None:
     gui.App._poll_update(app)
 
 
+@pytest.mark.parametrize(
+    ("first_tag", "fresh_tag", "should_offer"),
+    [
+        ("v9.0.1", "v9.0.2", True),  # 点「有新版本」时，只能用刚查到的包。
+        ("v9.0.1", "v0.0.1", False),
+        ("v9.0.1", None, False),
+        ("v0.0.1", "v9.0.2", False),  # 点「检查更新」只显示结果。
+    ],
+)
+def test_silent_update_reuses_cache_and_manual_check_refreshes(
+    tmp_path, monkeypatch, first_tag, fresh_tag, should_offer
+):
+    from xdao import update_check
+
+    cache = tmp_path / "updates.json"
+    calls = []
+    offered = []
+    workers = []
+    logged = []
+
+    def fetch(**kwargs):
+        tag = fresh_tag if calls else first_tag
+        calls.append(tag)
+        if tag is None:
+            raise update_check.UpdateCheckError("离线")
+        return update_check.ReleaseInfo(tag=tag, asset_url=f"https://example.invalid/{tag}.zip")
+
+    class DeferredThread:
+        def __init__(self, target, args, daemon):
+            self.start = lambda: workers.append((target, args))
+
+    def finish_request():
+        target, args = workers.pop()
+        target(*args)
+
+    def run_callback(app):
+        _, callback, args = app.root.after_calls.pop()
+        callback(*args)
+
+    def start_app():
+        app = _bare_app(
+            root=FakeRoot(), _update_button=_FakeUpdateButton(), _closing=False, _upgrading=False,
+            _checking_update=False, _update_result=None, log=logged.append,
+            _offer_download=offered.append,
+        )
+        app.check_update(silent=True)
+        finish_request()
+        run_callback(app)
+        return app
+
+    monkeypatch.setattr(gui, "threading", SimpleNamespace(Thread=DeferredThread))
+    monkeypatch.setattr(update_check, "cache_path", lambda: cache)
+    monkeypatch.setattr(update_check, "detect_proxy", lambda: "")
+    monkeypatch.setattr(update_check, "fetch_latest", fetch)
+    assert not start_app()._update_result.from_cache
+    app = start_app()
+    assert app._update_result.from_cache and calls == [first_tag]
+    assert app._update_button.text == ("有新版本" if first_tag == "v9.0.1" else "检查更新")
+    assert "缓存" not in logged[0] and "缓存" in logged[1]
+    assert not offered
+
+    app.check_update()
+    run_callback(app)  # 第一次轮询时，网络请求还没有结束。
+    assert app._checking_update
+    finish_request()
+    assert not offered  # 后台线程不能弹窗。
+    run_callback(app)
+    assert not app._checking_update and "缓存" not in logged[-1]
+    assert calls == [first_tag, fresh_tag]
+    assert not app._update_result.from_cache
+    assert app._update_result.latest_version == (fresh_tag or "")
+    assert offered == ([app._update_result] if should_offer else [])
+    if should_offer:
+        assert offered[0].asset_url == f"https://example.invalid/{fresh_tag}.zip"
+
+
 def test_update_check_logs_the_newer_release_and_marks_the_button(
     dialog_root, monkeypatch
 ):

@@ -17,7 +17,7 @@ Xdao Thread Exporter runs locally. It has no analytics, advertising, telemetry o
 - Thread export and monitoring request pages and images from the site and image hosts referenced by those pages. Login cookies are scoped to the site's domains, including `nmbxd1.com` and `api.nmb.best`; they are not attached to GitHub update requests.
 - Login and cookie activation also contact the site's account service. Account/password login submits credentials and CAPTCHA data to that service; login is not a read-only GET operation. Browser login opens the site's pages in a local Chromium browser.
 - Selecting Preview requests the first page of the first thread with the configured site login, if any. It does not download attachments. The app displays text in a sandboxed frame. The desktop window uses a temporary WebView2 profile, separate from the browser used for login.
-- The classic GUI checks GitHub release information at startup when its local cache needs refreshing; manual update checks and command-line update checks also contact GitHub. An upgrade started in the app downloads the release asset from GitHub's download infrastructure. These requests do not include site login cookies or exported thread content.
+- The classic GUI in v0.25.2 contacts GitHub at startup to check for updates. The current source version reuses release information cached in the last 24 hours. Manual and command-line update checks contact GitHub directly. An upgrade started in the app downloads the release asset from GitHub's download infrastructure. These requests do not include site login cookies or exported thread content.
 - Online self-checks test site connectivity. `python main.py --selftest --offline` omits those network checks; **`--offline` is a self-check option, not a global network firewall**.
 
 The services receiving requests still receive ordinary connection information, such as the source IP address and HTTP headers. Any configured proxy and the external browser have their own data handling policies.
@@ -43,7 +43,7 @@ X岛串导出工具在本机运行，**没有统计、广告、遥测或自动�
 - 导出与监控会向站点请求串、页面，以及页面引用的图片资源。登录饼干限定在站点域名内使用，包括 `nmbxd1.com` 与 `api.nmb.best`，不会附加到 GitHub 的更新请求。
 - 登录与应用饼干还会访问站点账号服务。账号密码登录会向该服务提交账号、密码和验证码，**并非所有请求都是只读 GET**；浏览器登录会在本机 Chromium 浏览器中打开站点页面。
 - 点「预览」时，程序按站点使用已有的登录状态请求第一串首页，不下载附件。文字显示在沙箱框架中。桌面窗口使用临时 WebView2 资料目录，与登录浏览器分开。
-- 经典图形界面在启动时按本地缓存情况查询 GitHub 发布信息；手动检查更新与命令行查版本同样会访问 GitHub。主动启动升级后，还会从 GitHub 的下载服务获取发布包。这些请求不包含站内登录饼干或导出内容。
+- v0.25.2 的经典版每次启动都会向 GitHub 查询发布信息。当前源码版启动时会复用 24 小时内的缓存。手动检查更新和命令行查版本时会实时查询 GitHub。主动启动升级后，还会从 GitHub 的下载服务获取发布包。这些请求不包含站内登录饼干或导出内容。
 - 联网自检会测试站点连接。`python main.py --selftest --offline` 省略这些联网检查；**`--offline` 仅用于离线自检，不是全局禁止联网开关**。
 
 接收请求的服务仍会获得源 IP、HTTP 请求头等正常连接信息；配置的代理与外部浏览器也有各自的数据处理规则。
