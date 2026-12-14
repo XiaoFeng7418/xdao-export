@@ -38,6 +38,9 @@ _SKIP_REASONS_ALLOWED = (
     "XDAO_LIVE_NOTIFY",
     "XDAO_PDF_TEST",
     "没有可用的显示环境",  # 无头机器上界面用例只能跳过（CI 的 Linux 矩阵就是这样）
+    "不给普通用户建符号链接",  # 仅该权限用例允许按账户权限跳过
+    "No packaged artifact for",  # 仅当前版本 PE 检查在干净源码树里允许跳过
+    "PATH 与 Git 安装目录里都没有 sh",  # 两项 shell 权限检查在缺少兼容 shell 时允许跳过
     "只有 Windows",
     "只有 macOS",
     "需要 Windows",
@@ -64,6 +67,8 @@ def pytest_report_teststatus(report, config):
         reason = ""
         if isinstance(report.longrepr, tuple) and len(report.longrepr) == 3:
             reason = str(report.longrepr[2])
+        else:
+            reason = str(report.longrepr).removeprefix("Skipped: ").strip()
         _skips.append((report.nodeid, reason))
     return None
 

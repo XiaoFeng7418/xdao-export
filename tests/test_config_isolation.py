@@ -196,7 +196,18 @@ def test_display_skipped_during_call_marks_a_windows_run_dirty(monkeypatch, caps
     )
 
     conftest.pytest_report_teststatus(report, None)
-    assert conftest._skips == [(report.nodeid, reason)]
+    permission_reason = "这台机器不给普通用户建符号链接"
+    permission_report = SimpleNamespace(
+        when="call",
+        skipped=True,
+        longrepr=f"Skipped: {permission_reason}",
+        nodeid="tests/test_browser_login.py::test_sweep_leaves_a_symlink_with_our_name_alone",
+    )
+    conftest.pytest_report_teststatus(permission_report, None)
+    assert conftest._skips == [
+        (report.nodeid, reason),
+        (permission_report.nodeid, permission_reason),
+    ]
 
     session = SimpleNamespace(exitstatus=0)
     conftest.pytest_sessionfinish(session, 0)
