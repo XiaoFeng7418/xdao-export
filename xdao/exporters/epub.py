@@ -23,6 +23,7 @@ import zipfile
 from pathlib import Path
 
 from ..client import Post
+from ._inline import InlineImage, inline_parts
 from ._shared import (
     ThreadData,
     attachment_image_urls,
@@ -31,10 +32,11 @@ from ._shared import (
     ensure_writable,
     fetch_image,
     guess_mime,
+    is_data_uri,
     iter_post_image_urls,
-    markdown_images_to_xhtml,
     plain_text,
-    render_inline_content,
+    render_xhtml_parts,
+    resolve_image_url,
 )
 from .base import Exporter
 
@@ -251,7 +253,7 @@ class EpubBuilder(Exporter):
         urls: list[str] = []
         seen: set[str] = set()
         for post in posts:
-            for url in iter_post_image_urls(self._client, post):
+            for url in iter_post_image_urls(self._client, post, include_data=False):
                 if url and url not in seen:
                     seen.add(url)
                     urls.append(url)
@@ -280,17 +282,11 @@ class EpubBuilder(Exporter):
         return images
 
     def _image_src(self, url: str, image_mode: str) -> str:
-        """XHTML 里 <img src> 的取值；返回空串表示丢弃这张图。
-
-        ``render_inline_content`` 在 embed 模式下会直接把 data URI 写进 Markdown，
-        这里原样保留；普通的图片 URL 才按 image_mode 处理。
-        """
-        if not url:
+        """根据图片模式返回 XHTML 图片地址，空串表示忽略。"""
+        if not url or image_mode == "drop":
             return ""
-        if url.startswith("data:"):
+        if is_data_uri(url):
             return url
-        if image_mode == "drop":
-            return ""
         if image_mode == "embed":
             return self._data_uri_for(url)
         return url
@@ -298,22 +294,12 @@ class EpubBuilder(Exporter):
     # ---------- 正文 ----------
 
     def _render_body(self, post: Post, image_mode: str, references: bool = False) -> str:
-        """正文 HTML → Markdown → XHTML 片段（含附件图）。"""
-        markdown = render_inline_content(
-            self._client,
-            post.content,
-            image_mode=image_mode,
-            embedder=self._data_uri_for,
-        )
-        for attachment in attachment_image_urls(self._client, post):
-            # 附件图不在正文里，单独作为一段图片附加在正文后面。
-            markdown = (
-                f"{markdown}\n\n![图片]({attachment})" if markdown else f"![图片]({attachment})"
-            )
-        if not markdown:
-            return ""
-        return markdown_images_to_xhtml(
-            markdown, lambda url: self._image_src(url, image_mode),
+        """直接从原始正文生成 XHTML，避免把文字示例误识别为 Markdown 图片。"""
+        parts = inline_parts(post.content or "", links=not references)
+        parts.extend(InlineImage(url) for url in attachment_image_urls(self._client, post))
+        return render_xhtml_parts(
+            parts,
+            lambda src: self._image_src(resolve_image_url(self._client, src), image_mode),
             reference_link=self._reference_targets.get if references else None,
         )
 

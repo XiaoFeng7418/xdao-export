@@ -91,6 +91,35 @@ def test_txt_and_derived_filename_keep_literal_angle_contents():
     assert sanitize_filename(derive_filename(thread)) == "a_b 且 b_c 与 _颜文字_"
 
 
+def test_txt_keeps_announcement_destinations_out_of_the_filename():
+    client = FakeClient()
+    post = make_post(1001, (
+        '</span>最<b>新</b>：<a title="1 > 0" href="https://example.org/news?a=1&amp;b=2">'
+        '<span>@公告</span></a>。<br>公众号：<a href="https://example.org/code.png">二维码</a>　'
+        '<a href="https://example.org/app">https://example.org/app</a><br>a<b 且 b>c'
+    ))
+    thread = ThreadData(1001, "无标题", "", [post])
+    text = TxtBuilder(client).build(thread)
+    assert "最新：@公告（https://example.org/news?a=1&b=2）。\n公众号：二维码（https://example.org/code.png）　" in text
+    assert text.count("https://example.org/app") == 1
+    assert "a<b 且 b>c" in text
+    assert derive_filename(thread) == "最新：@公告"
+    assert "https://example.org/news" not in plain_text(post.content)
+    assert client.downloaded == []
+
+
+def test_txt_keeps_link_text_for_invalid_and_unclosed_anchors():
+    thread = sample_thread()
+    thread.posts[0].content = (
+        '<a href="jav&#x61;script:bad()">无效</a><a href="//example.org">相对</a>'
+        '<a href="https://example.com"><a href="https://example.net">内层</a>外层'
+    )
+    text = TxtBuilder(FakeClient()).build(thread)
+    assert "无效相对内层外层（https://example.com）" in text
+    assert "example.net" not in text and "bad()" not in text
+    assert "回复正文" in text
+
+
 def test_literal_angle_title_survives_txt_html_and_epub_metadata(tmp_path):
     import xml.etree.ElementTree as ET
     import zipfile
@@ -249,6 +278,30 @@ def test_iter_post_image_urls_collects_both_sources():
         "https://image.nmb.best/image/inline.png",
         "https://other/x.gif",
     ]
+
+
+@pytest.mark.parametrize("format_key", ["html", "epub", "markdown"])
+@pytest.mark.parametrize("mode", ["folder", "drop"])
+def test_inline_data_images_respect_mode_without_downloads(format_key, mode, tmp_path):
+    import zipfile
+
+    client = FakeClient()
+    messages = []
+    uri = "data:image/png;base64,iVBORw0KGgo="
+    post = make_post(1001, f'前<img src="{uri}">后')
+    thread = ThreadData(1001, "图片", "", [post])
+    builder = create_exporter(format_key, client, progress=messages.append, image_mode=mode)
+    path = builder.save(thread, output_dir=tmp_path)
+    if format_key == "epub":
+        with zipfile.ZipFile(path) as archive:
+            text = archive.read("OEBPS/text/post-0001.xhtml").decode("utf-8")
+    else:
+        text = path.read_text(encoding="utf-8")
+    assert text.count(uri) == (0 if mode == "drop" else 1)
+    assert "前" in text and "后" in text
+    assert client.downloaded == [] and builder.missing_images == []
+    assert not any("下载" in message or uri in message for message in messages)
+    assert iter_post_image_urls(client, post) == [uri]
 
 
 # ---------- 内联内容渲染 ----------

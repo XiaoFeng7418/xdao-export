@@ -143,6 +143,14 @@ def test_render_inline_content_url_mode_completes_relative_image():
     assert "<img" not in text
 
 
+def test_markdown_image_destination_roundtrips_parentheses_and_literal_entities():
+    source = '<img src="https://example.org/p).png?x=1&amp;copy;">'
+    text = render_inline_content(FakeClient(), source)
+    assert text == "![图片](<https://example.org/p).png?x=1&amp;copy;>)"
+    fragment = markdown_images_to_xhtml(text, lambda url: url)
+    assert ET.fromstring(fragment).find("img").get("src") == "https://example.org/p).png?x=1&copy;"
+
+
 def test_render_inline_content_embed_mode_produces_data_uri():
     client = FakeClient(images={"https://image.nmb.best/image/a.jpg": SAMPLE_JPEG})
     text = render_inline_content(
@@ -196,6 +204,70 @@ def test_guess_mime_prefers_magic_numbers():
 def test_render_inline_content_collapses_blank_lines():
     client = FakeClient()
     assert "\n\n\n" not in render_inline_content(client, "一<br><br><br><br>二")
+
+
+def test_markdown_preserves_announcement_links_in_drop_mode():
+    client = FakeClient()
+    post = make_post(1001, (
+        '</span>最<b>新</b>　微博：<a href="https://example.org/news"><span>@公告</span></a>　'
+        '公众号：<a href="https://example.org/code.png">二维码</a><br>'
+        '<a target="_blank" href="https://example.org/app">https://example.org/app</a>'
+    ))
+    text = MarkdownBuilder(client, image_mode="drop").build(ThreadData(1001, "标题", "", [post]))
+    assert "最新　微博：[@公告](https://example.org/news)　公众号：[二维码](https://example.org/code.png)" in text
+    assert "\n<https://example.org/app>" in text and text.count("https://example.org/app") == 1
+    assert client.downloaded == []
+
+
+def test_markdown_keeps_special_characters_inside_the_link():
+    source = (
+        '提示!<a href="https://example.org/p(a)?id=1&amp;x=2" onclick="bad()">'
+        '[新版] &lt;b&gt; *指南*</a><br><a href="https://example.org/end">尾注'
+    )
+    assert render_inline_content(FakeClient(), source) == (
+        r"提示\![\[新版\] &lt;b&gt; \*指南\*](<https://example.org/p(a)?id=1&x=2>)"
+        "\n[尾注](https://example.org/end)"
+    )
+
+
+def test_markdown_preserves_slashes_and_breaks_around_links():
+    source = (
+        r'路径\!<a href="https://example.org/help">说明<br><br>文档</a>'
+        r'目录\<a href="https://example.org/app">下载</a>'
+    )
+    assert render_inline_content(FakeClient(), source) == (
+        r"路径\\\![说明<br><br>文档](https://example.org/help)目录\\[下载](https://example.org/app)"
+    )
+
+
+def test_markdown_literal_html_examples_stay_text():
+    source = '&lt;a href="https://example.org"&gt;代码&lt;/a&gt; 和 a<b 且 b>c'
+    assert render_inline_content(FakeClient(), source) == (
+        '&lt;a href="https://example.org"&gt;代码&lt;/a&gt; 和 a&lt;b 且 b&gt;c'
+    )
+
+
+def test_image_extraction_distinguishes_src_from_data_and_examples():
+    post = make_post(content=(
+        "<img src='/image/one.png' data-src=\"/image/placeholder.png\">"
+        '<IMG alt="说明 > 3" SRC=/image/two.png>'
+        '<a href="https://example.org/code.png">二维码</a>'
+        '&lt;img src="/image/sample.png"&gt;'
+    ))
+    client = FakeClient(cdn_path="https://example.org/")
+    assert iter_post_image_urls(client, post) == [
+        "https://example.org/image/one.png", "https://example.org/image/two.png",
+    ]
+    assert client.downloaded == []
+
+
+@pytest.mark.parametrize("href", [
+    "jav&#x61;script:bad()", "file:///local", "//example.com", "https://name@example.com",
+    "https://example.com:bad/", "https://example.com/&#10;bad", "https://[bad",
+])
+def test_markdown_invalid_links_keep_only_their_text(href):
+    source = f'<a href="{href}">可读</a> <a href="http://example.org">正常</a>'
+    assert render_inline_content(FakeClient(), source) == "可读 [正常](http://example.org)"
 
 
 # ---------- 5. Markdown 导出 ----------
@@ -329,7 +401,7 @@ def test_markdown_include_hashes_save_passes_through(artifacts_dir: Path):
 
 
 def test_markdown_images_to_xhtml_helper_is_reusable():
-    """共享的 Markdown→XHTML 转换（EPUB 复用）同时回归。"""
+    """保留公开的 Markdown 图片到 XHTML 转换接口。"""
     fragment = markdown_images_to_xhtml(
         "第一段\n\n5 < 6 & 7\n\n![图片](data:image/jpeg;base64,QUJD)",
         lambda url: url,

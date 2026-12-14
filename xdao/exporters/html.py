@@ -16,6 +16,7 @@ from ._shared import (
     download_images,
     fetch_image,
     guess_mime,
+    is_data_uri,
     iter_post_image_urls,
     plain_text,
     resolve_image_url,
@@ -344,13 +345,9 @@ class HtmlBuilder(Exporter):
 
     def embed_image(self, url: str) -> str:
         """按 image_mode 给出正文里这张图的 src；返回空串表示丢掉。"""
-        if not url:
+        if not url or self.image_mode == "drop":
             return ""
-        if url.startswith("data:"):
-            return url
-        if self.image_mode == "drop":
-            return ""
-        if self.image_mode == "url":
+        if self.image_mode == "url" or is_data_uri(url):
             return url
         # 「存到同名目录」得先有落盘位置；没有（PDF 内存渲染）就退回内嵌。
         folder_mode = self.image_mode == "folder" and self._image_dir is not None
@@ -793,7 +790,7 @@ class HtmlBuilder(Exporter):
             return
         wanted: dict[str, None] = {}
         for post in posts:
-            for url in iter_post_image_urls(self._client, post):
+            for url in iter_post_image_urls(self._client, post, include_data=False):
                 if url and url not in self._image_cache:
                     wanted[url] = None
                     if len(wanted) == capacity:

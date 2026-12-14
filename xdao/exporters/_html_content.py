@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import re
-import urllib.parse
 from collections import Counter
 from html import escape
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Callable
 
-from ._shared import _TAG_RE, render_reference_html
+from ._inline import _TAG_RE, external_href
+from ._shared import render_reference_html
 
 if TYPE_CHECKING:
     from .html import HtmlBuilder
@@ -53,16 +53,8 @@ def _text_style(tag: str, attrs: dict[str, str | None]) -> str:
 
 
 def _external_link(value: str) -> str:
-    """仅重建绝对 HTTP(S) 链接，其余链接只显示正文。"""
-    href = value.strip(" ")
-    if not href or re.search(r"[\s\x00-\x1f\x7f\\]", href):
-        return ""
-    try:
-        url = urllib.parse.urlsplit(href)
-        _ = url.port  # urlsplit 在读取 port 时才校验端口。
-        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
-            return ""
-    except ValueError:
+    href = external_href(value)
+    if not href:
         return ""
     return f'<a href="{escape(href)}" target="_blank" rel="noopener noreferrer">'
 

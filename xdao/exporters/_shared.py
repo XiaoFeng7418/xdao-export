@@ -20,47 +20,8 @@ from pathlib import Path
 from typing import Iterable
 
 from ..client import Post, XdaoClient
+from ._inline import InlineImage, InlineLink, InlinePart, _TAG_RE, inline_parts
 
-# 只剥离已知 HTML 标签与有明确语法的属性；不能把「a<b 且 b>c」或
-# 「<int>」当标签。属性值允许带引号的 >，避免在半个属性处提前结束。
-_HTML_TAG_NAMES = (
-    "a abbr address area article aside audio b base bdi bdo blockquote body br button "
-    "canvas caption center cite code col colgroup data datalist dd del details dfn "
-    "dialog div dl dt em embed fieldset figcaption figure font footer form h1 h2 h3 "
-    "h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li "
-    "link main map mark menu meta meter nav noscript object ol optgroup option output "
-    "p picture pre progress q rp rt ruby s samp script search section select slot "
-    "small source span strike strong style sub summary sup table tbody td template "
-    "textarea tfoot th thead time title tr track tt u ul var video wbr "
-    # 旧串仍可能包含这些历史 HTML 标签，不能因收紧识别而漏进 TXT。
-    "acronym applet basefont bgsound big blink command content dir element frame "
-    "frameset image keygen listing marquee menuitem multicol nextid nobr noembed "
-    "noframes param plaintext rb rtc shadow spacer xmp"
-)
-# HTML 允许普通属性也省略值；仅接受标准属性或 data-/aria-，避免把
-# 数学表达里的「and b」等任意单词视为一串空属性。
-_HTML_EMPTY_ATTRIBUTES = (
-    "allowfullscreen async autofocus autoplay checked controls default defer disabled "
-    "formnovalidate hidden inert ismap itemscope loop multiple muted nomodule "
-    "novalidate open playsinline readonly required reversed selected "
-    "accept accept-charset accesskey action align alt as autocomplete bgcolor border "
-    "cellpadding cellspacing charset cite class color colspan content contenteditable "
-    "crossorigin datetime dir download draggable enctype face for frame height href "
-    "hreflang http-equiv id kind label lang language list max maxlength media method "
-    "min minlength name pattern placeholder poster preload rel role rowspan sandbox "
-    "scope shape size sizes span spellcheck src srcdoc srclang srcset start step style "
-    "alink background behavior clear compact direction hspace link longdesc noshade "
-    "nowrap rules scrollamount scrolldelay text valign vlink vspace "
-    "tabindex target title translate type usemap value width wrap"
-)
-_HTML_ASSIGNED_ATTRIBUTE = r'''[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)'''
-_TAG_RE = re.compile(
-    r"</?(?P<tag>" + "|".join(_HTML_TAG_NAMES.split()) + r")(?=\s|/?>)"
-    r"(?:\s+(?:" + _HTML_ASSIGNED_ATTRIBUTE + "|"
-    + "|".join(_HTML_EMPTY_ATTRIBUTES.split())
-    + r"|(?:data|aria)-[A-Za-z0-9_.:-]+))*\s*/?>",
-    re.IGNORECASE,
-)
 # 文件名里 Windows 不允许出现的字符。
 _ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|]')
 # 控制字符（含 \x00）也不能进文件名：NTFS 会拒，或者在不同工具里表现不一。
@@ -76,10 +37,8 @@ _RESERVED_FILENAMES = {
 }
 # 一句话的结束符，中英文都要覆盖。
 _SENTENCE_SPLIT = re.compile(r"[\n。！？!?]")
-# 正文里 <img src="..."> 的提取。
-_IMG_SRC_RE = re.compile(r'<img[^>]+src="([^"]+)"', re.IGNORECASE)
-# Markdown 里图片链接的还原（供 EPUB 的 XHTML 转换使用）。
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+# 兼容接口 markdown_images_to_xhtml 识别独立的 Markdown 图片行。
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((?:<([^<>\n]+)>|([^)]+))\)")
 
 
 def plain_text(value: str) -> str:
@@ -188,6 +147,11 @@ def derive_filename(thread: ThreadData) -> str:
     return f"串{thread.thread_id}"
 
 
+def is_data_uri(url: str) -> bool:
+    """只检查协议头，避免为大图复制整个 Base64 正文。"""
+    return url[:5].lower() == "data:"
+
+
 def resolve_image_url(client: XdaoClient, src: str) -> str:
     """把正文里的图片地址补全为绝对 URL。"""
     if not src:
@@ -195,7 +159,7 @@ def resolve_image_url(client: XdaoClient, src: str) -> str:
     src = src.strip()
     if src.startswith("http://") or src.startswith("https://"):
         return src
-    if src.startswith("data:"):
+    if is_data_uri(src):
         return src
     base = client.cdn_path or ""
     if base and not base.endswith("/"):
@@ -203,16 +167,21 @@ def resolve_image_url(client: XdaoClient, src: str) -> str:
     return base + src.lstrip("/")
 
 
-def iter_post_image_urls(client: XdaoClient, post: Post) -> list[str]:
-    """收集一楼涉及的全部图片绝对 URL（去重、保序）。"""
+def iter_post_image_urls(client: XdaoClient, post: Post, *, include_data: bool = True) -> list[str]:
+    """按出现顺序去重。下载队列排除已有数据的图片，TXT 仍保留全部地址。"""
     urls: list[str] = []
     urls.extend(attachment_image_urls(client, post))
-    for match in _IMG_SRC_RE.findall(post.content or ""):
-        urls.append(resolve_image_url(client, html_lib.unescape(match)))
+    content = post.content or ""
+    if "<img" in content.lower():
+        for part in inline_parts(content, links=False):
+            if isinstance(part, InlineImage):
+                urls.append(resolve_image_url(client, part.src))
 
     seen: set[str] = set()
     unique: list[str] = []
     for url in urls:
+        if not include_data and is_data_uri(url):
+            continue
         if url and url not in seen:
             seen.add(url)
             unique.append(url)
@@ -276,7 +245,7 @@ def render_reference_markdown(text: str, href_for_id=None) -> str:
 
 def fetch_image(client: XdaoClient, url: str) -> bytes | None:
     """下载图片，失败返回 None（导出流程绝不因单张图片中断）。"""
-    if not url or url.startswith("data:"):
+    if not url or is_data_uri(url):
         return None
     try:
         return client.download_image(url)
@@ -513,101 +482,130 @@ def collapse_blank_lines(text: str) -> str:
     return text.strip()
 
 
+def _markdown_destination(url: str) -> str:
+    """保留网址中的括号和字面实体，避免被 Markdown 解析为分隔符或 HTML。"""
+    if "&" in url:
+        url = re.sub(r"&(?=#?\w+;)", "&amp;", url)
+    if "(" in url or ")" in url or " " in url:
+        return f"<{url}>"
+    return url
+
+
+def _markdown_link(link: InlineLink) -> str:
+    """保护链接文字与目标的边界，网址本身作标签时只显示一次。"""
+    if link.text == link.href:
+        return f"<{link.href}>"
+    label = html_lib.escape(link.text, quote=False)
+    label = re.sub(r"([\\\[\]`*_~])", r"\\\1", label)
+    label = re.sub(r"\r\n?|\n", "<br>", label)
+    return f"[{label}]({_markdown_destination(link.href)})"
+
+
+def _before_markdown_link(text: str) -> str:
+    """保护前文末尾的反斜杠和感叹号，防止转义链接或把它变成图片。"""
+    prefix = text.removesuffix("!")
+    slashes = len(prefix) - len(prefix.rstrip("\\"))
+    return prefix + "\\" * slashes + (r"\!" if text.endswith("!") else "")
+
+
+def markdown_image(url: str, embedder=None) -> str:
+    """正文图与附件图共用一套地址处理，已内嵌的图片无需再下载。"""
+    if embedder is not None and not is_data_uri(url):
+        url = embedder(url) or url
+    return f"![图片]({_markdown_destination(url)})"
+
+
 def render_inline_content(
     client: XdaoClient,
     content: str,
     image_mode: str = "url",
     embedder=None,
+    *,
+    reference_link=None,
 ) -> str:
-    """把一楼正文渲染成干净的 Markdown 文本。
-
-    - ``<br>`` 变成换行，其它标签只保留文字内容（并转义 Markdown 里有歧义的字符）。
-    - ``image_mode="url"``：图片输出为 ``![图片](绝对URL)``。
-    - ``image_mode="drop"``：丢弃图片。
-    - ``image_mode="embed"``：调用 ``embedder(url)`` 取 data URI，失败则回退成 URL 形式。
-    """
-    if not content:
-        return ""
-
-    from html.parser import HTMLParser
-
-    class _Renderer(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__(convert_charrefs=True)
-            self.parts: list[str] = []
-
-        def handle_starttag(self, tag, attrs) -> None:
-            tag = tag.lower()
-            if tag == "br":
-                self.parts.append("\n")
-            elif tag == "img" and image_mode != "drop":
-                src = dict(attrs).get("src") or ""
-                url = resolve_image_url(client, src)
-                target = url
-                if image_mode == "embed" and embedder is not None:
-                    embedded = embedder(url) if url else None
-                    if embedded:
-                        target = embedded
-                if target:
-                    self.parts.append(f"\n![图片]({target})\n")
-
-        def handle_startendtag(self, tag, attrs) -> None:
-            self.handle_starttag(tag, attrs)
-
-        def handle_endtag(self, tag) -> None:
-            if tag.lower() == "br":
-                self.parts.append("\n")
-
-        def handle_data(self, data) -> None:
-            self.parts.append(data)
-
-    renderer = _Renderer()
-    renderer.feed(content)
-    renderer.close()
-    text = "".join(renderer.parts)
-    # 行尾空白清掉，但保留段落结构。
-    text = "\n".join(line.rstrip() for line in text.split("\n"))
-    return collapse_blank_lines(text)
+    """把一楼正文渲染为 Markdown。站内引用按实际导出的楼层生成。"""
+    parts: list[str] = []
+    for part in inline_parts(content or "", links=reference_link is None):
+        if isinstance(part, InlineImage):
+            if image_mode == "drop":
+                continue
+            url = resolve_image_url(client, part.src)
+            if url:
+                image = markdown_image(url, embedder if image_mode == "embed" else None)
+                parts.append(f"\n{image}\n")
+        elif isinstance(part, InlineLink):
+            if parts and parts[-1].endswith(("!", "\\")):
+                parts[-1] = _before_markdown_link(parts[-1])
+            parts.append(_markdown_link(part))
+        else:
+            # 让 HTML 示例保持字面可读，保留普通数学比较符和楼层引用。
+            if "<" in part:
+                part = re.sub(
+                    r"<[a-zA-Z!/][^<>\n]*>", lambda m: html_lib.escape(m[0], quote=False), part
+                )
+            parts.append(render_reference_markdown(part, reference_link) if reference_link else part)
+    text = "".join(parts)
+    return collapse_blank_lines("\n".join(line.rstrip() for line in text.split("\n")))
 
 
-def markdown_images_to_xhtml(text: str, image_attr, reference_link=None) -> str:
-    """把 Markdown 文本转成 XHTML 片段（EPUB 用）。
-
-    ``image_attr(url) -> str`` 由调用方给出 ``<img>`` 的 src（可能是内嵌 data URI），
-    返回空串表示该图片无法使用，则丢弃。
-    """
+def render_xhtml_parts(parts: Iterable[InlinePart], image_attr, reference_link=None) -> str:
+    """从原始片段生成 EPUB 段落。只对图片片段调用 image_attr。"""
     blocks: list[str] = []
     paragraph: list[str] = []
+    line: list[str] = []
 
-    def flush() -> None:
+    def flush_paragraph() -> None:
         if paragraph:
             blocks.append("<p>" + "<br/>".join(paragraph) + "</p>")
             paragraph.clear()
 
-    for raw_line in text.split("\n"):
-        line = raw_line.strip()
-        if not line:
-            flush()
-            continue
-        match = _MD_IMAGE_RE.fullmatch(line)
-        if match:
-            flush()
-            src = image_attr(match.group(1))
+    def flush_line() -> None:
+        text = "".join(line).strip()
+        line.clear()
+        if text:
+            paragraph.append(text)
+        else:
+            flush_paragraph()
+
+    for part in parts:
+        if isinstance(part, InlineImage):
+            src = image_attr(part.src)
             if src:
+                flush_line()
+                flush_paragraph()
                 blocks.append(
-                    f'<div class="img"><img src="{html_lib.escape(src, quote=True)}" alt="图片"/></div>'
+                    f'<div class="img"><img src="{html_lib.escape(src)}" alt="图片"/></div>'
                 )
             continue
-        paragraph.append(
-            render_reference_html(line, reference_link) if reference_link else _escape_xhtml_line(line)
-        )
-    flush()
+        if isinstance(part, InlineLink):
+            label = re.sub(r"\r\n?|\n", "<br/>", html_lib.escape(part.text, quote=False))
+            line.append(f'<a href="{html_lib.escape(part.href)}">{label}</a>')
+            continue
+        for index, segment in enumerate(part.split("\n")):
+            if index:
+                flush_line()
+            if not segment:
+                continue
+            if reference_link:
+                line.append(render_reference_html(segment, reference_link))
+            else:
+                line.append(html_lib.escape(segment, quote=False))
+    flush_line()
+    flush_paragraph()
     return "\n".join(blocks)
 
 
-def _escape_xhtml_line(line: str) -> str:
-    """转义文本，同时保留行内 Markdown 图片为后续处理让路（此处只做纯文本转义）。"""
-    return html_lib.escape(line, quote=False)
+def markdown_images_to_xhtml(text: str, image_attr, reference_link=None) -> str:
+    """兼容已有调用方，显式转换独占一行的 Markdown 图片。"""
+    parts: list[InlinePart] = []
+    for line in text.split("\n"):
+        match = _MD_IMAGE_RE.fullmatch(line.strip())
+        if match:
+            url = match.group(1) or match.group(2)
+            parts.append(InlineImage(re.sub(r"&amp;(?=#?\w+;)", "&", url)))
+        else:
+            parts.append(line + "\n")
+    return render_xhtml_parts(parts, image_attr, reference_link)
 
 
 def output_path(output_dir: Path, name: str, suffix: str) -> Path:
