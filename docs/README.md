@@ -19,7 +19,7 @@
 ## 版本与维护记录
 
 - [更新记录](../CHANGELOG.md) · [贡献指南](../CONTRIBUTING.md) · [安全反馈](../SECURITY.md)
-- [v0.25.1 发布说明](releases/RELEASE_NOTES_v0.25.1.md)：当前版本说明与附件名称。
+- [v0.25.2 发布说明](releases/RELEASE_NOTES_v0.25.2.md)：当前版本说明与附件名称。
 - [v0.23.0 发布说明](releases/RELEASE_NOTES_v0.23.0.md)：历史版本的界面与文件名修复记录。
 - [官方发布](https://github.com/XiaoFeng7418/xdao-export/releases)：当前免安装包；历史变更说明见[历史归档](releases/)。
 - [维护规范](../MAINTENANCE.md)：架构、界面设计系统、公开材料约定、测试与发布护栏。

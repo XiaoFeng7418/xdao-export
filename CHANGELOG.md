@@ -2,6 +2,12 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.2](docs/releases/RELEASE_NOTES_v0.25.2.md) · 保留公告外链，修正正文图片地址
+
+- Markdown 和 EPUB 保留公告中的文字链接，TXT 在链接文字后附上网址。网址本身作标签时只显示一次。
+- 修正部分正文图片被拼错地址或重复下载的问题。已内嵌的图片不再计入待下载或缺图数量。
+- 减少长正文扫描时的临时内存，补充 Windows 发布包版本与第三方许可校验。
+
 ## [v0.25.1](docs/releases/RELEASE_NOTES_v0.25.1.md) · 修复 HTML 公告格式与外链
 
 - 离线 HTML 保留公告的颜色、加粗和网页链接，深色模式下的红字、绿字和引用更易读。
