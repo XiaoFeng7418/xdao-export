@@ -5,7 +5,7 @@
 
 用法：
     python tools/gui_shot.py [输出文件] [--width 1060] [--height 760]
-    python tools/gui_shot.py docs/screenshot.png --demo=light --width 1320 --height 900
+    python tools/gui_shot.py .test-artifacts/tk-light.png --demo=light --width 1320 --height 900
 
 两道护栏（2026-10-02 加）—— 这工具以前会「截出一张纯黑图，还报成功」：
 

@@ -8,12 +8,13 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [Windows 桌面版](desktop.md) | WebView2 工作区、阅读预览、切换经典版与双界面构建 |
 | [使用指南](USAGE.md) | 登录、格式与图片模式、CLI 参数、监控、缓存和排错 |
 | [隐私说明 · Privacy policy](PRIVACY.md) | 中英文隐私说明、Cookie 保存及联网边界 |
 | [代码签名现状](SIGNING.md) | 当前未签名状态、完整性校验和历史流程 |
 | [MIT License](../LICENSE) | 项目许可与版权 |
 
-界面预览：[浅色模式](screenshot.png) · [深色模式](screenshot-dark.png)。截图展示 v0.24.0 的真实界面，使用演示配置。
+界面预览：[浅色模式](screenshot.png) · [深色模式](screenshot-dark.png)。两张图均来自 2026 源码版的真实 WebView2 窗口，使用虚构串内容与演示配置。
 
 ## 版本与维护记录
 
@@ -42,7 +43,9 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| [`tools/gui_shot.py`](../tools/gui_shot.py) | Windows 主窗口截图；只抓主窗口，不含弹窗 |
+| [`tools/desktop_shot.py`](../tools/desktop_shot.py) | WebView2 离线交互、预览隔离与明暗截图 |
+| [`tools/desktop_probe.py`](../tools/desktop_probe.py) | 测量源码或解压后 EXE 的窗口可见与前端就绪耗时 |
+| [`tools/gui_shot.py`](../tools/gui_shot.py) | 经典 Tk 主窗口截图 |
 | [`tools/build_zip.py`](../tools/build_zip.py) | 构建免安装包并生成 SHA256 附件 |
 | [`tools/repo_check.py`](../tools/repo_check.py) | 默认离线检查本地提交与版本材料，传 `--repo` 需网络与认证 |
 | [`tools/clean_scratch.py`](../tools/clean_scratch.py) | 检查/清理测试残留，先使用 `--dry-run` 阅读目标 |

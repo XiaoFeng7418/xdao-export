@@ -4,6 +4,12 @@
 
 本页介绍当前源码的使用方式；免安装版可把命令中的 `python main.py` 换成 `xdao-export.exe`。历史版本差异见[发布说明](README.md#版本与维护记录)。例子使用官方测试串 `50000001`，`12345678` 为虚构占位编号。
 
+## 选择界面
+
+Windows 源码版安装[桌面依赖](desktop.md)后优先打开 WebView2 工作区。粘贴网址或导入清单，点「预览」可读取第一串首页的文字，不会下载图片。选好格式和目录，按 `Ctrl+Enter` 导出。可在右侧「任务日志」筛选提醒和错误。
+
+下文涉及登录、代理、自检和更新的按钮位于经典版。点工作区顶部的账号状态或「设置 → 切换到经典版」并确认。两个界面共用已保存的配置，未提交的清单不会随窗口切换。完成设置后重新打开程序即可返回默认界面。v0.24.2 发布包直接打开经典版。
+
 ## B 岛公开串
 
 输入 `https://bog.ac/t/7001234` 或带页码的 B 岛串网址会自动识别为 B 岛，公开串无需登录即可抓取。纯数字和 `nmbxd1.com` / `nmbxd.com` 网址继续默认走 X 岛；可用 `--site auto|xdao|bog` 明确指定站点。B 岛图片支持内嵌、同名目录、链接和丢弃四种模式，缓存与监控使用独立的站点命名空间。
@@ -166,7 +172,7 @@ python main.py --watch-import watch-list.json --watch-import-replace
 
 发布包目前未签名，可能显示「未知发布者」或 SmartScreen 警告。请先确认来自[官方发布页](https://github.com/XiaoFeng7418/xdao-export/releases/latest)并比对 `.sha256`；摘要匹配不等于程序已签名。保留完整的 exe 与 `_internal` 目录。[签名现状](SIGNING.md)。
 
-源码无法打开界面时，检查 Python 是否包含 tkinter 与可用的 Tcl/Tk；`python main.py --help` 能运行并不能证明 GUI 环境正常。命令行使用不要求启动图形界面。
+源码版可用 `XDAO_UI=webview` 查看桌面端启动错误，排查步骤见[桌面版指南](desktop.md)。经典版无法打开时，检查 Python 是否包含 tkinter 与可用的 Tcl/Tk；`python main.py --help` 能运行并不能证明 GUI 环境正常。命令行使用不要求启动图形界面。
 
 ### 登录后仍无法读取长串
 

@@ -4,7 +4,7 @@
 
 ## 本地准备
 
-使用 Python 3.10 或更高版本。桌面界面需要 Tk，运行时无需第三方 Python 包。开发工具版本与 [CI](.github/workflows/tests.yml) 对齐。
+使用 Python 3.10 或更高版本。CLI 和经典 Tk 界面无需第三方 Python 包。Windows 新界面使用 Python 3.11+ 与系统 WebView2，按[桌面版指南](docs/desktop.md)安装可选依赖。开发工具版本与 [CI](.github/workflows/tests.yml) 对齐。
 
 ```powershell
 python -m pip install pytest==9.2.0 ruff==0.17.5
@@ -14,7 +14,7 @@ python -m ruff check .
 python tools/repo_check.py
 ```
 
-开发时可先指定受影响的测试文件。用例使用隔离配置与测试替身，不要在日志、截图和提交中带入真实账号或私人内容。无显示设备的环境可以显式设置 `XDAO_HEADLESS=1`，需要在 Windows 补验 Tk。不要在 Windows CI 声明无头来跳过界面失败。
+开发时可先指定受影响的测试文件。用例使用隔离配置与测试替身，不要在日志、截图和提交中带入真实账号或私人内容。无显示设备的环境可以显式设置 `XDAO_HEADLESS=1`，需要在 Windows 补验 Tk。不要在 Windows CI 声明无头来跳过界面失败。改动 WebView2 界面时另跑 `python tools/desktop_shot.py`，该工具使用临时配置和离线演示数据。
 
 ## 提交前
 

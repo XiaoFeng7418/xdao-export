@@ -1,25 +1,59 @@
-# Windows 桌面端验证
+# Windows 桌面版
 
-在 Windows x64、Python 3.11 及以上的独立虚拟环境中执行以下命令。CLI 和经典 Tk 界面无需安装桌面依赖。
+[返回首页](../README.md) · [使用指南](USAGE.md) · [隐私说明](PRIVACY.md)
+
+Windows 源码版与双界面构建优先打开 WebView2 工作区。已发布的 v0.24.2 仍使用经典 Tk 界面。两种界面和 CLI 共用配置、站点适配器、缓存和导出器。
+
+## 打开工作区
+
+双界面免安装包使用本机 Microsoft Edge WebView2 Runtime。保留同目录的 `_internal`，双击 `xdao-export.exe` 即可。无需另装 Python，也无需启动网页服务器。
+
+从源码启动时，在 Windows x64 的 Python 3.11+ 虚拟环境中运行以下命令。桌面构建和 CI 使用 Python 3.13。
 
 ```powershell
-python -m pip install -r requirements/desktop.txt pyinstaller==6.22.2
+python -m pip install -r requirements/desktop.txt
 python -m pip check
+python main.py
+```
+
+| `XDAO_UI` | 无串号启动时的行为 |
+| --- | --- |
+| `auto` 或未设置 | Windows 且 Python 3.11+ 优先打开 WebView2，组件缺失或初始化失败时回退 Tk。其他平台与 Python 3.10 使用 Tk |
+| `tk` | 直接打开经典版，需要可用的 tkinter 与显示环境 |
+| `webview` | 仅尝试 WebView2，失败时显示原因并返回非零退出码 |
+
+排查时可在 PowerShell 中执行 `$env:XDAO_UI = 'webview'`，然后运行 `python main.py`。确认已安装桌面依赖和系统 WebView2 Runtime。用 `Remove-Item Env:XDAO_UI` 恢复默认。CLI 不受此选项影响，核心与经典 Tk 界面无需安装桌面依赖。
+
+## 从预览到导出
+
+1. 每行粘贴一个串号或网址，或从文本文件导入。点「预览」才会按当前登录状态请求第一串的第一页。预览遵循 PO 和作者筛选，最多显示 30 楼，每楼最多 4000 字。图片只显示数量。
+2. 在阅读预览右上角展开专注阅读，按 `Esc` 收起。侧栏可以切换深浅色，设置中还可选择跟随系统。
+3. 选择 HTML、PDF、EPUB、TXT 或 Markdown，选好图片模式和目录。高级选项可设页数、截止串号、作者、文件名模板、缓存与合并。按 `Ctrl+Enter` 启动。最终版式和完整内容以导出文件为准，PDF 仍需兼容的本机 Chromium 浏览器。
+4. 「任务日志」可筛选提醒或错误。监控页可添加当前清单、导入或导出列表、检查一次或持续监控。停止任务后请等待当前操作结束。
+
+登录、代理、自检和更新请点账号状态或「设置 → 切换到经典版」。切换前复制未提交的清单。已保存的偏好会保留，重新打开程序即可回到默认界面。
+
+## 边界与隐私
+
+- 使用 WinForms 原生标题栏与缩放边框，DWM 装饰失败时保留系统样式。宿主只接受 EdgeChromium。
+- HTML、CSS、JS、SVG 来自内置资源，无本地 HTTP 监听、CDN 或外部脚本。主文档的脚本和样式按内容计算 CSP 摘要。pywebview 的桥接包装函数使用 `new Function`，因此仅主文档允许 `unsafe-eval`。
+- Python 服务只分发已命名的命令，配置接口只返回允许公开的字段。登录状态是布尔值，页面无需取得登录凭据。登录饼干仍以明文保存在本机配置中。
+- 帖子以纯文本送入独立文档的文本节点，再装入空权限 `sandbox` 的 `srcdoc`。子文档 CSP 禁止脚本、联网、表单和外部资源。正文不会作为 HTML 拼入可访问桌面接口的主文档。
+
+## 验证和打包
+
+常规 Linux 与 Windows 测试不安装 pywebview。Windows 经典界面测试仍须真实建窗。独立的 Windows 桌面任务会验证 .NET、WebView2 实机交互和打包后的启动。
+
+```powershell
+python tools/desktop_shot.py
 python tools/desktop_probe.py --runs 3
+python -m pip install pyinstaller==6.22.2
 python tools/build_zip.py --desktop --out dist/desktop
 Expand-Archive -Path 'dist/desktop/*.zip' -DestinationPath 'dist/desktop/check'
 $exe = Get-ChildItem dist/desktop/check -Recurse -Filter xdao-export.exe
 python tools/desktop_probe.py --exe $exe.FullName --runs 3
 ```
 
-`$env:XDAO_UI = 'webview'` 后执行 `python main.py` 打开技术预览。设为 `tk` 可打开经典版。
-默认打包仍是经典版。`--desktop` 将两套界面一起打包，只带 WebView2 SDK 的加载器和互操作组件，运行时由 Windows 提供。
-
-探针启动独立进程，记录标题栏可见、页面与 Python 往返成功并完成两次动画帧回调的耗时。记录中位数和首次结果，不清系统文件缓存。探针只关闭自己启动的实例。
-
-## 界面边界
-
-- 原生 WinForms 标题栏保留系统贴靠、缩放、阴影和关闭行为。DWM 装饰失败不影响使用。
-- 仅允许 EdgeChromium。应用资源来自安装目录，无本地 HTTP 监听、CDN 或外部脚本。样式与脚本的 CSP 摘要在装载时计算。pywebview 6.2.1 以 `new Function` 生成桥接包装函数，主界面需要 `unsafe-eval`。
-- 预览区由独立文档内的文本节点构建，放在空权限 `sandbox` 的 `srcdoc` 中。子文档的 CSP 禁止脚本、联网、表单和外部资源。正文不会作为 HTML 注入主界面。
-- 常规测试矩阵不安装桌面依赖。Windows 使用单独的 Python 3.13 任务打包、解压、验证真实窗口，握手失败会中断任务。经典 Tk 测试仍须在 Windows 实际建窗。
+- 截图工具使用独立临时配置和离线数据，验证窗口边界、预览隔离、设置保存、快捷键导出、监控取消与切回经典版。输出到 `.test-artifacts/desktop-shot/`，公开截图更新流程见[维护规范](../MAINTENANCE.md)。
+- 探针逐次启动独立进程，记录原生窗口可见、前端与 Python 完成往返并经过两次动画帧回调的耗时。不清空系统文件缓存。探针不会回退 Tk。
+- `--desktop` 同时打入两套界面、前端资源、加载器、互操作组件和第三方许可证，不打包完整 WebView2 Runtime。省略该参数仅打包经典版。发布前核对 `THIRD_PARTY_LICENSES/README.txt` 和压缩包校验值。

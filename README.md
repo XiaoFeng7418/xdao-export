@@ -12,12 +12,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img src="docs/screenshot.png" alt="左侧输入串地址和导出选项，右侧查看任务摘要、进度和运行日志" width="100%">
+  <img src="docs/screenshot.png" alt="浅色或深色的 WebView2 工作区，左侧选择格式，右侧预览楼层与引用" width="100%">
 </picture>
 
-2026 源码版实机预览，使用演示数据。[浅色](docs/screenshot.png) · [深色](docs/screenshot-dark.png)
+Windows 源码版实机截图，串内容为演示数据。[桌面版指南](docs/desktop.md) · [浅色](docs/screenshot.png) · [深色](docs/screenshot-dark.png)
 
-功能已成熟稳定，现已完成 2026 现代化重构并按需维护。新版界面尚未随免安装包发布，下载版的变化见 [v0.24.2 发布说明](docs/releases/RELEASE_NOTES_v0.24.2.md)。
+功能已成熟稳定，现已完成 2026 现代化重构并按需维护。[v0.24.2 免安装包](docs/releases/RELEASE_NOTES_v0.24.2.md) 仍是经典界面。要体验上图的 WebView2 工作区，请[从源码运行](#从源码运行)。
 
 ## 三步导出第一串
 
@@ -66,11 +66,16 @@ Get-Content .\xdao-export-v0.24.2-win64.zip.sha256
 
 ## 从源码运行
 
-需要 **Python 3.10+**。界面还需要 tkinter（Windows 官方 Python 安装包通常自带）；运行时仅使用 Python 标准库，无需安装第三方 Python 包。
+**Windows 新界面**需要 Python 3.11+ 和系统 WebView2 Runtime。建议在独立虚拟环境安装桌面依赖。双界面免安装包已包含 Python 和这些依赖。
 
 ```powershell
+python -m pip install -r requirements/desktop.txt
 python main.py
 ```
+
+- 点「预览」才会读取清单第一串的首页文字，不下载附件。可以按 PO 或作者筛选，点右上角展开专注阅读。按 `Ctrl+Enter` 开始导出。
+- 登录、代理、自检与更新请从「设置」切换到经典版。两个界面共用配置，切换前请保留尚未提交的清单。
+- **CLI 和经典版**继续支持 Python 3.10+，只用标准库。经典版需要 tkinter。运行 `python main.py` 时如桌面组件不可用会自动回退，也可在 PowerShell 中先设 `$env:XDAO_UI = 'tk'`。
 
 <details>
 <summary>命令行示例、批量导出、监控与离线自检</summary>
@@ -110,7 +115,9 @@ python main.py --help
 
 ```text
 main.py       图形界面与命令行入口
-xdao/         网络、缓存、监控、导出器与 Tkinter 界面
+xdao/         网络、缓存、监控、导出器与经典 Tk 界面
+xdao/desktop/ Windows 宿主、设置校验与后台任务
+xdao/web/     HTML、CSS、JavaScript、SVG 与隔离阅读预览
 docs/         使用指南、发布说明与审计资产
 tools/        构建、截图、仓库检查与维护工具
 tests/        3117 个离线单元测试（3109 通过，另 8 项默认跳过）
@@ -134,7 +141,7 @@ python -m ruff check .
 <details>
 <summary>随包第三方许可证索引与致谢</summary>
 
-打包版包含 Python（PSF）、Tcl/Tk（BSD 风格）、PyInstaller（GPL 与 bootloader exception）和 OpenSSL（Apache-2.0），本项目的 MIT 许可不替代它们的上游许可。`THIRD_PARTY_LICENSES/` 原样保留构建环境的 `Python-LICENSE.txt`、`PyInstaller-COPYING.txt`，以及精确匹配版本的官方 `OpenSSL-LICENSE.txt` 与版权说明 `OpenSSL-README.md`；原有 Tcl/Tk 许可继续随包保留。索引 `README.txt` 记录实际版本、来源和 SHA256；未备有对应 OpenSSL 原文的构建会明确标注 `MISSING`，请在分发前核对该索引。数据与内容归 X 岛、B 岛平台及原作者所有。感谢 Python、Tcl/Tk、PyInstaller、Rcrwrate/Xdnmb_downer 及所有贡献者。
+打包版包含 Python（PSF）、Tcl/Tk（BSD 风格）、PyInstaller（GPL 与 bootloader exception）和 OpenSSL（Apache-2.0），本项目的 MIT 许可不替代它们的上游许可。`THIRD_PARTY_LICENSES/` 原样保留构建环境的 `Python-LICENSE.txt`、`PyInstaller-COPYING.txt`，以及精确匹配版本的官方 `OpenSSL-LICENSE.txt` 与版权说明 `OpenSSL-README.md`；原有 Tcl/Tk 许可继续随包保留。索引 `README.txt` 记录实际版本、来源和 SHA256；未备有对应 OpenSSL 原文的构建会明确标注 `MISSING`，请在分发前核对该索引。双界面构建还收录 pywebview、pythonnet、WebView2 SDK 等依赖的许可，使用系统提供的 WebView2 Runtime。数据与内容归 X 岛、B 岛平台及原作者所有。感谢 Python、Tcl/Tk、PyInstaller、Rcrwrate/Xdnmb_downer 及所有贡献者。
 
 </details>
 

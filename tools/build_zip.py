@@ -6,7 +6,8 @@ code-signing workflow, which requires CI-built artifacts.
 
 Usage::
 
-    python tools/build_zip.py
+    python tools/build_zip.py --desktop
+    python tools/build_zip.py  # Classic Tk only
     python tools/build_zip.py --out D:\\out
     python tools/build_zip.py --release-dir D:\\release
 

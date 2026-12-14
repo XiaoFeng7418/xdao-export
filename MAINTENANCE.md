@@ -6,11 +6,14 @@
 ## 当前源码版维护要点
 
 - `xdao/gui.py` 与 `xdao/browser_login.py` 保留对外名称及兼容入口。布局与控制器在 `xdao/ui/`，浏览器发现和生命周期在 `xdao/browser/`。检查原模块上的 monkeypatch、源码断言与导入路径。
-- 主线程用 `self.root.after(...)` 分批消费队列，后台线程不调用 Tk。颜色从当前 `_PAL` 取值。按 940×680 最小窗口及 Windows CI 的 1024×768 屏幕检查滚动、焦点和切换主题后的文字。
-- Windows 下用 `python tools/gui_shot.py docs/screenshot.png --demo=light --width 1320 --height 900` 生成浅色图。深色改用 `docs/screenshot-dark.png` 和 `--demo=dark`。核对颜色、边界与隐私后再提交。
+- Windows 源码版在 CLI 分流后才加载 `xdao/desktop/launcher.py`。`auto` 优先选 WebView2，启动失败回退 Tk。不要在 CLI、核心模块或测试收集时导入 pywebview 或 .NET。
+- `xdao/web/` 只放随包静态资源。正文用独立文档的文本节点渲染，保留空权限 `sandbox`、子文档 CSP 和主窗口导航限制。桥接命令、可修改和可返回的字段均使用显式清单。不要把登录凭据或代理配置交给页面。
+- 经典界面主线程用 `self.root.after(...)` 分批消费队列，后台线程不调用 Tk。颜色从当前 `_PAL` 取值。按 940×680 最小窗口及 Windows CI 的 1024×768 屏幕检查滚动、焦点和切换主题后的文字。
+- Windows 下按[桌面版指南](docs/desktop.md)安装依赖，运行 `python tools/desktop_shot.py`。检查 `.test-artifacts/desktop-shot/` 中的空状态及两套配色，确认无截断、错色与真实用户信息后，把 `screenshot.png`、`screenshot-dark.png` 复制到 `docs/`。
+- 经典版截图另存，例如 `python tools/gui_shot.py .test-artifacts/tk-light.png --demo=light --width 1320 --height 900`。深色使用 `--demo=dark` 和独立输出文件。两种界面的测试不能彼此替代。
 - `python tools/repo_check.py` 只检查本地 HEAD、工作区和发布材料。传 `--repo XiaoFeng7418/xdao-export` 才检查 GitHub 默认分支与 Release。功能分支和默认分支可能有差异。
 - 发布说明放在 `docs/releases/`，每次发布在 `CHANGELOG.md` 按版本降序增加对应链接。维护两份首页的下载文件名与链接，更新测试表和统计。`tests/test_docs_facts.py` 同时核对索引与测试收集数。
-- 运行时依旧只使用标准库和 Tk。Ruff 目标版本为 Python 3.10，规则以 `ruff.toml` 为准，含 PLE 与 YTT。
+- CLI 和经典版保留标准库运行路径，Ruff 目标为 Python 3.10。Windows 桌面依赖由 `requirements/desktop.txt` 固定，单独的 Python 3.13 任务检查 WebView2。发布构建应带 `--desktop`，同时保留 Tk 作为备用界面。
 
 ## 历史改动（v0.24.0）
 
@@ -223,11 +226,13 @@ $py = '<项目 Python>\python.exe'
 $env:TCL_LIBRARY='<项目 Python>\tcl\tcl8.6'
 $env:TK_LIBRARY='<项目 Python>\tcl\tk8.6'
 $pypi = '<项目 Python>\python.exe'
-& $py -X utf8 tools/build_zip.py --python $pypi --out dist
+& $pypi -m pip install -r requirements/desktop.txt pyinstaller==6.22.2
+& $pypi -m pip check
+& $py -X utf8 tools/build_zip.py --desktop --python $pypi --out dist
 
 # 3) 组装免安装包（exe + _internal + 使用说明.txt），压缩成
 #    xdao-export-vX.Y.Z-win64.zip
-#    现在这一步不用手工拼：& $py -X utf8 tools/build_zip.py --python $pypi
+#    现在这一步包含在 tools/build_zip.py --desktop 的打包流程中
 #    产物默认落在仓库的 ./dist；本机发布再带 `--release-dir '<外层目录>'`（放各版本目录
 #    的那个目录），它会把「解开的版本目录 + zip + .sha256」摆到那里，同名的旧目录先删掉
 #    再摆（2026-10-11 加的；v0.13.51 漏了这一步，是事后手工解压补的）。
@@ -264,7 +269,13 @@ $pypi = '<项目 Python>\python.exe'
 Get-FileHash <临时目录>\xdao-export-vX.Y.Z-win64.zip -Algorithm SHA256   # 要与本机构建的完全相同
 Expand-Archive <临时目录>\xdao-export-vX.Y.Z-win64.zip -DestinationPath <临时目录>\解开
 & '<临时目录>\解开\xdao-export-vX.Y.Z-win64\xdao-export.exe' --version   # 应打出这个版本号
-& $py -X utf8 tools\gui_probe.py --exe '<临时目录>\解开\xdao-export-vX.Y.Z-win64\xdao-export.exe'
+$exe = '<临时目录>\解开\xdao-export-vX.Y.Z-win64\xdao-export.exe'
+& $py -X utf8 tools\desktop_probe.py --exe $exe --runs 3
+$oldUI = $env:XDAO_UI
+try {
+    $env:XDAO_UI = 'tk'
+    & $py -X utf8 tools\gui_probe.py --exe $exe
+} finally { $env:XDAO_UI = $oldUI }
 #    必须报「界面已正常启动（主窗口：X岛串导出）」并退 0；退 2 是「没看到主窗口，
 #    需要人工确认」、退 1 是启动失败 —— 这两种都不算验过了。
 ```

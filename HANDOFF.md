@@ -1,6 +1,6 @@
 # 项目技术说明
 
-> 更新时间：2026-12-13（基于 v0.24.2 的源码版）。本文档汇总项目架构、模块职责、测试与构建信息。
+> 更新时间：2026-12-14（基于 v0.24.2 的源码版）。本文档汇总项目架构、模块职责、测试与构建信息。
 
 ## 一、项目概述
 
@@ -24,11 +24,17 @@ v0.24.0 起也支持 B 岛（bog.ac）公开串：网址自动识别且无需登
 
 ## 二、当前状态
 
+2026 源码版在 Windows 优先使用系统 WebView2，经典 Tk 与命令行入口保留。启动选择、依赖、实机截图和构建方法见[桌面版指南](docs/desktop.md)。下面的版本记录与真站验收记录属于历史版本。
+
+- `main.py` 先分流 CLI。桌面宿主再按需加载 pywebview。设置中的「切换到经典版」可进入登录、代理、自检和更新流程。
+- `xdao/desktop/service.py` 调度后台任务，`options.py` 校验表单与公开字段，`tasks.py` 调用现有站点、缓存、导出和监控模块。界面每次运行一个任务，日志最多保留 500 条。
+- `xdao/web/` 使用原生 HTML、CSS、JavaScript 与 SVG。首页文字预览使用独立的沙箱文档。主窗口使用原生边框，DWM 样式与经典版共享。
+
 v0.24.2 修复中文首页重复空行，恢复连续徽章与表格；新增 Markdown 排版与公开材料守卫，统一程序、首页、随包说明和发布附件的版本信息，并明确免安装包与配套 SHA256 文件的用途及校验步骤。
 
 v0.24.1 收官打磨：复核 v0.22.1 已落实的 EPUB 单份图片存储，并补强两站点与三种图片模式的结构回归；TXT 与自动标题保留字面尖括号。缺 Tk 时完整配置加载也已有兜底，本版进一步将配色名与界面字号校验规则独立于 Tk，验证所有配置字段且不再尝试导入 Tk。中英文首页同步说明 X 岛与无需登录的 B 岛公开串导出，构建脚本核对随包第三方许可。历史审计原文保留；旧隔离目录仅做只读核对，清理步骤与设计文档快照另存本地审计产物。
 
-功能全部实现并已实测：五种格式在真实长串（33 页 / 626 楼）上导出成功，
+历史验收中，五种格式在真实长串（33 页 / 626 楼）上导出成功，
 EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、626 个楼层 XHTML 全部可解析）；
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
@@ -36,7 +42,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 单元测试 3117 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 7 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中界面相关的 317 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
+其中经典界面相关的 317 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
 在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。下面那张测试表的数字由 `tests/test_docs_facts.py`
 对着真实收集数把关：加删测试文件、用例数量变了，它就会红，照报红的位置改表即可。
 
@@ -165,7 +171,10 @@ xdao-export/
    ├─ settings.py          AppSettings：本地配置读写
    ├─ pdf_opts.py          PDF 选项（纸张/方向/边距/缩放/背景/页码）唯一来源
    ├─ notifications.py     桌面通知（Windows Toast 用哨兵 AUMID / macOS / Linux）
-   ├─ theme.py             配色 / 字体 / 间距 / ttk 样式（界面视觉唯一来源）
+   ├─ desktop/             Windows 宿主、桥接、设置校验、任务服务与编排
+   ├─ web/                 工作区、独立阅读预览、样式和本地 SVG
+   ├─ dwm.py               Windows 原生标题栏和边框样式
+   ├─ theme.py             经典版配色 / 字体 / 间距 / ttk 样式
    ├─ widgets.py           自绘控件：Card、StatusPill、ModernProgress、FlatText
    ├─ gui.py               App 入口、共享状态、登录任务与兼容导出
    ├─ ui/                  主窗口、表单、日志、导出与监控控制器，以及各对话框
@@ -280,8 +289,8 @@ xdao-export/
 
 ### 8. 打包（PyInstaller）
 
-- 使用仓库内的 `tools/build_zip.py` 构建 Windows 免安装包；脚本负责准备打包依赖、生成可执行文件和 SHA-256 附件。
-- 运行时要求 Python 3.10 或更高版本；构建环境应使用项目当前支持的 Python 与 PyInstaller 版本。
+- 在已安装桌面依赖和 PyInstaller 的环境中运行 `python tools/build_zip.py --desktop` 生成双界面免安装包和 SHA-256 附件。省略 `--desktop` 可单独打包经典版。
+- 源码运行时，CLI 和经典 Tk 支持 Python 3.10+。新版桌面使用 Windows、Python 3.11+ 与系统 WebView2 Runtime。构建版本以 `.github/workflows/build.yml` 为准。
 - 构建后核对版本、随包许可文件与 `.sha256`，并运行 `--version` 和 `--selftest` 验证产物。
 
 ## 五、开发与构建环境说明
@@ -299,7 +308,7 @@ xdao-export/
 
 - 仓库：<https://github.com/XiaoFeng7418/xdao-export>，默认分支为 `master`。
 - 打包的 Windows 免安装包通过 GitHub Releases 发布；可执行文件和 `dist/` 不进入源码树。
-- 发布流程：更新版本号、发布说明和随包使用说明；运行测试与 `tools/repo_check.py`；使用 `tools/build_zip.py` 构建包；核对 `.sha256` 后再创建 Release。
+- 发布流程：更新版本号、发布说明和随包使用说明；运行测试与 `tools/repo_check.py`；使用 `tools/build_zip.py --desktop` 构建包；核对 `.sha256` 后再创建 Release。
 - GitHub CLI 或 API 工具均可用于已授权的仓库操作。凭据通过 GitHub CLI 登录态或 `GITHUB_TOKEN` 提供；不要将令牌、账户邮箱或机器专属配置写入仓库文件。
 - 推送和发布前检查 `git status --short` 与目标分支；需保持提交对象 SHA 时使用 Git 原生推送。GitHub API 重建提交对象时，时间戳规范化可能导致提交 SHA 与本地不同，内容树仍可一致。
 

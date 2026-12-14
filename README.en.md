@@ -12,12 +12,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img src="docs/screenshot.png" alt="The export form on the left, with the task summary and log on the right" width="100%">
+  <img src="docs/screenshot.png" alt="WebView2 workspace with export controls on the left and a thread preview with quoted replies on the right" width="100%">
 </picture>
 
-Desktop preview from the 2026 source tree, using demo data. [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
+Windows screenshot from the 2026 source tree with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-The project is stable and maintained as needed. The 2026 refresh is complete in source. The [v0.24.2 release](docs/releases/RELEASE_NOTES_v0.24.2.md) predates this interface. The desktop UI is in Chinese.
+The project is stable and maintained as needed. The 2026 refresh is complete in source. The [v0.24.2 release](docs/releases/RELEASE_NOTES_v0.24.2.md) predates this interface. The desktop UI is in Chinese. [Run from source](#run-from-source) to try the workspace shown above.
 
 ## Your first export in three steps
 
@@ -66,11 +66,16 @@ Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox 
 
 ## Run from source
 
-Requires **Python 3.10+**, plus tkinter for the GUI (normally included in the official Windows Python installer). The application uses only Python's standard library; no third-party Python runtime packages are required.
+The **Windows workspace** requires Python 3.11+ and the system WebView2 Runtime. Install the desktop dependencies in a virtual environment. Dual-interface portable builds include Python and these dependencies.
 
 ```powershell
+python -m pip install -r requirements/desktop.txt
 python main.py
 ```
+
+- Select “预览” to fetch the first page of the first thread, without attachments. Filter by author or original poster, expand the reading pane or press `Ctrl+Enter` to export.
+- Switch to the classic interface from “设置” for login, proxy settings, diagnostics and updates. Both interfaces share preferences. Copy any unsaved input before switching.
+- **CLI and classic mode** use only the Python 3.10+ standard library. Classic mode requires tkinter. `python main.py` falls back to classic mode if desktop components are unavailable. Set `$env:XDAO_UI = 'tk'` in PowerShell to select it directly.
 
 <details>
 <summary>Command line, batches, watches and offline checks</summary>
@@ -114,7 +119,7 @@ Run `python -m pytest -q -rs` and `python -m ruff check .` from the repository r
 <details>
 <summary>Bundled licenses and acknowledgements</summary>
 
-Bundled Python(PSF), Tcl/Tk (BSD-style), PyInstaller (GPL with bootloader exception) and OpenSSL (Apache-2.0) retain their upstream licenses. `THIRD_PARTY_LICENSES/` includes byte-for-byte copies of the build environment's `Python-LICENSE.txt` and `PyInstaller-COPYING.txt`, plus the matching upstream `OpenSSL-LICENSE.txt` and copyright-bearing `OpenSSL-README.md`; existing Tcl/Tk notices are retained. Its `README.txt` records actual versions, sources and SHA256 hashes. Builds without a matching OpenSSL original explicitly report `MISSING`; review this inventory before redistribution. Exported content belongs to the respective X island or B island platform and its original authors. Thanks to Python, Tcl/Tk, PyInstaller, Rcrwrate/Xdnmb_downer and the DeepSeek agent that contributed implementation and tests.
+Bundled Python(PSF), Tcl/Tk (BSD-style), PyInstaller (GPL with bootloader exception) and OpenSSL (Apache-2.0) retain their upstream licenses. `THIRD_PARTY_LICENSES/` includes byte-for-byte copies of the build environment's `Python-LICENSE.txt` and `PyInstaller-COPYING.txt`, plus the matching upstream `OpenSSL-LICENSE.txt` and copyright-bearing `OpenSSL-README.md`; existing Tcl/Tk notices are retained. Its `README.txt` records actual versions, sources and SHA256 hashes. Builds without a matching OpenSSL original explicitly report `MISSING`; review this inventory before redistribution. Dual-interface builds also include license notices for pywebview, pythonnet, the WebView2 SDK and their dependencies. They use the system WebView2 Runtime. Exported content belongs to the respective X island or B island platform and its original authors. Thanks to Python, Tcl/Tk, PyInstaller, Rcrwrate/Xdnmb_downer and the DeepSeek agent that contributed implementation and tests.
 
 </details>
 
