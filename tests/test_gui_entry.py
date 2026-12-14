@@ -709,7 +709,7 @@ def live_app(dialog_root, artifacts_dir, monkeypatch):
     _isolate_settings(monkeypatch, artifacts_dir)
     original = theme.FONT_SCALE
     try:
-        app = gui.App(dialog_root)
+        app = gui.App(dialog_root, maintenance=False)
     except tk.TclError as exc:  # pragma: no cover - 取决于运行环境
         pytest.skip(f"没有可用的显示环境：{exc}")
     try:
@@ -1844,6 +1844,8 @@ class _UpdateApp:
         self.finished.append((ok, message, action))
         self._upgrading = False
 
+    _closing = False
+    _update_view_active = gui.App._update_view_active
     _update_done = gui.App._update_done
     _poll_update = gui.App._poll_update
     _offer_download = gui.App._offer_download
