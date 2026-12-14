@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Iterable
 
 from ..client import Post, XdaoClient
-from ._inline import InlineImage, InlineLink, InlinePart, _TAG_RE, inline_parts
+from ._inline import InlineImage, InlineLink, InlinePart, _TAG_RE, external_href, inline_parts
+
+# 先筛出可能含图的楼层，不为长正文和内嵌图片创建整份小写副本。
+_IMAGE_START = re.compile(r"<img", re.IGNORECASE | re.ASCII)
 
 # 文件名里 Windows 不允许出现的字符。
 _ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|]')
@@ -154,13 +157,16 @@ def is_data_uri(url: str) -> bool:
 
 def resolve_image_url(client: XdaoClient, src: str) -> str:
     """把正文里的图片地址补全为绝对 URL。"""
-    if not src:
-        return ""
-    src = src.strip()
-    if src.startswith("http://") or src.startswith("https://"):
+    src = (src or "").strip()
+    if not src or is_data_uri(src):
         return src
-    if is_data_uri(src):
-        return src
+    if src.startswith("//"):
+        # 离线文件没有原网页的协议，沿用站点的 HTTPS，避免拼到图片 CDN 下。
+        return external_href("https:" + src)
+    if src[:8].lower().startswith(("http://", "https://")):
+        # 只统一协议名，保留路径和查询参数的大小写。预取和渲染共用同一缓存键。
+        scheme, rest = src.split(":", 1)
+        return scheme.lower() + ":" + rest
     base = client.cdn_path or ""
     if base and not base.endswith("/"):
         base += "/"
@@ -172,7 +178,7 @@ def iter_post_image_urls(client: XdaoClient, post: Post, *, include_data: bool =
     urls: list[str] = []
     urls.extend(attachment_image_urls(client, post))
     content = post.content or ""
-    if "<img" in content.lower():
+    if "<" in content and _IMAGE_START.search(content):
         for part in inline_parts(content, links=False):
             if isinstance(part, InlineImage):
                 urls.append(resolve_image_url(client, part.src))

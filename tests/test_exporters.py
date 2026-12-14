@@ -253,6 +253,54 @@ def test_resolve_image_url():
     assert resolve_image_url(client, "") == ""
 
 
+@pytest.mark.parametrize(("src", "expected"), [
+    (" //cdn.example.org/Art/A.JPG?version=B ", "https://cdn.example.org/Art/A.JPG?version=B"),
+    ("HtTpS://cdn.example.org/Art/A.JPG", "https://cdn.example.org/Art/A.JPG"),
+    ("HTTP://cdn.example.org/path", "http://cdn.example.org/path"),
+    ("   ", ""),
+    ("//", ""),
+    ("//cdn.example.org:bad/a.jpg", ""),
+])
+def test_inline_image_address_preserves_host_and_path(src, expected):
+    assert resolve_image_url(FakeClient(), src) == expected
+
+
+@pytest.mark.parametrize("format_key", ["html", "epub", "markdown", "txt"])
+def test_inline_image_aliases_share_one_destination(format_key, tmp_path):
+    import zipfile
+
+    client = FakeClient()
+    url = "https://cdn.example.org/Art/A.JPG"
+    post = make_post(
+        1001,
+        '前<IMG SRC="//cdn.example.org/Art/A.JPG"><img src="   ">'
+        '<img src="HTTPS://cdn.example.org/Art/A.JPG">后',
+    )
+    thread = ThreadData(1001, "图片", "", [post])
+    path = create_exporter(format_key, client, image_mode="url").save(thread, output_dir=tmp_path)
+    if format_key == "epub":
+        with zipfile.ZipFile(path) as archive:
+            text = archive.read("OEBPS/text/post-0001.xhtml").decode("utf-8")
+    else:
+        text = path.read_text(encoding="utf-8")
+    assert text.count(url) == (1 if format_key == "txt" else 2)
+    assert client.cdn_path not in text
+    assert client.downloaded == []
+    assert iter_post_image_urls(client, post) == [url]
+
+
+def test_inline_image_preload_and_render_share_normalized_url():
+    client = FakeClient()
+    post = make_post(
+        1001,
+        '<img src="//cdn.example.org/a.png"><img src=" ">'
+        '<img src="HTTPS://cdn.example.org/a.png">',
+    )
+    html = HtmlBuilder(client).build(ThreadData(1001, "图片", "", [post]), "all")
+    assert client.downloaded == ["https://cdn.example.org/a.png"]
+    assert html.count("data:image/jpeg;base64,") == 2
+
+
 def test_guess_mime_by_magic_number():
     assert guess_mime("whatever", SAMPLE_JPEG) == "image/jpeg"
     assert guess_mime("whatever", b"\x89PNG\r\n\x1a\n" + b"x") == "image/png"
