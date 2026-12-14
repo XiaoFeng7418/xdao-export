@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import sys
 import threading
@@ -16,17 +17,25 @@ from .bridge import identify
 ASSETS = Path(__file__).resolve().parents[1] / "web"
 PROBE_READY = " · WebView2 ready"
 PALETTES = {
-    "light": ("#f6f7fa", "#20232c", "#dfe1e8"),
-    "dark": ("#15161b", "#eeeff5", "#36373f"),
+    "light": ("#f4f6fa", "#20232c", "#dfe1e8"),
+    "dark": ("#13161c", "#edf1fb", "#36373f"),
 }
 
 
 def document() -> str:
     """Inline trusted, packaged assets only. NavigateToString needs no listening socket."""
     html = (ASSETS / "index.html").read_text(encoding="utf-8")
+
+    def hashed(content: str) -> str:
+        return base64.b64encode(hashlib.sha256(content.encode()).digest()).decode("ascii")
+
+    html = html.replace("{{island.svg}}", (ASSETS / "island.svg").read_text(encoding="utf-8"))
+    reader = (ASSETS / "reader.css").read_text(encoding="utf-8")
+    html = html.replace("{{reader.hash}}", hashed(reader))
     for name in ("app.js", "app.css"):
         source = (ASSETS / name).read_text(encoding="utf-8")
-        digest = base64.b64encode(hashlib.sha256(source.encode()).digest()).decode("ascii")
+        source = source.replace("{{reader.css}}", json.dumps(reader)).replace("{{reader.hash}}", hashed(reader))
+        digest = hashed(source)
         html = html.replace("{{" + name + ".hash}}", digest).replace("{{" + name + "}}", source)
     return html
 

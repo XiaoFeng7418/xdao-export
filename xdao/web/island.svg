@@ -1,0 +1,36 @@
+<svg class="island" viewBox="0 0 360 212" fill="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="var(--sky)"/><stop offset="1" stop-color="var(--paper)"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="var(--wave)"/><stop offset="1" stop-color="var(--paper)"/>
+    </linearGradient>
+    <clipPath id="horizon"><path d="M0 4H360V143H0Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#horizon)">
+    <circle cx="181" cy="145" r="132" fill="url(#sky)"/>
+    <circle cx="144" cy="98" r="42" fill="var(--sun)"/>
+    <path d="M29 105h86m-32-6h48m118-35h64m-18 7h29" stroke="var(--paper)" stroke-width="4" stroke-linecap="round" opacity=".8"/>
+    <g stroke="var(--ink)" stroke-width="1.8" stroke-linecap="round">
+      <path d="M119 54q6-1 9 4 2-6 8-7m7-13q4 0 6 3 1-4 6-5m100 52q4-2 8 3 2-5 7-6"/>
+    </g>
+    <path d="M16 143q51-36 96-20t79-3q39-23 96 4l49 19" fill="var(--wave)" opacity=".42"/>
+    <path d="m202 123 6-49h13l7 51" fill="#fff5d7"/>
+    <path d="m219 77 2-1 7 47-10-1Z" fill="#c5cce5"/>
+    <path d="m206 89 16-1 1 8-18 1m-1 11 21-1 1 8-23 2" fill="#e87250"/>
+    <path d="M204 75h21v4h-21zm4-3V61h13v11zm-4-12 11-10 10 10z" fill="var(--ink)"/>
+    <path d="M211 63h7v7h-7z" fill="#ffdb83"/>
+    <path d="M215 55V44m-6 38v3m0 16v3" stroke="var(--ink)" stroke-width="2"/>
+    <path d="m79 144 33-10 31-2 18-11 18-1 11-6 21 4 10-3 21 5 18 11 21 3 27 10" fill="var(--ink)"/>
+    <path d="m112 135 46-7 22-7 17-4-17 13-31 4-15 10H79" fill="#607fd2"/>
+    <path d="m215 143 11-15 11-6 28 12-17-4 13 13" fill="#506ab3"/>
+    <path d="M161 129l8-24 8 23m-3-6 9-28 8 27m47 1 6-17 7 22" fill="var(--ink)"/>
+  </g>
+  <path d="M10 143h340l-67 10 23 5-62 9 17 5-48 10 11 5-51 15-65-16 26-4-65-14 28-3-60-13 24-2Z" fill="url(#water)"/>
+  <g stroke="var(--paper)" stroke-width="3" stroke-linecap="round">
+    <path d="M92 149h75m-37 7h132m-32-7h74m-201 18h54m40 3h52m-180-7h34m42 16h73"/>
+  </g>
+  <path d="M143 152h45m2 10h34m-60 12h12m24-25h25m-80 14h22" stroke="var(--ink)" stroke-linecap="round" opacity=".5"/>
+  <path d="M62 142h31l-6 6H69Z" fill="var(--ink)"/><path d="M77 113v27H65Z" fill="var(--paper)"/><path d="M79 119v21h11Z" fill="#e87250"/>
+</svg>
