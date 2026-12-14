@@ -39,7 +39,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 3138 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 3150 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 7 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
 其中经典界面相关的 319 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py`）
@@ -105,7 +105,7 @@ xdao-export/
 │  ├─ test_config_isolation.py 用户配置守卫本身有效、配置文件字节不变、显示环境探测与建窗重试（11）
 │  ├─ test_config_compat.py 旧配置与旧模板的兼容：多余键被丢弃、写错的枚举回落、模板占位符不变、监控条目字段改名（26）
 │  ├─ test_public_material.py 公开材料：真串号 / 本机个人目录 / 凭据 / 报告脱敏（11）
-│  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（6）
+│  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（8）
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
 │  ├─ test_desktop.py      桌面桥接、打包、预览隔离与启动探针（30）
@@ -116,9 +116,9 @@ xdao-export/
 │  ├─ test_manual_blocks.py 使用说明的版本段：新的在上、衔接对得上、别夹整份复制（6）
 │  ├─ test_text_hygiene.py 所有被跟踪的文本文件：BOM 只一个、行尾不混用、不整份翻行尾（25）
 │  ├─ test_py310_syntax.py 语法兼容守卫：f-string 表达式里不许带反斜杠或跨行（4）
-│  ├─ test_repo_check.py   tools/repo_check.py：本地与远端检查、错误报告（16）
+│  ├─ test_repo_check.py   tools/repo_check.py：本地与远端检查、错误报告（17）
 │  ├─ test_make_release.py 发版：附件不在就别建 Release，发完再核一遍；另有三条盯着「取响应体的两个包装函数必须把值交出去」（v0.13.50 补）；另有一条盯着 Release 标题格式（v0.19.5 补）（40）
-│  ├─ test_build_zip.py   打包脚本：版本信息、.sha256、BOM、条目顺序、文档自检、版本号判定与 PE 版本资源（36）
+│  ├─ test_build_zip.py   打包脚本：版本信息、.sha256、BOM、条目顺序、文档自检、版本号判定与 PE 版本资源（45）
 │  ├─ test_push_via_api.py 备用推送：提交对象逐字节重建、--exclude 写错先拦下（46）
 │  ├─ test_sync_from_api.py API 重建远端历史：合并的每条支线、工作区核对（23）
 │  ├─ test_ci_logs.py     取 CI 日志：红的记号、--job 拼错、--grep 没搜到都要说话（37）

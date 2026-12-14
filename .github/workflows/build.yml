@@ -54,8 +54,8 @@ jobs:
 
       # 打包脚本自己会先核「版本号 / 发布说明 / 使用说明」三处对齐没有，
       # 再核包内三个 Windows 工具文件的 UTF-8 BOM，最后写 .sha256。
-      - name: 打包（含文档自检与 BOM 自检）
-        run: python tools/build_zip.py --desktop --out dist
+      - name: 打包（核对文档、BOM 和第三方许可）
+        run: python tools/build_zip.py --desktop --require-licenses --out dist
 
       - name: 上传构件
         id: upload

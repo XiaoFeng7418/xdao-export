@@ -229,7 +229,11 @@ $env:TK_LIBRARY='<项目 Python>\tcl\tk8.6'
 $pypi = '<项目 Python>\python.exe'
 & $pypi -m pip install -r requirements/desktop.txt pyinstaller==6.22.2
 & $pypi -m pip check
-& $py -X utf8 tools/build_zip.py --desktop --python $pypi --out dist
+& $py -X utf8 tools/build_zip.py --desktop --require-licenses --python $pypi --out dist
+#    正式构建启用 --require-licenses。构建环境升级后，若缺少对应的 OpenSSL 许可，
+#    请按实际版本补齐 packaging/licenses/openssl-<版本>/ 下的 LICENSE.txt、README.md
+#    和记录来源及 SHA256 的 sources.json。重复打包前请关闭正在使用该输出目录的程序，
+#    或用 --out 另选目录。脚本不会强制结束其他同名进程。
 
 # 3) 组装免安装包（exe + _internal + 使用说明.txt），压缩成
 #    xdao-export-vX.Y.Z-win64.zip

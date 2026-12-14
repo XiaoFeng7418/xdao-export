@@ -14,6 +14,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
@@ -64,11 +66,13 @@ def test_the_package_carries_the_license_file() -> None:
     assert "LICENSE.txt" not in build_zip.NEEDS_BOM, "LICENSE 是纯 ASCII，不该进 BOM 自检名单"
 
 
-def test_openssl_originals_match_the_recorded_upstream_sources() -> None:
-    directory = ROOT / "packaging/licenses/openssl-3.0.15"
+@pytest.mark.parametrize("version", ["3.0.15", "3.0.21", "3.5.9"])
+def test_openssl_originals_match_the_recorded_upstream_sources(version) -> None:
+    directory = ROOT / f"packaging/licenses/openssl-{version}"
     sources = json.loads((directory / "sources.json").read_text(encoding="utf-8"))
+    assert set(sources) == {"LICENSE.txt", "README.md"}
     for name, source in sources.items():
-        assert source["url"] == f"https://raw.githubusercontent.com/openssl/openssl/openssl-3.0.15/{name}"
+        assert source["url"] == f"https://raw.githubusercontent.com/openssl/openssl/openssl-{version}/{name}"
         assert hashlib.sha256((directory / name).read_bytes()).hexdigest() == source["sha256"]
     text = (directory / "LICENSE.txt").read_text(encoding="utf-8")
     assert "Apache License" in text and "END OF TERMS AND CONDITIONS" in text
