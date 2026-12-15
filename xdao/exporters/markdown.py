@@ -199,7 +199,10 @@ class MarkdownBuilder(Exporter):
         include_hashes: list[str] | None = None,
     ) -> str:
         """scope: 'all' 导出全部楼层，'po' 只导出 PO（主帖始终保留）。"""
-        return self._build(thread, scope, include_hashes)
+        try:
+            return self._build(thread, scope, include_hashes)
+        finally:
+            self._images.finish()
 
     def build_many(
         self,
@@ -209,16 +212,19 @@ class MarkdownBuilder(Exporter):
     ) -> str:
         """多个串拼一份：每串仍用 :meth:`build` 生成，之间用分隔线隔开。"""
         self._notify(f"正在生成合并 Markdown（{len(threads)} 个串）…")
-        blocks = [
-            self._build(
-                thread,
-                scope,
-                include_hashes,
-                anchor_prefix=f"bog-{index}-" if thread.site == "bog" else "",
-            )
-            for index, thread in enumerate(threads, start=1)
-        ]
-        return "\n\n---\n\n".join(blocks)
+        try:
+            blocks = [
+                self._build(
+                    thread,
+                    scope,
+                    include_hashes,
+                    anchor_prefix=f"bog-{index}-" if thread.site == "bog" else "",
+                )
+                for index, thread in enumerate(threads, start=1)
+            ]
+            return "\n\n---\n\n".join(blocks)
+        finally:
+            self._images.finish()
 
 
 __all__ = ["MarkdownBuilder"]
