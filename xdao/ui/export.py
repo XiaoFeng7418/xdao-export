@@ -11,7 +11,7 @@ from .. import pdf_opts
 from ..cache import filter_until_thread_id
 from ..cancel import ExportCancelled
 from ..client import XdaoError
-from ..export_report import ReportEntry, take_missing_images, write_report
+from ..export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
 from ..exporters import ThreadData
 from ..human import duration as human_duration
 from ..paths import OutputDirNotWritable
@@ -268,7 +268,6 @@ class ExportController:
                                 f"[{index}/{len(urls)}] 注意：{result.retry_note}",
                             )
                         )
-                        incomplete.append(f"{thread.thread_id}：{result.retry_note}")
                     if getattr(result, "cache_warning", ""):
                         # 缓存出问题意味着这次抓取可能没留下断点续传的成果（换个目录继续、
                         # 或者干脆没写成），必须说清楚，否则用户会以为下次能续上。
@@ -278,37 +277,26 @@ class ExportController:
                                 f"[{index}/{len(urls)}] 提示：{result.cache_warning}",
                             )
                         )
+                    report = ReportEntry(
+                        label=f"No.{thread.thread_id}", title=thread.title, posts=len(thread.posts),
+                        note=getattr(result, "retry_note", "") or "",
+                    )
                     if merge_export:
                         merged_threads.append(thread)
-                        succeeded += 1
-                        report_entries.append(
-                            ReportEntry(
-                                label=f"No.{thread.thread_id}",
-                                title=thread.title,
-                                posts=len(thread.posts),
-                                note=getattr(result, "retry_note", "") or "",
-                                missing_images=take_missing_images(exporter),
-                            )
-                        )
                         self._export_queue.put(
-                            ("log", f"[{index}/{len(urls)}] 已收进合并文件")
+                            ("log", f"[{index}/{len(urls)}] 已收进合并文件的待写队列")
                         )
-                        continue
-                    path = exporter.save(
-                        thread, scope, Path(output_dir), include_hashes=include_hashes
-                    )
-                    succeeded += 1
-                    report_entries.append(
-                        ReportEntry(
-                            label=f"No.{thread.thread_id}",
-                            title=thread.title,
-                            output=path.name,
-                            posts=len(thread.posts),
-                            note=getattr(result, "retry_note", "") or "",
-                            missing_images=take_missing_images(exporter),
+                    else:
+                        path = exporter.save(
+                            thread, scope, Path(output_dir), include_hashes=include_hashes
                         )
-                    )
-                    self._export_queue.put(("log", f"[{index}/{len(urls)}] 完成：{path.name}"))
+                        succeeded += 1
+                        report.output = path.name
+                        report.missing_images = take_missing_images(exporter)
+                        self._export_queue.put(("log", f"[{index}/{len(urls)}] 完成：{path.name}"))
+                    report_entries.append(report)
+                    if report.note:
+                        incomplete.append(f"{thread.thread_id}：{report.note}")
                 except ExportCancelled:
                     # 取消不是失败：已经导出的文件保留，剩下的串不再处理。
                     cancelled = True
@@ -316,14 +304,11 @@ class ExportController:
                         ("log", f"[{index}/{len(urls)}] 已取消，这一项没导完")
                     )
                     break
-                except XdaoError as exc:
-                    failed.append(url)
-                    self._export_queue.put(("log", f"[{index}/{len(urls)}] 失败：{exc}"))
                 except Exception as exc:
                     failed.append(url)
-                    self._export_queue.put(
-                        ("log", f"[{index}/{len(urls)}] 失败：{gui.describe_export_failure(exc)}")
-                    )
+                    take_missing_images(exporter)
+                    detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
+                    self._export_queue.put(("log", f"[{index}/{len(urls)}] 失败：{detail}"))
 
             # 抓页时撞上限流会自动退回串行；把这个结果带回主线程记进配置，
             # 免得下次又先开两路、再被限流一次才退。线程里不碰 Tk 变量，
@@ -335,23 +320,29 @@ class ExportController:
 
             if merge_export and merged_threads:
                 try:
+                    if cancelled or stop_event.is_set():
+                        raise ExportCancelled
                     merged_path = exporter.save_many(
                         merged_threads,
                         scope,
                         Path(output_dir),
                         include_hashes=include_hashes,
                     )
-                    for entry in report_entries:
-                        entry.output = merged_path.name
-                    self._export_queue.put(
-                        ("log", f"合并完成：{merged_path.name}")
-                    )
                 except ExportCancelled:
                     cancelled = True
                     self._export_queue.put(("log", "已取消：合并文件没有生成"))
-                except XdaoError as exc:
-                    failed.extend(getattr(t, "thread_id", "") for t in merged_threads)
-                    self._export_queue.put(("log", f"合并失败：{exc}"))
+                except Exception as exc:
+                    # 单一成品未生成，按原顺序重试全部输入，不能把网址换成数字串号。
+                    failed = list(urls)
+                    detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
+                    self._export_queue.put(("log", f"合并失败：{detail}"))
+                else:
+                    succeeded = len(merged_threads)
+                    finish_merged_report(report_entries, exporter, merged_path)
+                    self._export_queue.put(("log", f"合并完成：{merged_path.name}"))
+                if not succeeded:
+                    report_entries.clear()
+                    incomplete.clear()
 
             # 有缺页或缺图就落一份清单，放在产物旁边（干净的一次导出不留空文件）。
             try:
@@ -492,7 +483,7 @@ class ExportController:
                 "已取消导出",
                 f"已取消。取消前完成 {succeeded} / {total} 个串。\n\n"
                 f"已经导出的文件在：\n{output_dir}\n\n"
-                "没导的串下次可以重来（抓下来的页都在缓存里，会接着续）。",
+                "没导的串下次可以重来。启用缓存时可复用已保存的页。",
             )
             return
         self.log(f"全部处理完毕：成功 {succeeded} / {total} 个，用时 {elapsed:.1f} 秒。")
@@ -515,7 +506,7 @@ class ExportController:
             messagebox.showwarning(
                 "部分失败",
                 f"成功 {succeeded} / {total} 个串。\n\n失败 {len(failed)} 个，原因见日志区，"
-                f"可点「重试失败项」重跑。\n\n成功的文件在：\n{output_dir}",
+                f"可点「重试失败项」重跑。\n\n导出目录：\n{output_dir}",
             )
         elif notes:
             gui.App._present_activity(
@@ -527,8 +518,8 @@ class ExportController:
                 "一部分（多半是网络中断或接口限流），成品里缺页。\n\n"
                 + "\n".join(notes[:5])
                 + ("\n…" if len(notes) > 5 else "")
-                + "\n\n再导一次通常就能补齐：已经抓下来的页都存进缓存了，"
-                "重跑只会补缺的那几页。\n\n文件在：\n"
+                + "\n\n请检查页数上限，关闭「已存在就跳过」后重试。"
+                "启用缓存时可复用已保存的页。\n\n文件在：\n"
                 f"{output_dir}",
             )
         else:

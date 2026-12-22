@@ -1578,6 +1578,115 @@ def test_merge_flag_collects_every_thread_into_one_call(out_dir, monkeypatch) ->
     assert "合并完成" in log
 
 
+def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch):
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页"))
+    exporter = make_mergeable_exporter()[0]()
+    save_many = exporter.save_many
+
+    def save(*args, **kwargs):
+        exporter.missing_images = ["https://cdn.example/lost.jpg"] * 2
+        return save_many(*args, **kwargs)
+
+    monkeypatch.setattr(exporter, "save_many", save)
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
+    assert main(["50000001", "7001002", "--merge", "-o", str(out_dir)]) == 0
+    report, = out_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert "这次有 2 个串没能完整导出。" in text and text.count("缺第 3 页") == 2
+    assert "── 合并文件" in text and text.count("https://cdn.example/lost.jpg") == 1
+    assert exporter.missing_images == []
+
+
+@pytest.mark.parametrize("io_error", [False, True])
+def test_cli_failed_merge_logs_original_inputs_without_a_report(out_dir, monkeypatch, capsys, io_error):
+    from xdao.client import XdaoError
+
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页"))
+    exporter = make_mergeable_exporter()[0]()
+
+    def fail(*args, **kwargs):
+        raise (OSError if io_error else XdaoError)("无法写入")
+
+    monkeypatch.setattr(exporter, "save_many", fail)
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
+    inputs = ["https://www.nmbxd1.com/t/50000001", "7001002"]
+    assert main([*inputs, "--merge", "-o", str(out_dir)]) == 1
+    log = (out_dir / "xdao-export.log").read_text(encoding="utf-8")
+    err = capsys.readouterr().err
+    assert "成功 0 / 2" in log and "合并失败" in err and "无法写入" in log
+    assert "、".join(inputs) in log and "、".join(inputs) in err
+    assert not list(out_dir.glob("导出报告-*.txt"))
+
+
+@pytest.mark.parametrize(("fmt", "mode", "suffix"), [("html", "embed", "html"), ("markdown", "folder", "md")])
+def test_cli_partial_merge_with_real_writer(out_dir, monkeypatch, capsys, fmt, mode, suffix):
+    from tests import make_post
+    from xdao.client import XdaoError
+
+    _, cache = patch_offline(monkeypatch)
+    image = "https://cdn.example/missing.jpg"
+
+    class Fetcher(_fetcher_with_note()):
+        def fetch(self, url, **kwargs):
+            if url == "7001002":
+                raise XdaoError("无法抓取")
+            item = super().fetch(url, **kwargs)
+            item.posts = [make_post(1, f'<img src="{image}">')]
+            return item
+
+    def offline(self, url):
+        raise XdaoError("图片不可用")
+
+    monkeypatch.setattr(cache, "CachedThreadFetcher", Fetcher)
+    monkeypatch.setattr(OfflineClient, "download_image", offline)
+    assert main(["50000001", "7001002", "7001003", "--merge", "-f", fmt,
+                 "--image-mode", mode, "-o", str(out_dir)]) == 1
+    output = capsys.readouterr()
+    assert "成功 2 / 3" in output.out and "失败 1 个：7001002" in output.err
+    document, = out_dir.glob(f"*.{suffix}")
+    assert image in document.read_text(encoding="utf-8")
+    report, = out_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert document.name in text and text.count(image) == 1 and "合并文件有缺图" in text
+
+
+def test_failed_save_does_not_attach_image_errors_to_next_skipped_file(out_dir, monkeypatch):
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note())
+
+    class Exporter:
+        missing_images = []
+
+        def save(self, thread, scope, output_dir, **kwargs):
+            if thread.thread_id == 50000001:
+                self.missing_images.append("https://cdn.example/lost.jpg")
+                raise OSError("磁盘满了")
+            return output_dir / "已有成品.html"
+
+    exporter = Exporter()
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
+    assert main(["50000001", "7001002", "-o", str(out_dir)]) == 1
+    assert not list(out_dir.glob("导出报告-*.txt"))
+
+
+def test_cli_does_not_claim_that_an_unwritable_log_was_saved(out_dir, monkeypatch, capsys):
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note())
+    exporter = make_mergeable_exporter()[0]()
+
+    def fail(*args, **kwargs):
+        raise OSError("无法写入")
+
+    monkeypatch.setattr(exporter, "save_many", fail)
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
+    (out_dir / "xdao-export.log").mkdir()
+    assert main(["50000001", "7001002", "--merge", "-o", str(out_dir)]) == 1
+    err = capsys.readouterr().err
+    assert "日志 xdao-export.log 没能写入" in err and "失败原因已写入" not in err
+
+
 def test_merge_falls_back_with_a_note_for_formats_without_merge(out_dir, monkeypatch, capsys) -> None:
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])

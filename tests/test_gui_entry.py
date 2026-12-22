@@ -3210,6 +3210,31 @@ def test_gui_export_merges_when_the_setting_is_on(artifacts_dir, monkeypatch):
     assert any("合并导出：这次导出的串写进同一份文件" in line for line in app.logs)
 
 
+def test_gui_merged_images_are_reported_once(artifacts_dir, monkeypatch):
+    _patch_gui_export(monkeypatch)
+
+    class MissingImageExporter(_MergeExporter):
+        def save_many(self, *args, **kwargs):
+            self.missing_images = ["https://cdn.example/a.jpg"] * 2
+            return super().save_many(*args, **kwargs)
+
+    exporter = MissingImageExporter()
+    monkeypatch.setattr(gui, "create_exporter", lambda *a, **k: exporter)
+    settings = AppSettings(_path=artifacts_dir / "config.json")
+    settings.userhash = "TESTHASH"
+    settings.merge_export = True
+    out = artifacts_dir / "out"
+    out.mkdir()
+    app = _FakeApp(settings, out)
+    gui.App.start(app, ["50000001", "7001002"])
+    messages = _drain(app)
+    assert next(payload for kind, payload in messages if kind == "done")[:3] == (2, 2, [])
+    report, = out.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert "成品：合并.html" in text and text.count("https://cdn.example/a.jpg") == 1
+    assert "合并文件有缺图" in text and "个串没能完整导出" not in text
+
+
 def test_gui_export_keeps_one_file_per_thread_when_merge_is_off(artifacts_dir, monkeypatch):
     _patch_gui_export(monkeypatch)
     exporter = _MergeExporter()

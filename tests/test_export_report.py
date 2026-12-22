@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
+
+import pytest
 
 from xdao.export_report import (
     MAX_IMAGES,
@@ -55,6 +58,46 @@ def test_report_lists_pages_and_images(tmp_path):
     assert "https://cdn.example/a.jpg" in text
     assert "7002" not in text  # 干净的串不进报告
     assert "补抓提示" in text
+
+
+def test_same_second_reports_do_not_overwrite_each_other(tmp_path):
+    when = datetime(2026, 11, 11, 21, 0, 0)
+    reports = [write_report(tmp_path, [ReportEntry(str(n), note=f"缺第 {n} 页")], when=when)
+               for n in range(1, 4)]
+    assert len(set(reports)) == 3
+    for n, path in enumerate(reports, 1):
+        assert f"缺第 {n} 页" in path.read_text(encoding="utf-8")
+
+
+def test_epub_missing_image_is_not_promised_as_a_link():
+    entry = ReportEntry("7001", output="a.epub", missing_images=("https://cdn.example/a.jpg",))
+    text = render([entry], when=datetime(2026, 1, 1))
+    assert "正文里保留了原链接" not in text and "未收录" in text
+
+
+def test_interrupted_report_does_not_leave_a_partial_file(tmp_path, monkeypatch):
+    original = Path.open
+
+    class FullDisk:
+        def __enter__(self):
+            return self
+
+        def write(self, text):
+            raise OSError("磁盘满了")
+
+        def __exit__(self, *args):
+            pass
+
+    def open_file(path, mode="r", **kwargs):
+        if mode == "x":
+            original(path, mode, **kwargs).close()
+            return FullDisk()
+        return original(path, mode, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    with pytest.raises(OSError, match="磁盘满了"):
+        write_report(tmp_path, [ReportEntry("7001", note="缺页")])
+    assert not list(tmp_path.iterdir())
 
 
 def test_too_many_images_are_capped():

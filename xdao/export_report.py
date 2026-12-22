@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 
 #: 报告文件名的前缀。时间后缀放在后面，同一个目录里多次导出不会互相覆盖。
@@ -22,7 +24,7 @@ MAX_IMAGES = 20
 
 @dataclass
 class ReportEntry:
-    """一个串在这次导出里的情况。"""
+    """一个串的导出情况，或整份合并文件的缺图汇总。"""
 
     label: str
     title: str = ""
@@ -32,6 +34,8 @@ class ReportEntry:
     note: str = ""
     #: 没下到的图片地址（已去重）
     missing_images: tuple[str, ...] = field(default_factory=tuple)
+    # 合并文件的缺图不能反推到具体串，不能算作额外的一个串。
+    merged_file: bool = False
 
     @property
     def has_problem(self) -> bool:
@@ -56,6 +60,15 @@ def take_missing_images(exporter: object) -> tuple[str, ...]:
     return urls
 
 
+def finish_merged_report(entries: list[ReportEntry], exporter: object, path: Path) -> None:
+    """合并写盘成功后才能取到缺图。缺页按串列，缺图按文件列一次。"""
+    for entry in entries:
+        entry.output = path.name
+    missing = take_missing_images(exporter)
+    if missing:
+        entries.append(ReportEntry(label="合并文件", output=path.name, missing_images=missing, merged_file=True))
+
+
 def _human_when(when: datetime) -> str:
     return when.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -71,7 +84,11 @@ def render(
     lines = ["X岛串导出报告", f"时间：{_human_when(when)}"]
     if output_dir is not None:
         lines.append(f"导出目录：{output_dir}")
-    lines.append(f"这次有 {len(trouble)} 个串没能完整导出。")
+    threads = sum(not entry.merged_file for entry in trouble)
+    if threads:
+        lines.append(f"这次有 {threads} 个串没能完整导出。")
+    if threads < len(trouble):
+        lines.append("合并文件有缺图，图片地址按文件汇总，不计入缺页串数。")
     lines.append("")
     for entry in trouble:
         lines.append(f"── {entry.label}")
@@ -84,13 +101,14 @@ def render(
         if entry.note:
             lines.append(f"   缺页：{entry.note}")
         if entry.missing_images:
-            lines.append(f"   缺图：{len(entry.missing_images)} 张（正文里保留了原链接）")
+            hint = "电子书中未收录这些图片" if entry.output.lower().endswith(".epub") else "正文里保留了原链接"
+            lines.append(f"   缺图：{len(entry.missing_images)} 张（{hint}）")
             for url in entry.missing_images[:MAX_IMAGES]:
                 lines.append(f"       {url}")
             if len(entry.missing_images) > MAX_IMAGES:
                 lines.append(f"       …等 {len(entry.missing_images)} 张")
         lines.append("")
-    lines.append("补抓提示：已经抓下来的页都存在缓存里，同一个串再导一次只会补缺的那几页。")
+    lines.append("补抓提示：重试前请关闭「已存在就跳过」。启用缓存时可复用已保存的页；若设置了页数上限，请先检查上限。")
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -105,9 +123,22 @@ def write_report(
         return None
     moment = when or datetime.now()
     directory = Path(output_dir)
-    path = directory / f"{REPORT_PREFIX}-{moment:%Y%m%d-%H%M%S}.txt"
-    path.write_text(render(entries, when=moment, output_dir=directory), encoding="utf-8")
-    return path
+    text = render(entries, when=moment, output_dir=directory)
+    stem = f"{REPORT_PREFIX}-{moment:%Y%m%d-%H%M%S}"
+    for number in count(1):
+        path = directory / (f"{stem}.txt" if number == 1 else f"{stem}-{number}.txt")
+        try:
+            stream = path.open("x", encoding="utf-8")
+        except FileExistsError:
+            continue  # 同秒导出（含多个进程同时写），不能覆盖先前的清单。
+        try:
+            with stream:
+                stream.write(text)
+        except OSError:
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+            raise
+        return path
 
 
-__all__ = ["MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "render", "take_missing_images", "write_report"]
+__all__ = ["MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "finish_merged_report", "render", "take_missing_images", "write_report"]

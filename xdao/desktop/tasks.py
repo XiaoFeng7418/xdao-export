@@ -7,7 +7,7 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
-from ..export_report import ReportEntry, take_missing_images, write_report
+from ..export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
 from ..exporters import ThreadData, create_exporter
 from ..exporters._shared import plain_text
 from ..notifications import Notifier
@@ -126,11 +126,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             cancel.check(task.stop)
             task.update(message="正在写入合并文件")
             path = exporter.save_many(pending, settings.scope, output, include_hashes=hashes)
-            for report in reports:
-                report.output = path.name
-            missing = take_missing_images(exporter)
-            if missing:
-                reports.append(ReportEntry(label="合并文件", output=path.name, missing_images=missing))
+            finish_merged_report(reports, exporter, path)
             task.log(f"合并完成 · {path.name}", "ok")
     finally:
         if fetcher.page_workers < settings.page_workers:
