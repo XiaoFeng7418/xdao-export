@@ -148,6 +148,7 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     create = webview.create_window
     errors = []
+    loaded = threading.Event()
     watching = threading.Event()
     classic = []
 
@@ -190,6 +191,8 @@ def main() -> int:
         window.create_confirmation_dialog = lambda *args: True
 
         def inspect():
+            loaded.set()
+            print("WebView2: document loaded", flush=True)
             try:
                 inspect_window(window, args.out)
                 exercise_controls(window, output, watching)
@@ -213,8 +216,11 @@ def main() -> int:
         status = launcher.run_desktop()
     if errors:
         raise errors[0]
+    if status:
+        stage = "界面握手" if loaded.is_set() else "文档加载"
+        raise RuntimeError(f"WebView2 启动失败（{stage}，退出码 {status}）")
     assert requests == [(1000, 1)], requests
-    if status or not classic:
+    if not classic:
         raise RuntimeError("未能切换至经典界面")
     print("PASS: WebView2 to Tk", flush=True)
     return 0

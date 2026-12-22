@@ -389,10 +389,11 @@ class XdaoClient:
         if self._throttle_interval <= 0:
             return
         with self._throttle_lock:
-            elapsed = time.monotonic() - self._last_request_at
+            # 部分 Windows Python 的 monotonic 只有约 16 ms 精度，跨过刻度会少等。
+            elapsed = time.perf_counter() - self._last_request_at
             if elapsed < self._throttle_interval:
                 time.sleep(self._throttle_interval - elapsed)
-            self._last_request_at = time.monotonic()
+            self._last_request_at = time.perf_counter()
 
     def _resolve_api_base(self) -> str:
         """确定可用的接口前缀；已选中的前缀失效时会重新探测其它备用地址。
