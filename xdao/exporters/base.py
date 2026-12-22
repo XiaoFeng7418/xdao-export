@@ -17,12 +17,34 @@ EPUB 直接写 zip，PDF 要交给浏览器渲染，还可能退而存 HTML。
 
 from __future__ import annotations
 
+import os
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from ..cancel import check as check_cancel
 from ..client import XdaoClient
 from ..paths import ensure_writable
 from ._shared import ThreadData, derive_filename, render_filename, sanitize_filename
+
+
+@contextmanager
+def staged_output(path: Path, stop=None) -> Iterator[Path]:
+    """写完并关闭后才替换旧成品。每个任务只清理自己在目标目录独占创建的临时文件。"""
+    check_cancel(stop)
+    with tempfile.NamedTemporaryFile(
+        dir=Path(path).parent, prefix="xdao-", suffix=".part", delete=False
+    ) as handle:
+        part = Path(handle.name)
+    try:
+        yield part
+        check_cancel(stop)
+        os.replace(part, path)
+    except BaseException:
+        with suppress(OSError):
+            part.unlink()
+        raise
 
 
 class Exporter:
@@ -166,10 +188,8 @@ class Exporter:
         path = self.target_path(thread, output_dir)
         self.prepare_output(path)
         content = self.build(thread, scope, include_hashes)
-        # 内容都做好了才检查取消：真的被取消就不落盘，免得留下一份半成品
-        # 混在导出目录里（用户取消之后不会再去核对哪几份是完整的）。
-        self.check_cancel()
-        self.write_text(path, content)
+        with staged_output(path, self.stop) as part:
+            self.write_text(part, content)
         return path
 
     def save_many(
@@ -192,6 +212,6 @@ class Exporter:
             self._notify(self.save_message)
         self.prepare_output(path)
         content = self.build_many(threads, scope, include_hashes)
-        self.check_cancel()
-        self.write_text(path, content)
+        with staged_output(path, self.stop) as part:
+            self.write_text(part, content)
         return path

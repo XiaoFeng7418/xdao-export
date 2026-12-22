@@ -23,11 +23,14 @@
 from __future__ import annotations
 
 import base64
+import errno
 import os
 import shutil
 import subprocess
+import tempfile
 import time
-import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,7 +41,7 @@ from ..cdp import CDPSession, CdpError
 from ..client import XdaoClient
 from ..pdf_opts import DEFAULT_PAPER, PdfOptions
 from ._shared import ThreadData, ensure_writable
-from .base import Exporter
+from .base import Exporter, staged_output
 from .html import HtmlBuilder
 
 # 常见安装位置，按顺序探测（用户自己装的优先于系统自带的 Edge）。
@@ -180,31 +183,70 @@ def _prepare_staging(
     浏览器对非 ASCII 路径支持不稳定，临时文件统一用 ASCII 名。
     返回 ``(temp_dir, source, profile)``。
     """
-    token = uuid.uuid4().hex[:8]
     staging = Path(work_dir) if work_dir else output_pdf.parent
     staging.mkdir(parents=True, exist_ok=True)
-    temp_dir = staging / f".xdao-pdf-{token}"
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(dir=staging, prefix=".xdao-pdf-"))
     source = temp_dir / "source.html"
     profile = temp_dir / "profile"
-    profile.mkdir(exist_ok=True)
-    if html_writer is not None:
-        html_writer(source)
-    else:
-        source.write_text(html or "", encoding="utf-8")
+    try:
+        profile.mkdir()
+        if html_writer is not None:
+            html_writer(source)
+        else:
+            source.write_text(html or "", encoding="utf-8")
+    except BaseException:
+        # 尚未返回给渲染器，外层 finally 无法清理这个目录。
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
     return temp_dir, source, profile
 
 
-def _check_and_move(target: Path, output_pdf: Path) -> None:
+@dataclass
+class _FallbackHtml:
+    """只有允许降级的 save 才能把已生成的 source.html 留给用户。"""
+
+    write: Callable[[Path], Path]
+    path: Path
+    saved: bool = False
+
+    def __call__(self, target: Path) -> Path:
+        return self.write(target)
+
+
+@contextmanager
+def _pdf_workspace(
+    html: str | None, output_pdf: Path, work_dir: Path | None, html_writer, stop,
+) -> Iterator[tuple[Path, Path, Path]]:
+    temp_dir, source, profile = _prepare_staging(html, output_pdf, work_dir, html_writer)
+    try:
+        yield temp_dir / "output.pdf", source, profile
+    except PdfError:
+        if isinstance(html_writer, _FallbackHtml):
+            # 浏览器出错时源文档已完整写好，重做可能重复下载，甚至丢掉第一次成功的图。
+            check_cancel(stop)
+            os.replace(source, html_writer.path)
+            html_writer.saved = True
+        raise
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _check_and_move(target: Path, output_pdf: Path, stop=None) -> None:
     """校验产物确实是 PDF，再挪到最终位置。"""
     if not target.exists() or target.stat().st_size == 0:
         raise PdfError("渲染结果为空，没有生成 PDF。")
     with target.open("rb") as handle:
         if handle.read(4) != b"%PDF":
             raise PdfError("渲染结果不是有效的 PDF 文件")
-    if output_pdf.exists():
-        output_pdf.unlink()
-    shutil.move(str(target), str(output_pdf))
+    check_cancel(stop)
+    try:
+        os.replace(target, output_pdf)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        # 只有显式指定跨盘 work_dir 时才需要复制；复制不完整也不能覆盖旧文件。
+        with staged_output(output_pdf, stop) as part:
+            shutil.copyfile(target, part)
 
 
 def _render_with_command_line(
@@ -228,9 +270,7 @@ def _render_with_command_line(
     if progress:
         progress(f"正在用 {browser.name} 渲染 PDF…")
 
-    temp_dir, source, profile = _prepare_staging(html, output_pdf, work_dir, html_writer)
-    target = temp_dir / "output.pdf"
-    try:
+    with _pdf_workspace(html, output_pdf, work_dir, html_writer, stop) as (target, source, profile):
         command = [
             str(browser.path),
             "--headless=new",
@@ -291,14 +331,7 @@ def _render_with_command_line(
                 f"{browser.name} 没有生成 PDF（退出码 {process.returncode}）。\n{detail}{browser_launch_failure_hint(process.returncode)}"
             )
 
-        # 校验确实是 PDF，避免把错误页当成结果交出去。
-        with target.open("rb") as handle:
-            if handle.read(4) != b"%PDF":
-                raise PdfError("渲染结果不是有效的 PDF 文件")
-
-        if output_pdf.exists():
-            output_pdf.unlink()
-        shutil.move(str(target), str(output_pdf))
+        _check_and_move(target, output_pdf, stop)
         if progress:
             elapsed = time.monotonic() - started
             progress(
@@ -306,8 +339,6 @@ def _render_with_command_line(
                 f"（{output_pdf.stat().st_size / 1024 / 1024:.1f} MB，用时 {elapsed:.0f} 秒）"
             )
         return output_pdf
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def print_html_to_pdf(
@@ -352,9 +383,7 @@ def print_html_to_pdf(
     if progress:
         progress(f"正在用 {info.name} 渲染 PDF（{opts.describe()}）…")
 
-    temp_dir, source, profile = _prepare_staging(html, output_pdf, work_dir, html_writer)
-    target = temp_dir / "output.pdf"
-    try:
+    with _pdf_workspace(html, output_pdf, work_dir, html_writer, stop) as (target, source, profile):
         # 用登录模块的浏览器句柄：它已经把「等调试端口 → 独立 profile → 不弹黑框」
         # 这些实战细节做完了，PDF 渲染没必要再实现一遍。
         login_info = find_login_browser(explicit=str(info.path))
@@ -397,7 +426,7 @@ def print_html_to_pdf(
                         raise PdfError(f"浏览器没能生成 PDF：{exc}") from exc
         data = _decode_pdf_data(result)
         target.write_bytes(data)
-        _check_and_move(target, output_pdf)
+        _check_and_move(target, output_pdf, stop)
         if progress:
             elapsed = time.monotonic() - started
             progress(
@@ -405,8 +434,6 @@ def print_html_to_pdf(
                 f"（{output_pdf.stat().st_size / 1024 / 1024:.1f} MB，用时 {elapsed:.0f} 秒）"
             )
         return output_pdf
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _cdp_params(options: PdfOptions) -> dict:
@@ -529,6 +556,25 @@ class PdfBuilder(Exporter):
         )
         return self.render_pdf(None, output_pdf.parent, output_pdf, html_writer=writer)
 
+    def _save_pdf(self, path: Path, write_html: Callable[[Path], Path]) -> Path:
+        self.fallback_note = ""
+        if not self.fallback_html:
+            return self.render_pdf(None, path.parent, path, html_writer=write_html)
+        fallback = _FallbackHtml(write_html, path.with_suffix(".html"))
+        try:
+            return self.render_pdf(None, path.parent, path, html_writer=fallback)
+        except PdfError:
+            self._notify("PDF 渲染失败，改为保存 HTML（可在浏览器里打印成 PDF）…")
+            if not fallback.saved:
+                # 浏览器不存在时，渲染器还没来得及生成源文档。
+                write_html(fallback.path)
+            self.fallback_note = (
+                f"PDF 渲染失败，已改存 {fallback.path.name}；"
+                "在浏览器里打开它，按 Ctrl+P 选「另存为 PDF」即可得到同样的结果。"
+            )
+            self._notify(self.fallback_note)
+            return fallback.path
+
     def save_many(
         self,
         threads: list[ThreadData],
@@ -546,23 +592,9 @@ class PdfBuilder(Exporter):
         if self.skip_existing and path.exists() and path.stat().st_size > 0:
             return self.reuse_existing(path)
         self._notify(self.save_message)
-        writer = lambda target: self._html.write_merged(  # noqa: E731
-            threads, scope, include_hashes, target
+        return self._save_pdf(
+            path, lambda target: self._html.write_merged(threads, scope, include_hashes, target)
         )
-        try:
-            return self.render_pdf(None, output_dir, path, html_writer=writer)
-        except PdfError:
-            if not self.fallback_html:
-                raise
-            self._notify("PDF 渲染失败，改为保存 HTML（可在浏览器里打印成 PDF）…")
-            html_path = path.with_suffix(".html")
-            self._html.write_merged(threads, scope, include_hashes, html_path)
-            self.fallback_note = (
-                f"PDF 渲染失败，已改存 {html_path.name}；"
-                "在浏览器里打开它，按 Ctrl+P 选「另存为 PDF」即可得到同样的结果。"
-            )
-            self._notify(self.fallback_note)
-            return html_path
 
     def save(
         self,
@@ -578,19 +610,6 @@ class PdfBuilder(Exporter):
             return self.reuse_existing(existing)
         self._notify(self.save_message)
         path = self.target_path(thread, output_dir)
-        try:
-            return self.build(thread, scope, path, include_hashes)
-        except PdfError:
-            if not self.fallback_html:
-                raise
-            # 浏览器启不来时，把抓到并渲染好的内容存成 HTML ——
-            # 用户在浏览器里打开后按 Ctrl+P 即可另存为 PDF。
-            self._notify("PDF 渲染失败，改为保存 HTML（可在浏览器里打印成 PDF）…")
-            html_path = self.target_path(thread, output_dir).with_suffix(".html")
-            self._html.write_document(thread, scope, include_hashes, html_path)
-            self.fallback_note = (
-                f"PDF 渲染失败，已改存 {html_path.name}；"
-                "在浏览器里打开它，按 Ctrl+P 选「另存为 PDF」即可得到同样的结果。"
-            )
-            self._notify(self.fallback_note)
-            return html_path
+        return self._save_pdf(
+            path, lambda target: self._html.write_document(thread, scope, include_hashes, target)
+        )

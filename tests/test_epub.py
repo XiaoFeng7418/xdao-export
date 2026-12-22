@@ -385,6 +385,46 @@ def many_image_thread(count: int = 8) -> ThreadData:
     return ThreadData(thread_id=5000, title="多图串", po_hash="POCOOKIE", posts=posts)
 
 
+def test_epub_each_book_retries_images_and_resets_missing_report(tmp_path):
+    url = "https://cdn.example/photo.jpg"
+    client = FakeClient(fail_urls={url})
+    book = EpubBuilder(client)
+    thread = ThreadData(1, "图册", "", [make_post(1, f'<img src="{url}">' * 2)])
+    for data in (None, None, SAMPLE_JPEG, SAMPLE_PNG):
+        if data:
+            client.fail_urls.clear()
+            client.images[url] = data
+        path = book.save(thread, output_dir=tmp_path)
+        with zipfile.ZipFile(path) as archive:
+            page = ET.fromstring(archive.read("OEBPS/text/post-0001.xhtml"))
+            images = [data_uri_bytes(img.get("src")) for img in page.iter(f"{{{XHTML_NS}}}img")]
+        assert images == ([data, data] if data else [])
+        assert book.missing_images == ([] if data else [url])
+    assert client.downloaded == [url] * 4
+
+
+def test_epub_releases_images_as_pages_are_written(tmp_path, monkeypatch):
+    from xdao.exporters._shared import IMAGE_WORKERS
+
+    client = FakeClient()
+    book = EpubBuilder(client)
+    posts = [make_post(i, f'<img src="https://cdn.example/{i}.jpg">') for i in range(24)]
+    posts.append(make_post(25, '<img src="https://cdn.example/0.jpg">'))
+    sizes = []
+    render = book._render_post_xhtml
+
+    def observe(*args, **kwargs):
+        page = render(*args, **kwargs)
+        sizes.append(len(book._uri_cache))
+        return page
+
+    monkeypatch.setattr(book, "_render_post_xhtml", observe)
+    book.save(ThreadData(1, "图册", "", posts), output_dir=tmp_path)
+    assert max(sizes) <= IMAGE_WORKERS + 1
+    assert len(client.downloaded) == 24
+    assert not book._uri_cache
+
+
 def test_images_are_downloaded_in_parallel(artifacts_dir: Path):
     # 原来是 for 循环逐张下：图多的时候比 HTML（早就 6 线程）慢好几倍。
     client = ParallelClient()

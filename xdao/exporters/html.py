@@ -2,26 +2,24 @@
 
 from __future__ import annotations
 
-import base64
 import html as html_lib
-import os
+from io import StringIO
 from pathlib import Path
+from typing import TextIO
 
 from ..client import Post, XdaoClient
 from ..paths import ensure_writable
+from ._embedded import EmbeddedImages, fetch_data_uri
 from ._shared import (
     ImageFolderWriter,
     ThreadData,
     attachment_image_urls,
-    download_images,
-    fetch_image,
-    guess_mime,
     is_data_uri,
     iter_post_image_urls,
     plain_text,
     resolve_image_url,
 )
-from .base import Exporter
+from .base import Exporter, staged_output
 
 #: 正文默认字号（px）。老配置没有 ``font_size`` 时继续使用 14px；阅读器布局可独立演进。
 DEFAULT_FONT_SIZE = 14
@@ -311,9 +309,6 @@ class HtmlBuilder(Exporter):
         self.missing_images: list[str] = (
             self._images.missing if self.image_mode == "folder" else []
         )
-        # 并发预取期间由 _preload_images 置位：这时进度由它统一报「已下载 x/y」，
-        # embed_image 不再逐张刷 URL（六条线程交错打，日志会变成一锅粥）。
-        self._preloading = False
 
     #: 日志里逐张列出失败图片的上限，超过就只报总数（图多的串不至于刷屏）。
     MAX_MISSING_LOGS = 10
@@ -349,23 +344,22 @@ class HtmlBuilder(Exporter):
                 self._image_cache[url] = value
             return value
 
-        if not self._preloading:
-            self._notify(f"正在下载图片：{url}")
-        data = fetch_image(self._client, url)
-        value = ""
-        if data:
-            mime = guess_mime(url, data)
-            b64 = base64.b64encode(data).decode("ascii")
-            value = f"data:{mime};base64,{b64}"
+        self._notify(f"正在下载图片：{url}")
+        return self._remember_embedded(url, fetch_data_uri(self._client, url))
+
+    def _embedded_images(self) -> EmbeddedImages:
+        return EmbeddedImages(
+            self._client, self._image_cache, self._remember_embedded, self._notify,
+            self.check_cancel, limit=self.MAX_CACHE_ENTRIES,
+        )
+
+    def _remember_embedded(self, url: str, value: str) -> str:
         if not value:
-            # 下载失败（或图片存不进目录）时保留原链接；日志里前几张逐条提，再多就汇总。
             if url not in self.missing_images:
                 self.missing_images.append(url)
-            if len(self.missing_images) <= self.MAX_MISSING_LOGS:
-                reason = "图片下载失败" if data is None else "图片存不进目录"
-                self._notify(f"{reason}，已保留链接：{url}")
+                if len(self.missing_images) <= self.MAX_MISSING_LOGS:
+                    self._notify(f"图片下载失败，已保留链接：{url}")
             value = url
-
         if len(self._image_cache) < self.MAX_CACHE_ENTRIES:
             self._image_cache[url] = value
         return value
@@ -534,60 +528,16 @@ class HtmlBuilder(Exporter):
     def _merged_tail() -> str:
         return f"\n</main>\n{_READER_TAIL}\n</body>\n</html>\n"
 
-    def _merged_section(
-        self,
-        thread: ThreadData,
-        index: int,
-        scope_label: str,
-        scope: str,
-        include_hashes: list[str] | None,
-    ) -> str:
-        posts = thread.filter_posts(scope, include_hashes)
-        self._preload_images(thread, posts)
-        heading = self._heading_of(thread)
-        anchor_prefix = f"bog-{index}-" if thread.site == "bog" else ""
-        reference_targets = {post.id: post.id for post in posts}
-        rows = [
-            self._article_html(
-                thread, post, floor, reference_targets, anchor_prefix
-            )
-            for floor, post in enumerate(posts, start=1)
-        ]
-        joined = "\n".join(rows)
-        section_id = self._section_id(thread, index)
-        return (
-            f'<section class="thread" id="{section_id}">'
-            f'<h2 class="thread-title">{index}. {html_lib.escape(heading)}</h2>'
-            f'<div class="sub">串号 No.{thread.thread_id} · 共 {len(rows)} 楼 · '
-            f'{html_lib.escape(scope_label)} · PO 饼干 '
-            f'{html_lib.escape(thread.po_hash or "未知")}</div>'
-            f"{joined}"
-            "</section>"
-        )
-
     def build(
         self,
         thread: ThreadData,
         scope: str = "all",
         include_hashes: list[str] | None = None,
     ) -> str:
-        """生成完整 HTML 文档。"""
-        posts = thread.filter_posts(scope, include_hashes)
-        self._preload_images(thread, posts)
-        reference_targets = {post.id: post.id for post in posts}
-        rows = [
-            self._article_html(thread, post, floor, reference_targets)
-            for floor, post in enumerate(posts, start=1)
-        ]
-        document = (
-            self._single_head(
-                thread, len(rows), self._heading_of(thread), self._scope_label(scope, include_hashes)
-            )
-            + "\n".join(rows)
-            + self._single_tail()
-        )
-        self._report_missing_images()
-        return document
+        """生成完整 HTML 文档。与写盘、PDF 暂存使用同一条渲染路径。"""
+        with StringIO() as handle:
+            self._render_document(handle, [thread], scope, include_hashes, merged=False)
+            return handle.getvalue()
 
     def build_many(
         self,
@@ -595,19 +545,10 @@ class HtmlBuilder(Exporter):
         scope: str = "all",
         include_hashes: list[str] | None = None,
     ) -> str:
-        """把多个串写进同一份 HTML（v0.21.0 合并导出）。"""
-        if not threads:
-            raise ValueError("合并导出至少要有一个串")
-        scope_label = self._scope_label(scope, include_hashes)
-        sections = [
-            self._merged_section(thread, index, scope_label, scope, include_hashes)
-            for index, thread in enumerate(threads, start=1)
-        ]
-        document = self._merged_head(threads, scope_label) + "".join(sections) + self._merged_tail()
-        self._report_missing_images()
-        return document
-
-    # ---------- 流式写盘（v0.21.16） ----------
+        """把多个串写进同一份 HTML。"""
+        with StringIO() as handle:
+            self._render_document(handle, threads, scope, include_hashes, merged=True)
+            return handle.getvalue()
 
     def write_document(
         self,
@@ -616,31 +557,10 @@ class HtmlBuilder(Exporter):
         include_hashes: list[str] | None,
         path: Path,
     ) -> Path:
-        """边渲染边把单串写进文件（与 :meth:`build` 逐字节一致）。
-
-        图片内嵌时成品动辄上百 MB：先拼成一个大字符串再写，内存里会同时留着
-        图片缓存、这段字符串、以及写盘时的编码副本（实测峰值 1.4 GB）。这里改成
-        「开文件 → 逐楼写」，峰值回落到与图片缓存同量级。
-        """
-        posts = thread.filter_posts(scope, include_hashes)
-        self._preload_images(thread, posts)
-        reference_targets = {post.id: post.id for post in posts}
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(
-                self._single_head(
-                    thread,
-                    len(posts),
-                    self._heading_of(thread),
-                    self._scope_label(scope, include_hashes),
-                )
-            )
-            for floor, post in enumerate(posts, start=1):
-                self.check_cancel()
-                if floor > 1:
-                    handle.write("\n")
-                handle.write(self._article_html(thread, post, floor, reference_targets))
-            handle.write(self._single_tail())
-        self._report_missing_images()
+        """边渲染边写单串，避免在内存中同时保留整份 HTML 及其编码副本。"""
+        with staged_output(path, self.stop) as part:
+            with part.open("w", encoding="utf-8", newline="\n") as handle:
+                self._render_document(handle, [thread], scope, include_hashes, merged=False)
         return path
 
     def write_merged(
@@ -650,58 +570,74 @@ class HtmlBuilder(Exporter):
         include_hashes: list[str] | None,
         path: Path,
     ) -> Path:
-        """边渲染边写合并文档（与 :meth:`build_many` 逐字节一致）。"""
+        """边渲染边写合并文档。"""
         if not threads:
             raise ValueError("合并导出至少要有一个串")
-        scope_label = self._scope_label(scope, include_hashes)
-        with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(self._merged_head(threads, scope_label))
-            for index, thread in enumerate(threads, start=1):
-                posts = thread.filter_posts(scope, include_hashes)
-                self._preload_images(thread, posts)
-                heading = self._heading_of(thread)
-                anchor_prefix = f"bog-{index}-" if thread.site == "bog" else ""
-                reference_targets = {post.id: post.id for post in posts}
-                section_id = self._section_id(thread, index)
-                handle.write(
-                    f'<section class="thread" id="{section_id}">'
-                    f'<h2 class="thread-title">{index}. {html_lib.escape(heading)}</h2>'
-                    f'<div class="sub">串号 No.{thread.thread_id} · 共 {len(posts)} 楼 · '
-                    f'{html_lib.escape(scope_label)} · PO 饼干 '
-                    f'{html_lib.escape(thread.po_hash or "未知")}</div>'
-                )
-                for floor, post in enumerate(posts, start=1):
-                    self.check_cancel()
-                    if floor > 1:
-                        handle.write("\n")
-                    handle.write(
-                        self._article_html(
-                            thread, post, floor, reference_targets, anchor_prefix
-                        )
-                    )
-                handle.write("</section>")
-            handle.write(self._merged_tail())
-        self._report_missing_images()
+        with staged_output(path, self.stop) as part:
+            with part.open("w", encoding="utf-8", newline="\n") as handle:
+                self._render_document(handle, threads, scope, include_hashes, merged=True)
         return path
 
-    def _save_streamed(
-        self,
-        path: Path,
-        write,
-    ) -> Path:
-        """先写同名 ``.part`` 再换名：取消或中途出错都不留半份成品。"""
-        part = path.with_name(path.name + ".part")
+    def _render_document(
+        self, handle: TextIO, threads: list[ThreadData], scope: str,
+        include_hashes: list[str] | None, *, merged: bool,
+    ) -> None:
+        if not threads:
+            raise ValueError("合并导出至少要有一个串")
+        # 显式预取允许给本次 build 提供种子；文档内部下载的图片不能传给下一份。
+        seed = self._image_cache
+        self._image_cache = seed.copy()
+        self.missing_images.clear()
         try:
-            write(part)
-            self.check_cancel()
-            os.replace(part, path)
+            label = self._scope_label(scope, include_hashes)
+            sections = [thread.filter_posts(scope, include_hashes) for thread in threads]
+            if merged:
+                handle.write(self._merged_head(threads, label))
+            else:
+                handle.write(self._single_head(
+                    threads[0], len(sections[0]), self._heading_of(threads[0]), label
+                ))
+            # PDF 无图片目录时，即使用户选择了 folder，也需按内嵌方式渲染。
+            embed = self.image_mode == "embed" or (self.image_mode == "folder" and not self._images.enabled)
+            images = self._embedded_images() if embed else None
+            rows = [images.scan(posts) for posts in sections] if images else []
+            for index, (thread, posts) in enumerate(zip(threads, sections, strict=True), 1):
+                prefix = ""
+                if merged:
+                    prefix = f"bog-{index}-" if thread.site == "bog" else ""
+                    handle.write(
+                        f'<section class="thread" id="{self._section_id(thread, index)}">'
+                        f'<h2 class="thread-title">{index}. {html_lib.escape(self._heading_of(thread))}</h2>'
+                        f'<div class="sub">串号 No.{thread.thread_id} · 共 {len(posts)} 楼 · '
+                        f'{html_lib.escape(label)} · PO 饼干 '
+                        f'{html_lib.escape(thread.po_hash or "未知")}</div>'
+                    )
+                self._write_articles(handle, thread, posts, prefix, images, rows[index - 1] if images else [])
+                if merged:
+                    handle.write("</section>")
+            handle.write(self._merged_tail() if merged else self._single_tail())
+            self._report_missing_images()
         finally:
-            if part.exists():
-                try:
-                    part.unlink()
-                except OSError:
-                    pass
-        return path
+            self._image_cache = seed
+
+    def _write_articles(
+        self, handle: TextIO, thread: ThreadData, posts: list[Post], prefix: str,
+        images: EmbeddedImages | None, rows: list[list[str]],
+    ) -> None:
+        references = {post.id: post.id for post in posts}
+
+        def write_post(index: int) -> None:
+            if index:
+                handle.write("\n")
+            handle.write(self._article_html(thread, posts[index], index + 1, references, prefix))
+
+        if images is not None:
+            images.write(rows, write_post)
+        else:
+            self._preload_images(thread, posts)
+            for index in range(len(posts)):
+                self.check_cancel()
+                write_post(index)
 
     def save(
         self,
@@ -719,9 +655,7 @@ class HtmlBuilder(Exporter):
         path = self.target_path(thread, output_dir)
         self.prepare_output(path)
         try:
-            return self._save_streamed(
-                path, lambda target: self.write_document(thread, scope, include_hashes, target)
-            )
+            return self.write_document(thread, scope, include_hashes, path)
         finally:
             self._finish_folder_output()
 
@@ -740,9 +674,7 @@ class HtmlBuilder(Exporter):
             self._notify(self.save_message)
         self.prepare_output(path)
         try:
-            return self._save_streamed(
-                path, lambda target: self.write_merged(threads, scope, include_hashes, target)
-            )
+            return self.write_merged(threads, scope, include_hashes, path)
         finally:
             self._finish_folder_output()
 
@@ -777,13 +709,4 @@ class HtmlBuilder(Exporter):
         if not wanted:
             return
 
-        self._preloading = True
-        try:
-            download_images(
-                wanted,
-                self.embed_image,
-                self._notify,
-                check_cancel=self.check_cancel,
-            )
-        finally:
-            self._preloading = False
+        self._embedded_images().prefetch(wanted)
