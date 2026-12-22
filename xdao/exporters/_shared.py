@@ -218,7 +218,23 @@ def attachment_image_url(client: XdaoClient, post: Post) -> str:
     return urls[0] if urls else ""
 
 
-_REFERENCE_RE = re.compile(r">>(?:No|Po)\.(\d+)")
+def merged_prefixes(threads: list[ThreadData]) -> list[str]:
+    """保留原有 X 岛锚点，重复输入的串和 B 岛各自使用独立前缀。"""
+    prefixes = []
+    seen: set[int] = set()
+    for index, thread in enumerate(threads, 1):
+        if thread.site == "bog":
+            prefixes.append(f"bog-{index}-")
+        elif thread.thread_id in seen:
+            prefixes.append(f"xdao-{index}-")
+        else:
+            prefixes.append("")
+            seen.add(thread.thread_id)
+    return prefixes
+
+
+# 超过常规串号长度的数字按正文保留，不只取前几位拼成另一个楼层。
+_REFERENCE_RE = re.compile(r">>(?:No|Po)\.([0-9]{1,20})(?![0-9])")
 
 
 def render_reference_html(text: str, href_for_id) -> str:
@@ -245,11 +261,17 @@ def render_reference_markdown(text: str, href_for_id=None) -> str:
         def href_for_id(post_id):
             return f"#p{post_id}"
 
-    def replace(match: re.Match[str]) -> str:
+    parts: list[str] = []
+    previous = 0
+    for match in _REFERENCE_RE.finditer(text):
         href = href_for_id(int(match.group(1)))
-        return f"[{match.group(0)}]({href})" if href else match.group(0)
-
-    return _REFERENCE_RE.sub(replace, text)
+        if not href:
+            continue
+        parts.append(_before_markdown_link(text[previous:match.start()]))
+        parts.append(f"[{match.group(0)}]({href})")
+        previous = match.end()
+    parts.append(text[previous:])
+    return "".join(parts)
 
 
 def fetch_image(client: XdaoClient, url: str) -> bytes | None:
@@ -667,10 +689,13 @@ def render_inline_content(
     embedder=None,
     *,
     reference_link=None,
+    external_links: bool | None = None,
 ) -> str:
     """把一楼正文渲染为 Markdown。站内引用按实际导出的楼层生成。"""
     parts: list[str] = []
-    for part in inline_parts(content or "", links=reference_link is None):
+    if external_links is None:
+        external_links = reference_link is None
+    for part in inline_parts(content or "", links=external_links):
         if isinstance(part, InlineImage):
             if image_mode == "drop":
                 continue

@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.6](docs/releases/RELEASE_NOTES_v0.25.6.md) · X 岛离线阅读支持点击引用跳转原楼
+
+- HTML、EPUB、Markdown 和 PDF 打印源按实际收录的楼层生成本串引用。保留 X 岛正文外链和未收录的引用文字。
+- 重复合并同一串时，目录和引用不再跳到第一份。原有文件可换目录重新导出。
+
 ## [v0.25.5](docs/releases/RELEASE_NOTES_v0.25.5.md) · 修正合并导出的缺图清单与失败重试
 
 - CLI 和经典界面在写完合并文件后汇总缺图。三个入口均按串列缺页、按文件列缺图，不再多算一个串。

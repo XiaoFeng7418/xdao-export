@@ -16,6 +16,7 @@ from ._shared import (
     attachment_image_urls,
     is_data_uri,
     iter_post_image_urls,
+    merged_prefixes,
     plain_text,
     resolve_image_url,
 )
@@ -381,14 +382,16 @@ class HtmlBuilder(Exporter):
 
     # ---------- 正文 ----------
 
-    def render_content(self, content: str, po_hash: str, reference_link=None) -> str:
+    def render_content(
+        self, content: str, po_hash: str, reference_link=None, *, external_links: bool = True,
+    ) -> str:
         """渲染一楼正文，保留图片、换行和受限的行内格式。"""
         if not content:
             return ""
 
         from ._html_content import PostRenderer
 
-        return PostRenderer(self, reference_link).render(content)
+        return PostRenderer(self, reference_link, external_links=external_links).render(content)
 
     def _post_meta_html(self, post: Post, is_po: bool) -> str:
         parts: list[str] = []
@@ -414,21 +417,20 @@ class HtmlBuilder(Exporter):
         thread: ThreadData,
         post: Post,
         floor: int,
-        reference_targets: dict[int, int] | None = None,
+        reference_targets: set[int] | None = None,
         anchor_prefix: str = "",
     ) -> str:
         """一楼成品 HTML（单串、合并、流式三条路径共用同一份，输出才对得上）。"""
         is_po = thread.is_po_post(post)
-        reference_targets = reference_targets or {}
-        anchor_name = f"{anchor_prefix}{post.id}" if anchor_prefix else f"p{post.id}"
-        reference_link = (
-            lambda post_id: (
-                (f"#{anchor_prefix}{post_id}" if anchor_prefix else f"#p{post_id}")
-                if post_id in reference_targets
-                else ""
-            )
-        ) if thread.site != "xdao" else None
-        body = self.render_content(post.content, thread.po_hash, reference_link)
+        prefix = anchor_prefix or "p"
+        anchor_name = f"{prefix}{post.id}"
+
+        def reference_link(post_id: int) -> str:
+            return f"#{prefix}{post_id}" if reference_targets and post_id in reference_targets else ""
+
+        body = self.render_content(
+            post.content, thread.po_hash, reference_link, external_links=thread.site == "xdao",
+        )
         for url in attachment_image_urls(self._client, post):
             embedded = self.embed_image(url)
             if embedded:
@@ -486,11 +488,10 @@ class HtmlBuilder(Exporter):
         return f"\n</main>\n{_READER_TAIL}\n</body>\n</html>\n"
 
     @staticmethod
-    def _section_id(thread: ThreadData, index: int) -> str:
-        anchor = f"tbog-{index}-{thread.thread_id}" if thread.site == "bog" else f"t{thread.thread_id}"
-        return html_lib.escape(anchor, quote=True)
+    def _section_id(thread: ThreadData, prefix: str) -> str:
+        return html_lib.escape(f"t{prefix}{thread.thread_id}", quote=True)
 
-    def _merged_head(self, threads: list[ThreadData], scope_label: str) -> str:
+    def _merged_head(self, threads: list[ThreadData], scope_label: str, prefixes: list[str]) -> str:
         first = plain_text(threads[0].title) or f"串 {threads[0].thread_id}"
         heading_title = f"{first} 等 {len(threads)} 个串"
         style_block = _style_block(self.font_size)
@@ -515,10 +516,10 @@ class HtmlBuilder(Exporter):
             '<h2>本次目录</h2><ol>'
             + "".join(
                 '<li><a href="#{}">{}</a></li>'.format(
-                    self._section_id(thread, index),
+                    self._section_id(thread, prefix),
                     html_lib.escape(self._heading_of(thread)),
                 )
-                for index, thread in enumerate(threads, start=1)
+                for thread, prefix in zip(threads, prefixes, strict=True)
             )
             + "</ol></nav>\n"
         )
@@ -590,8 +591,9 @@ class HtmlBuilder(Exporter):
         try:
             label = self._scope_label(scope, include_hashes)
             sections = [thread.filter_posts(scope, include_hashes) for thread in threads]
+            prefixes = merged_prefixes(threads) if merged else [""]
             if merged:
-                handle.write(self._merged_head(threads, label))
+                handle.write(self._merged_head(threads, label, prefixes))
             else:
                 handle.write(self._single_head(
                     threads[0], len(sections[0]), self._heading_of(threads[0]), label
@@ -601,11 +603,10 @@ class HtmlBuilder(Exporter):
             images = self._embedded_images() if embed else None
             rows = [images.scan(posts) for posts in sections] if images else []
             for index, (thread, posts) in enumerate(zip(threads, sections, strict=True), 1):
-                prefix = ""
+                prefix = prefixes[index - 1]
                 if merged:
-                    prefix = f"bog-{index}-" if thread.site == "bog" else ""
                     handle.write(
-                        f'<section class="thread" id="{self._section_id(thread, index)}">'
+                        f'<section class="thread" id="{self._section_id(thread, prefix)}">'
                         f'<h2 class="thread-title">{index}. {html_lib.escape(self._heading_of(thread))}</h2>'
                         f'<div class="sub">串号 No.{thread.thread_id} · 共 {len(posts)} 楼 · '
                         f'{html_lib.escape(label)} · PO 饼干 '
@@ -623,7 +624,7 @@ class HtmlBuilder(Exporter):
         self, handle: TextIO, thread: ThreadData, posts: list[Post], prefix: str,
         images: EmbeddedImages | None, rows: list[list[str]],
     ) -> None:
-        references = {post.id: post.id for post in posts}
+        references = {post.id for post in posts}
 
         def write_post(index: int) -> None:
             if index:

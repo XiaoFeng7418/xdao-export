@@ -60,10 +60,14 @@ def _external_link(value: str) -> str:
 
 
 class PostRenderer(HTMLParser):
-    def __init__(self, owner: HtmlBuilder, reference_link: Callable[[int], str] | None) -> None:
+    def __init__(
+        self, owner: HtmlBuilder, reference_link: Callable[[int], str] | None, *, external_links: bool,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.owner = owner
         self.reference_link = reference_link
+        self.external_links = external_links
+        self.in_link = False
         self.out: list[str] = []
         # 每个源标签对应一个结束标记。被过滤的标签也要配对，避免提前结束外层格式。
         self.stack: list[tuple[str, str]] = []
@@ -94,7 +98,9 @@ class PostRenderer(HTMLParser):
         if tag == "a":
             # B 岛的引用由 handle_data 按实际导出的楼层生成本地锚点。
             href = attrs.get("href") or ""
-            start = "" if self.reference_link or self.depth[tag] else _external_link(href)
+            start = _external_link(href) if self.external_links and not self.depth[tag] else ""
+            if start:
+                self.in_link = True
             end = "</a>" if start else ""
         elif tag in ("span", "font"):
             style = _text_style(tag, attrs)
@@ -122,9 +128,15 @@ class PostRenderer(HTMLParser):
         while self.stack:
             source, end = self.stack.pop()
             self.depth[source] -= 1
+            if end == "</a>":
+                self.in_link = False
             self.out.append(end)
             if source == tag:
                 break
 
     def handle_data(self, data: str) -> None:
-        self.out.append(render_reference_html(data, self.reference_link) if self.reference_link else escape(data))
+        # 显式外链中的文字即使形似引用，也不能生成嵌套链接。
+        if self.reference_link and not self.in_link and ">>" in data:
+            self.out.append(render_reference_html(data, self.reference_link))
+        else:
+            self.out.append(escape(data))
