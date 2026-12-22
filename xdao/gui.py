@@ -1887,6 +1887,7 @@ class App(
         ]
         self.watch_queue: queue.Queue = queue.Queue()
         self._watching = False
+        self._watch_stopping = False
         self._watch_stop: threading.Event | None = None
         # 桌面通知在主线程（_poll_watch）里发，这样通知失败也不会影响监控线程
         self._watch_notifier: Notifier | None = None
@@ -2098,11 +2099,11 @@ class App(
     #
     # 导出与监控都会往同一个导出目录写文件、往同一份缓存里追加页，同时来就会互相踩：
     # 两份产物同名互删、缓存 jsonl 半行、进度条按错误的数字跳。所以这两件事互斥，
-    # 「谁在跑」只认 ``_exporting`` / ``_watching`` 两个标志，判断统一走 is_busy()。
+    # 点停止不代表线程已经退出，等收到收尾消息再放行下一项任务。
 
     def is_busy(self) -> bool:
         """导出或监控正在跑。"""
-        return self._exporting or self._watching
+        return self._exporting or self._watching or getattr(self, "_watch_stopping", False)
 
     def _busy_reason(self) -> str:
         return "导出" if self._exporting else "监控"

@@ -185,7 +185,7 @@ def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) ->
         for i, target in enumerate(targets):
             cancel.check(task.stop)
             task.update(done=i, total=len(targets), message=f"正在检查 {i + 1} / {len(targets)}")
-            result = watcher.check_once(client, target, output, progress=task.log, **options)
+            result = watcher.check_once(client, target, output, progress=task.log, stop_event=task.stop, **options)
             on_result(result)
             watcher.notify_result(notifier, result)
         task.update(done=len(targets), message=f"已检查 {len(targets)} 个串，失败 {errors} 个")

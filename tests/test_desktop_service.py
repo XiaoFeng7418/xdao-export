@@ -287,6 +287,31 @@ def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
     assert sorted(calls) == [('bog', 'txt', True), ('xdao', 'txt', True)]
 
 
+def test_cancel_single_watch_check_reaches_active_target(desktop, monkeypatch):
+    from xdao import cancel
+
+    started = threading.Event()
+    calls = []
+
+    def once(client, target, output, **kwargs):
+        calls.append(kwargs.get('stop_event'))
+        started.set()
+        if calls[-1]:
+            calls[-1].wait(3)
+        cancel.check(calls[-1])
+        return WatchResult(target=target)
+
+    monkeypatch.setattr(tasks.watcher, 'check_once', once)
+    result(desktop, 'add', text='1000\n1001', options={})
+    result(desktop, 'once', options={'notify': False})
+    assert started.wait(2)
+    result(desktop, 'cancel')
+    state = join(desktop)
+    assert calls == [desktop.task.stop]
+    assert state['cancelled'] and not state.get('failed') and not state['done']
+    assert not any(event[2] == 'error' for event in state['events'])
+
+
 def test_monitor_stops_and_respects_interval(desktop, monkeypatch):
     active = threading.Event()
 

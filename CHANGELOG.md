@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.8](docs/releases/RELEASE_NOTES_v0.25.8.md) · 让停止监控对当前串生效，修复经典版单轮检查
+
+- 持续监控和单轮检查都能中途停止当前串，取消不记为失败。
+- 经典版等待后台任务结束后才允许下一次写入，补回延迟到达的检查结果，避免重复通知。
+
 ## [v0.25.7](docs/releases/RELEASE_NOTES_v0.25.7.md) · 修正桌面预览范围，改进引用显示与退出清理
 
 - 桌面预览读取截止范围内第一串，范围为空时不访问站点。修改上限后丢弃旧预览。

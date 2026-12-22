@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import cancel
 from .cache import CachedThreadFetcher, default_cache_dir, parse_thread_id  # noqa: F401
 from .client import XdaoClient, XdaoError
 from .exporters import EXPORTERS, ThreadData, create_exporter
@@ -189,10 +190,12 @@ def check_once(
     pdf_options=None,
     font_size: int | None = None,
     page_workers: int | None = None,
+    stop_event: threading.Event | None = None,
 ) -> WatchResult:
     """检查一个串并按需导出（有更新才写文件）。
 
     verify_cached=True 时会额外校验老楼层是否被编辑过（多花一次请求）。
+    传入 stop_event 时，在抓页和保存的取消点抛出 ExportCancelled，不记为监控错误。
 
     ``browser_path`` / ``pdf_options`` / ``font_size`` 是给导出器用的：不传时就是
     浏览器的默认纸张与页边距、以及默认正文字号。**必须由调用方显式带进来** ——
@@ -203,6 +206,7 @@ def check_once(
 
     每轮抓多少页由 ``target.max_pages`` 决定（0 ＝ 不限，与设置里的「最多页数」同一套语义）。
     """
+    cancel.check(stop_event)
     result = WatchResult(target=target)
     cache_dir = Path(cache_dir) if cache_dir else default_cache_dir()
     try:
@@ -211,11 +215,13 @@ def check_once(
             cache_dir=cache_dir,
             progress=progress,
             page_workers=page_workers,
+            stop=stop_event,
         )
         fetch_options = {"max_pages": target.max_pages, "verify_cached": verify_cached}
         if target.site != "auto":
             fetch_options["site"] = target.site
         fetched = fetcher.fetch(target.url_or_id, **fetch_options)
+        cancel.check(stop_event)
         thread: ThreadData = ThreadData(
             thread_id=fetched.meta.thread_id,
             title=fetched.meta.title,
@@ -255,11 +261,13 @@ def check_once(
             target.state = f"无更新（{result.total_posts} 楼）"
             return result
 
+        cancel.check(stop_event)
         exporter = create_exporter(
             target.format_key,
             client,
             progress=progress,
             image_mode=target.image_mode,
+            stop=stop_event,
             browser_path=browser_path,
             pdf_options=pdf_options,
             font_size=font_size,
@@ -284,6 +292,8 @@ def check_once(
             else f"新增 {result.new_posts} 楼，已导出 {len(scope_posts)} 楼"
         )
         return result
+    except cancel.ExportCancelled:
+        raise
     except XdaoError as exc:
         result.error = str(exc)
     except Exception as exc:  # 监控线程不能被单个串的异常打断
@@ -322,17 +332,14 @@ def watch_forever(
         for target in list(targets):
             if stop_event and stop_event.is_set():
                 return
-            result = check_once(
-                client,
-                target,
-                output_dir,
-                cache_dir=cache_dir,
-                verify_cached=verify_cached,
-                browser_path=browser_path,
-                pdf_options=pdf_options,
-                font_size=font_size,
-                page_workers=page_workers,
-            )
+            try:
+                result = check_once(
+                    client, target, output_dir, cache_dir=cache_dir, verify_cached=verify_cached,
+                    browser_path=browser_path, pdf_options=pdf_options, font_size=font_size,
+                    page_workers=page_workers, stop_event=stop_event,
+                )
+            except cancel.ExportCancelled:
+                return
             if on_result:
                 try:
                     on_result(result)

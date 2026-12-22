@@ -6,8 +6,87 @@ import queue
 from pathlib import Path
 from tkinter import messagebox
 
-from .. import pdf_opts
+from .. import cancel, pdf_opts
 from ..watcher import describe_targets
+
+
+def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bool:
+    """循环与单轮互斥，主线程收到结束消息后才允许新任务写入。"""
+    from .. import gui
+
+    once = interval is None
+    if app._refuse_when_busy("检查一轮" if once else "开始监控"):
+        return False
+    if not app.watch_targets:
+        messagebox.showwarning("提示", "请先添加要监控的串。")
+        return False
+    output_dir = app.output_var.get().strip()
+    if not output_dir:
+        messagebox.showwarning("提示", "请先选择导出目录。")
+        return False
+
+    app.persist_prefs()
+    if not once:
+        app.persist_watch_targets()
+    app.apply_settings_to_client()
+    cache_dir = app.current_cache_dir()
+    if app.use_cache_var.get():
+        app.client.image_cache_dir = cache_dir / "images"
+    targets = list(app.watch_targets)
+    stop_event = gui.threading.Event()
+    options = dict(
+        stop_event=stop_event,
+        cache_dir=cache_dir,
+        verify_cached=bool(app.settings.verify_cached) if once else verify_cached,
+        browser_path=app.settings.pdf_browser or None,
+        pdf_options=pdf_opts.from_settings(app.settings),
+        font_size=app.settings.export_font_size,
+        page_workers=app.settings.page_workers,
+    )
+    notifier = None
+    if not once and app.notify_var.get():
+        notifier = gui.Notifier(min_interval=app.settings.notify_interval)
+        if not notifier.available():
+            app.log("提示：当前环境发不出桌面通知，更新只会写进这份日志。")
+
+    def worker() -> None:
+        try:
+            if once:
+                app.watch_queue.put("正在检查监控列表（一次性）…")
+                for target in targets:
+                    cancel.check(stop_event)
+                    result = gui.check_once(app.client, target, Path(output_dir), **options)
+                    app.watch_queue.put(result)
+            else:
+                # 经典界面统一在主线程发通知，不让 watch_forever 再发一次。
+                gui.watch_forever(
+                    app.client, targets, Path(output_dir), interval,
+                    on_result=app.watch_queue.put, **options,
+                )
+        except cancel.ExportCancelled:
+            pass
+        except Exception as exc:  # noqa: BLE001 —— 监控线程也不能把 traceback 弹给用户
+            app.watch_queue.put(f"监控出错：{type(exc).__name__}: {exc}")
+        finally:
+            if not once or stop_event.is_set():
+                app.watch_queue.put("监控已停止。")
+            app.watch_queue.put(gui._WATCH_STOPPED)
+
+    # start 失败时不接管忙态；后台线程只投递消息，不自行修改界面标志。
+    try:
+        gui.threading.Thread(target=worker, daemon=True).start()
+    except RuntimeError as exc:
+        app.log(f"监控启动失败：{exc}")
+        return False
+    app._watching = True
+    app._watch_stopping = False
+    app._watch_stop = stop_event
+    app._watch_notifier = notifier
+    if not once:
+        app.log(f"监控已启动：每 {int(interval)} 秒检查 {len(targets)} 个串。")
+        app.refresh_watch_status()
+    app._poll_watch()
+    return True
 
 
 class WatchController:
@@ -18,78 +97,16 @@ class WatchController:
     def refresh_watch_status(self) -> None:
         if self._watching:
             self.watch_status_var.set(f"· 监控中（{len(self.watch_targets)} 个串）")
+        elif self._watch_stopping:
+            self.watch_status_var.set("· 正在停止监控…")
         elif self.watch_targets:
             self.watch_status_var.set(f"· {describe_targets(self.watch_targets)}")
         else:
             self.watch_status_var.set("")
 
     def start_watching(self, interval: float, verify_cached: bool = False) -> None:
-        from .. import gui
-
-        if self._watching:
-            return
-        # 导出在跑时不许开监控：同上，两条写盘的路只能有一条。
-        if self._refuse_when_busy("开始监控"):
-            return
-        if not self.watch_targets:
-            messagebox.showwarning("提示", "请先添加要监控的串。")
-            return
-        output_dir = self.output_var.get().strip()
-        if not output_dir:
-            messagebox.showwarning("提示", "请先选择导出目录。")
-            return
-
-        self.persist_prefs()
-        self.persist_watch_targets()
-        self.apply_settings_to_client()
-
-        cache_dir = self.current_cache_dir()
-        if self.use_cache_var.get():
-            self.client.image_cache_dir = cache_dir / "images"
-        targets = list(self.watch_targets)
-        stop_event = gui.threading.Event()
-        self._watch_stop = stop_event
-        self._watching = True
-
-        notifier = None
-        if self.notify_var.get():
-            notifier = gui.Notifier(min_interval=self.settings.notify_interval)
-            if not notifier.available():
-                self.log("提示：当前环境发不出桌面通知，更新只会写进这份日志。")
-        self._watch_notifier = notifier
-
-        def worker() -> None:
-            self.watch_queue.put(
-                f"监控已启动，每 {int(interval)} 秒检查一次（{len(targets)} 个串）。"
-            )
-            try:
-                gui.watch_forever(
-                    self.client,
-                    targets,
-                    Path(output_dir),
-                    interval,
-                    stop_event=stop_event,
-                    cache_dir=cache_dir,
-                    on_result=lambda result: self.watch_queue.put(result),
-                    verify_cached=verify_cached,
-                    notifier=notifier,
-                    browser_path=self.settings.pdf_browser or None,
-                    pdf_options=pdf_opts.from_settings(self.settings),
-                    font_size=self.settings.export_font_size,
-                    page_workers=self.settings.page_workers,
-                )
-            except Exception as exc:  # noqa: BLE001 —— 监控线程也不能把 traceback 弹给用户
-                self.watch_queue.put(f"监控出错：{type(exc).__name__}: {exc}")
-            finally:
-                # 「已经没人跑了」由线程自己上报：主线程收到哨兵才把 _watching 落回 False。
-                # 这样正常退出、出错、点停止三条路走的是同一个收口，不会留下假「监控中」。
-                self.watch_queue.put("监控已停止。")
-                self.watch_queue.put(gui._WATCH_STOPPED)
-
-        gui.threading.Thread(target=worker, daemon=True).start()
-        self.log(f"监控已启动：每 {int(interval)} 秒检查 {len(targets)} 个串。")
-        self.refresh_watch_status()
-        self._poll_watch()
+        if not self._watching:
+            _start_watch(self, interval, verify_cached)
 
     def stop_watching(self) -> None:
         if not self._watching:
@@ -97,53 +114,16 @@ class WatchController:
         stop_event = self._watch_stop
         if stop_event:
             stop_event.set()
-        # 标志立刻落回 False：按钮要马上能再点（线程真正收手由哨兵再确认一次）。
+        self._watch_stopping = True
         self._watch_stop = None
         self._watching = False
         self._watch_notifier = None
         self.log("已请求停止监控。")
         self.refresh_watch_status()
 
-    def check_watch_once(self) -> None:
-        """立即后台检查一轮（不影响正在运行的监控循环）。"""
-        from .. import gui
-
-        if self._refuse_when_busy("检查一轮"):
-            return
-        if not self.watch_targets:
-            messagebox.showwarning("提示", "请先添加要监控的串。")
-            return
-        output_dir = self.output_var.get().strip()
-        if not output_dir:
-            messagebox.showwarning("提示", "请先选择导出目录。")
-            return
-        self.persist_prefs()
-        self.apply_settings_to_client()
-
-        cache_dir = self.current_cache_dir()
-        if self.use_cache_var.get():
-            self.client.image_cache_dir = cache_dir / "images"
-        targets = list(self.watch_targets)
-        verify = bool(self.settings.verify_cached)
-
-        def worker() -> None:
-            for target in targets:
-                result = gui.check_once(
-                    self.client,
-                    target,
-                    Path(output_dir),
-                    cache_dir=cache_dir,
-                    verify_cached=verify,
-                    browser_path=self.settings.pdf_browser or None,
-                    pdf_options=pdf_opts.from_settings(self.settings),
-                    font_size=self.settings.export_font_size,
-                    page_workers=self.settings.page_workers,
-                )
-                self.watch_queue.put(result)
-
-        self.log("正在检查监控列表（一次性）…")
-        gui.threading.Thread(target=worker, daemon=True).start()
-        self._poll_watch()
+    def check_watch_once(self) -> bool:
+        """立即后台检查一轮，返回是否已启动。"""
+        return _start_watch(self, None)
 
     def _poll_watch(self) -> None:
         """把监控线程的消息写进日志（主窗口始终生效，不依赖监控窗口是否打开）。"""
@@ -160,6 +140,8 @@ class WatchController:
                 # 监控线程真的收手了（正常结束、出错、用户点停止三条路都会走到这里）。
                 # 这就是「监控状态」的唯一收口：线程没在跑，标志就一定不能是 True。
                 self._watching = False
+                self._watch_stopping = False
+                self._watch_stop = None
                 self._watch_notifier = None
                 continue
             if isinstance(item, str):
@@ -178,5 +160,5 @@ class WatchController:
         if got:
             self.refresh_cache_info()
             self.refresh_watch_status()
-        if self._watching or got:
+        if self._watching or self._watch_stopping:
             self.root.after(1000, self._poll_watch)

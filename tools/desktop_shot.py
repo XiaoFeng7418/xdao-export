@@ -159,14 +159,25 @@ def main() -> int:
         assert entry == SAMPLE["id"]
         return SAMPLE
 
-    def fetch(_self, entry, **kwargs):
-        post = Post(1000, "Alpha", "", "", "离线导出样本", "", "", "", 0, is_po=True)
-        return CachedThread(ThreadMeta(int(entry), "测试", "Alpha", 1), [post])
+    requests = []
 
-    def watch(client, targets, output, interval, stop_event, **kwargs):
-        watching.set()
-        if not stop_event.wait(12):
-            raise TimeoutError("监控未能取消")
+    class SampleFetcher(tasks.CachedThreadFetcher):
+        def fetch(self, entry, **kwargs):
+            post = Post(1000, "Alpha", "", "", "离线导出样本", "", "", "", 0, is_po=True)
+            return CachedThread(ThreadMeta(int(entry), "测试", "Alpha", 1), [post])
+
+    class WatchFetcher(tasks.CachedThreadFetcher):
+        # 保留真实的监控、抓页与停止逻辑，只替换网络请求。等界面发出停止信号才返回首页。
+        def fetch(self, entry, **kwargs):
+            def page(thread_id, page):
+                requests.append((thread_id, page))
+                watching.set()
+                if self.stop is None or not self.stop.wait(12):
+                    errors.append(TimeoutError("停止信号未传到正在抓取的页面"))
+                return {"id": thread_id, "ReplyCount": 47, "Replies": []}
+
+            with patch.object(self._client, "fetch_thread_page", page):
+                return super().fetch(entry, **kwargs)
 
     def classic_app(root):
         app = original_app(root, maintenance=False)
@@ -194,14 +205,15 @@ def main() -> int:
     original_app = gui.App
     with tempfile.TemporaryDirectory() as appdata, patch.dict(os.environ, APPDATA=appdata), \
             patch.object(webview, "create_window", create_test_window), patch.object(gui, "App", classic_app), \
-            patch.object(tasks, "preview", preview), patch.object(tasks.CachedThreadFetcher, "fetch", fetch), \
-            patch.object(tasks.watcher, "watch_forever", watch):
+            patch.object(tasks, "preview", preview), patch.object(tasks, "CachedThreadFetcher", SampleFetcher), \
+            patch.object(tasks.watcher, "CachedThreadFetcher", WatchFetcher):
         output = Path(appdata) / "output"
         if not AppSettings(output_dir=str(output)).save():
             raise RuntimeError("无法初始化演示配置")
         status = launcher.run_desktop()
     if errors:
         raise errors[0]
+    assert requests == [(1000, 1)], requests
     if status or not classic:
         raise RuntimeError("未能切换至经典界面")
     print("PASS: WebView2 to Tk", flush=True)

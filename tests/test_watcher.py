@@ -206,6 +206,64 @@ def test_check_reports_empty_scope_without_exporting():
 # ---------- watch_forever ----------
 
 
+def test_cancel_watch_during_first_page_stops_before_next_request(artifacts_dir, monkeypatch):
+    api = build_three_page_api()
+    original = api.fetch_thread_page
+    stopped = threading.Event()
+    results = []
+    target = WatchTarget("7001")
+
+    def fetch(*args, **kwargs):
+        page = original(*args, **kwargs)
+        stopped.set()
+        return page
+
+    monkeypatch.setattr(api, "fetch_thread_page", fetch)
+    watch_forever(api, [target], artifacts_dir, interval=15, cache_dir=artifacts_dir / "cache",
+                  stop_event=stopped, on_result=results.append, page_workers=1)
+    assert api.requests == [(7001, 1)]
+    assert not results and not list(artifacts_dir.glob("*.html"))
+    assert target.exports == 0 and target.last_error == "" and target.last_check == 0
+
+
+def test_cancel_one_check_before_start_does_not_touch_cache_or_network(artifacts_dir):
+    from xdao.cancel import ExportCancelled
+
+    api = build_three_page_api()
+    stopped = threading.Event()
+    stopped.set()
+    with pytest.raises(ExportCancelled):
+        check_once(api, WatchTarget("7001"), artifacts_dir, cache_dir=artifacts_dir / "cache", stop_event=stopped)
+    assert not api.requests and not list(artifacts_dir.iterdir())
+
+
+def test_cancel_watch_during_save_keeps_previous_export_state(artifacts_dir, monkeypatch):
+    from xdao import cancel, watcher
+
+    api = build_three_page_api()
+    stopped = threading.Event()
+    target = WatchTarget("7001", exports=3)
+    cache = artifacts_dir / "cache"
+    watcher.save_export_state(cache, target, 6, 3)
+    received = []
+
+    class Exporter:
+        def save(self, *args, **kwargs):
+            stopped.set()
+            cancel.check(stopped)
+
+    def exporter(*args, **kwargs):
+        received.append(kwargs.get("stop"))
+        return Exporter()
+
+    monkeypatch.setattr(watcher, 'create_exporter', exporter)
+    with pytest.raises(cancel.ExportCancelled):
+        check_once(api, target, artifacts_dir, cache_dir=cache, stop_event=stopped)
+    assert received == [stopped]
+    assert target.exports == 3 and not target.last_error
+    assert watcher.load_export_state(cache, target)["posts"] == 6
+
+
 def test_watch_forever_returns_immediately_when_stopped():
     base = workspace_dir("watcher-stopped")
     api = build_three_page_api()
