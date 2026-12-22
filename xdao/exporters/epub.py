@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import base64
 import datetime as _datetime
 import html as html_lib
 import uuid
@@ -24,21 +23,18 @@ from pathlib import Path
 
 from ..client import Post
 from ._inline import InlineImage, inline_parts
+from ._embedded import EmbeddedImages, fetch_data_uri
 from ._shared import (
     ThreadData,
     attachment_image_urls,
     derive_filename,
-    download_images,
     ensure_writable,
-    fetch_image,
-    guess_mime,
     is_data_uri,
-    iter_post_image_urls,
     plain_text,
     render_xhtml_parts,
     resolve_image_url,
 )
-from .base import Exporter
+from .base import Exporter, staged_output
 
 
 # 没有 PO 饼干时给一个固定的作者名兜底。
@@ -105,12 +101,6 @@ def _iso_utc(moment: _datetime.datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _data_uri(url: str, data: bytes) -> str:
-    """把图片字节编码成 data URI（MIME 按魔数判断）。"""
-    mime = guess_mime(url, data)
-    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
-
-
 def _epub_title(thread: ThreadData) -> str:
     """书名：优先标题，无标题时退回文件名推导结果。"""
     title = plain_text(thread.title)
@@ -142,14 +132,10 @@ class EpubBuilder(Exporter):
         self._reference_targets: dict[int, str] = {}
         # 正文字号（px）；None ＝ 没设过，此时 style.css 保持旧样子（见 _style_css）。
         self.font_size = _font_size(options.get("font_size"))
-        # url -> 图片原始字节；None 表示下载失败，不再重试。
-        self._data_cache: dict[str, bytes | None] = {}
         # url -> data URI。
         self._uri_cache: dict[str, str] = {}
         # 没下到的图片地址（按出现顺序），build 结束时汇总成一句告诉用户。
         self.missing_images: list[str] = []
-        # 并发预取期间进度由 _collect_images 统一报，_load 不再逐张刷 URL。
-        self._preloading = False
 
     # ---------- 基础工具 ----------
 
@@ -171,15 +157,17 @@ class EpubBuilder(Exporter):
             post.id: f"post-{index:04d}.xhtml#p{post.id}"
             for index, post in enumerate(posts, start=1)
         }
-        images = self._collect_images(posts, image_mode)
-        # 图都下完了才检查取消：取消之后不再往磁盘写半本电子书。
+        self.missing_images.clear()
         self.check_cancel()
-
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         self._notify("正在生成 EPUB 文件…")
-        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as archive:
-            self._write_epub(archive, thread, posts, images, image_mode)
+        try:
+            with staged_output(output_path, self.stop) as part:
+                with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as archive:
+                    self._write_epub(archive, thread, posts, image_mode)
+        finally:
+            self._uri_cache.clear()
         self._report_missing_images()
         return output_path
 
@@ -217,69 +205,11 @@ class EpubBuilder(Exporter):
         tail = "" if count <= 3 else "（日志只列前三张）"
         self._notify(f"有 {count} 张图片没下到，已从电子书里去掉：{urls}{tail}")
 
-    def _load(self, url: str) -> bytes | None:
-        """下载并缓存图片，失败返回 None。"""
-        if not url:
-            return None
-        if url in self._data_cache:
-            return self._data_cache[url]
-        if not self._preloading:
-            self._notify(f"正在下载图片：{url}")
-        data = fetch_image(self._client, url)
-        self._data_cache[url] = data
-        return data
-
-    def _data_uri_for(self, url: str) -> str:
-        """取图片的 data URI，失败返回空串。"""
-        if not url:
-            return ""
-        if url in self._uri_cache:
-            return self._uri_cache[url]
-        data = self._load(url)
-        uri = _data_uri(url, data) if data else ""
-        self._uri_cache[url] = uri
-        return uri
-
-    def _collect_images(
-        self, posts: list[Post], image_mode: str
-    ) -> list[tuple[str, bytes]]:
-        """按出现顺序预取内嵌图片；保持旧返回接口，返回的落盘条目始终为空。
-
-        和 HTML 一样开几个线程并行下载：图多的串串行下会慢好几倍。
-        落盘顺序仍按正文里第一次出现的先后，成品可重复。
-        """
-        if image_mode != "embed":
-            return []
-        urls: list[str] = []
-        seen: set[str] = set()
-        for post in posts:
-            for url in iter_post_image_urls(self._client, post, include_data=False):
-                if url and url not in seen:
-                    seen.add(url)
-                    urls.append(url)
-        if not urls:
-            return []
-        # _load 自己负责写 _data_cache（失败记 None），这里只等它们回来。
-        self._preloading = True
-        try:
-            download_images(
-                urls,
-                self._load,
-                self._notify,
-                check_cancel=self.check_cancel,
-            )
-        finally:
-            self._preloading = False
-
-        images: list[tuple[str, bytes]] = []
-        for url in urls:
-            if not self._data_cache.get(url):
-                # 下载失败静默跳过，绝不让导出整体失败；build 结束再汇总一句。
-                self.missing_images.append(url)
-        # embed 模式下正文里的 <img src> 已经是 data URI（整张图内联进 XHTML 了），
-        # 再往 OEBPS/images/ 存一份等于同一张图存两遍，电子书体积白翻一倍。
-        # 这一步只负责把图抓下来（供 data URI 用）并记账，不产出要落盘的条目。
-        return images
+    def _remember_embedded(self, url: str, value: str) -> str:
+        if not value:
+            self.missing_images.append(url)
+        self._uri_cache[url] = value
+        return value
 
     def _image_src(self, url: str, image_mode: str) -> str:
         """根据图片模式返回 XHTML 图片地址，空串表示忽略。"""
@@ -288,7 +218,9 @@ class EpubBuilder(Exporter):
         if is_data_uri(url):
             return url
         if image_mode == "embed":
-            return self._data_uri_for(url)
+            if url not in self._uri_cache:
+                self._remember_embedded(url, fetch_data_uri(self._client, url))
+            return self._uri_cache[url]
         return url
 
     # ---------- 正文 ----------
@@ -419,7 +351,6 @@ class EpubBuilder(Exporter):
         self,
         thread: ThreadData,
         entries: list[tuple[str, str]],
-        images: list[tuple[str, bytes]],
         book_id: str,
         modified: str,
     ) -> str:
@@ -432,12 +363,6 @@ class EpubBuilder(Exporter):
             manifest.append(
                 f'    <item id="post-{index:04d}" href="text/{name}" '
                 'media-type="application/xhtml+xml"/>'
-            )
-        for index, (name, data) in enumerate(images, start=1):
-            mime = guess_mime(name, data)
-            manifest.append(
-                f'    <item id="img-{index:04d}" href="{name.split("/", 1)[1]}" '
-                f'media-type="{mime}"/>'
             )
 
         spine = ['    <itemref idref="nav"/>']
@@ -473,20 +398,11 @@ class EpubBuilder(Exporter):
         info.external_attr = 0o600 << 16
         archive.writestr(info, text.encode("utf-8"))
 
-    @staticmethod
-    def _write_bytes(archive: zipfile.ZipFile, name: str, data: bytes, moment) -> None:
-        """写一个二进制条目（图片本身已压缩，用 STORED）。"""
-        info = zipfile.ZipInfo(name, date_time=moment.timetuple()[:6])
-        info.compress_type = zipfile.ZIP_STORED
-        info.external_attr = 0o600 << 16
-        archive.writestr(info, data)
-
     def _write_epub(
         self,
         archive: zipfile.ZipFile,
         thread: ThreadData,
         posts: list[Post],
-        images: list[tuple[str, bytes]],
         image_mode: str,
     ) -> None:
         moment = _now_utc()
@@ -502,9 +418,20 @@ class EpubBuilder(Exporter):
         self._write(archive, "OEBPS/style.css", _style_css(self.font_size), moment)
 
         entries = self._entries(posts, thread)
-        for index, post in enumerate(posts, start=1):
-            xhtml = self._render_post_xhtml(index, post, thread, image_mode)
-            self._write(archive, f"{TEXT_DIR}/post-{index:04d}.xhtml", xhtml, moment)
+
+        def write_post(index: int) -> None:
+            xhtml = self._render_post_xhtml(index + 1, posts[index], thread, image_mode)
+            self._write(archive, f"{TEXT_DIR}/post-{index + 1:04d}.xhtml", xhtml, moment)
+
+        if image_mode == "embed":
+            images = EmbeddedImages(
+                self._client, self._uri_cache, self._remember_embedded, self._notify, self.check_cancel
+            )
+            images.write(images.scan(posts), write_post)
+        else:
+            for index in range(len(posts)):
+                self.check_cancel()
+                write_post(index)
 
         self._write(archive, "OEBPS/nav.xhtml", self._render_nav(entries), moment)
         self._write(
@@ -516,11 +443,9 @@ class EpubBuilder(Exporter):
         self._write(
             archive,
             "OEBPS/content.opf",
-            self._render_opf(thread, entries, images, book_id, _iso_utc(moment)),
+            self._render_opf(thread, entries, book_id, _iso_utc(moment)),
             moment,
         )
-        for name, data in images:
-            self._write_bytes(archive, name, data, moment)
 
 
 __all__ = ["EpubBuilder"]

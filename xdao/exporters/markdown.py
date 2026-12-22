@@ -9,17 +9,15 @@
 
 from __future__ import annotations
 
-import base64
 import datetime as _datetime
 from pathlib import Path
 
 from ..client import Post
+from ._embedded import fetch_data_uri
 from ._shared import (
     ImageFolderWriter,
     ThreadData,
     attachment_image_urls,
-    fetch_image,
-    guess_mime,
     iter_post_image_urls,
     markdown_image,
     plain_text,
@@ -69,14 +67,9 @@ class MarkdownBuilder(Exporter):
         """Embed normalized public-site images; legacy Markdown remains URL-only."""
         if url not in self._embedded:
             self.check_cancel()
-            data = fetch_image(self._client, url)
-            value = ""
-            if data:
-                payload = base64.b64encode(data).decode("ascii")
-                value = f"data:{guess_mime(url, data)};base64,{payload}"
-            elif url not in self.missing_images:
-                self.missing_images.append(url)
-                self._notify(f"图片下载失败，已保留链接：{url}")
+            value = fetch_data_uri(self._client, url)
+            if not value:
+                self._images.remember_missing(url, "图片下载失败")
             self._embedded[url] = value
         return self._embedded[url]
 
@@ -189,7 +182,6 @@ class MarkdownBuilder(Exporter):
                 self._render_post(index, post, thread, reference_targets, anchor_prefix)
             )
             lines.append("")
-        self._images.report()
         return "\n".join(lines)
 
     def build(
@@ -199,9 +191,13 @@ class MarkdownBuilder(Exporter):
         include_hashes: list[str] | None = None,
     ) -> str:
         """scope: 'all' 导出全部楼层，'po' 只导出 PO（主帖始终保留）。"""
+        self.missing_images.clear()
         try:
-            return self._build(thread, scope, include_hashes)
+            document = self._build(thread, scope, include_hashes)
+            self._images.report(embedded=self._embed_public)
+            return document
         finally:
+            self._embedded.clear()
             self._images.finish()
 
     def build_many(
@@ -212,6 +208,7 @@ class MarkdownBuilder(Exporter):
     ) -> str:
         """多个串拼一份：每串仍用 :meth:`build` 生成，之间用分隔线隔开。"""
         self._notify(f"正在生成合并 Markdown（{len(threads)} 个串）…")
+        self.missing_images.clear()
         try:
             blocks = [
                 self._build(
@@ -222,8 +219,10 @@ class MarkdownBuilder(Exporter):
                 )
                 for index, thread in enumerate(threads, start=1)
             ]
+            self._images.report(embedded=self._embed_public)
             return "\n\n---\n\n".join(blocks)
         finally:
+            self._embedded.clear()
             self._images.finish()
 
 

@@ -17,11 +17,11 @@
 
 Windows 桌面版实机截图，串内容为演示数据。[桌面版指南](docs/desktop.md) · [浅色](docs/screenshot.png) · [深色](docs/screenshot-dark.png)
 
-功能已成熟稳定，现已完成 2026 现代化重构并按需维护。[v0.25.3 免安装包](docs/releases/RELEASE_NOTES_v0.25.3.md) 默认打开 WebView2 工作区。系统缺少 WebView2 Runtime 时会自动打开经典版。
+功能已成熟稳定，现已完成 2026 现代化重构并按需维护。[v0.25.4 免安装包](docs/releases/RELEASE_NOTES_v0.25.4.md) 默认打开 WebView2 工作区。系统缺少 WebView2 Runtime 时会自动打开经典版。
 
 ## 三步导出第一串
 
-1. **下载并解压**　最新版 **v0.25.3** 提供免安装包 `xdao-export-v0.25.3-win64.zip` 和校验文件 `xdao-export-v0.25.3-win64.zip.sha256`。核对后解压至可写目录，保留相邻的 `_internal` 文件夹，双击 `xdao-export.exe`。
+1. **下载并解压**　最新版 **v0.25.4** 提供免安装包 `xdao-export-v0.25.4-win64.zip` 和校验文件 `xdao-export-v0.25.4-win64.zip.sha256`。核对后解压至可写目录，保留相邻的 `_internal` 文件夹，双击 `xdao-export.exe`。
 2. **粘贴地址**　每行一个 X 岛（nmbxd1.com）或 B 岛（bog.ac）公开串网址。纯串号默认走 X 岛。B 岛公开串免登录，X 岛游客可读前 100 页，更长的串请先从「设置」切换到经典版，点「登录 / 设置饼干」。
 3. **选择格式和目录**　点「预览」查看第一串的首页文字。选 HTML 内嵌图片可把整串存成一个文件。点「开始导出」或按 `Ctrl+Enter`，在右侧查看进度和日志。
 
@@ -33,8 +33,8 @@ Windows 桌面版实机截图，串内容为演示数据。[桌面版指南](doc
 把两个附件放在同一文件夹，在 PowerShell 中运行：
 
 ```powershell
-Get-FileHash .\xdao-export-v0.25.3-win64.zip -Algorithm SHA256
-Get-Content .\xdao-export-v0.25.3-win64.zip.sha256
+Get-FileHash .\xdao-export-v0.25.4-win64.zip -Algorithm SHA256
+Get-Content .\xdao-export-v0.25.4-win64.zip.sha256
 ```
 
 比较两处的 SHA256 摘要。相同表示文件与发布页上的校验值一致；它不能替代对下载来源的确认，也不能防止 zip 与校验文件同时被替换。
@@ -120,7 +120,7 @@ xdao/desktop/ Windows 宿主、设置校验与后台任务
 xdao/web/     HTML、CSS、JavaScript、SVG 与隔离阅读预览
 docs/         使用指南、发布说明与审计资产
 tools/        构建、截图、仓库检查与维护工具
-tests/        3218 个离线单元测试（3211 通过，另 7 项默认跳过）
+tests/        3249 个离线单元测试（3242 通过，另 7 项默认跳过）
 ```
 
 用例总数由 `pytest --collect-only` 收集，并由文档事实守卫核验；真机、权限及打包产物用例仅在满足各自明确条件时跳过。无显示环境需显式声明无头模式，额外跳过 Tk 用例，不能视作已验证界面。开发检查（pytest / Ruff 仅为开发工具）：

@@ -548,14 +548,14 @@ class ImageFolderWriter:
         if not data:
             self._paths[url] = ""
             self._data.pop(url, None)
-            self._remember(url, "图片下载失败")
+            self.remember_missing(url, "图片下载失败")
             return ""
         stem, suffix = self._image_stem_suffix(url, data)
         try:
             target = self._store(stem, suffix, data)
         except OSError:
             self._paths[url] = ""
-            self._remember(url, "图片存不进目录")
+            self.remember_missing(url, "图片存不进目录")
             return ""
         finally:
             self._data.pop(url, None)
@@ -601,21 +601,22 @@ class ImageFolderWriter:
         self._data[url] = data
         return data
 
-    def _remember(self, url: str, reason: str) -> None:
+    def remember_missing(self, url: str, reason: str) -> None:
         if url in self.missing:
             return
         self.missing.append(url)
         if len(self.missing) <= self.MAX_MISSING_LOGS:
             self._notify(f"{reason}，已保留链接：{url}")
 
-    def report(self) -> None:
+    def report(self, *, embedded: bool = False) -> None:
         """失败超过上限时收尾汇总一句，免得日志里刷满逐条记录。"""
         count = len(self.missing)
         if count <= self.MAX_MISSING_LOGS:
             return
+        reason = "没下到" if embedded else "没存进目录"
         urls = "、".join(self.missing[:3])
         self._notify(
-            f"一共 {count} 张图片没存进目录，已保留原链接"
+            f"一共 {count} 张图片{reason}，已保留原链接"
             f"（逐条日志只列了前 {self.MAX_MISSING_LOGS} 张）；前三张是：{urls}"
         )
 

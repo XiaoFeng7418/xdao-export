@@ -470,6 +470,77 @@ def test_save_falls_back_to_html_when_browser_fails(out_dir, monkeypatch):
     assert "Ctrl+P" in builder.fallback_note
 
 
+@pytest.mark.parametrize("merged", [False, True])
+def test_fallback_reuses_rendered_html_even_when_images_disappear(out_dir, artifacts_dir, merged):
+    class OnceClient(FakeClient):
+        def download_image(self, url):
+            if url in self.downloaded:
+                self.fail_urls.add(url)
+            return super().download_image(url)
+
+    browser = make_fake_browser(artifacts_dir, write_pdf=False)
+    client = OnceClient()
+    builder = PdfBuilder(client, browser_path=str(browser))
+    thread = sample_thread()
+    if merged:
+        path = builder.save_many([thread, thread], output_dir=out_dir)
+    else:
+        path = builder.save(thread, output_dir=out_dir)
+    assert path.suffix == ".html"
+    assert len(client.downloaded) == 2
+    assert path.read_bytes().count(b"data:image/jpeg;base64,") == (4 if merged else 2)
+    assert not builder._html.missing_images
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+    assert not list(out_dir.glob("*.part"))
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_cross_device_pdf_replaces_only_after_copy(tmp_path, monkeypatch, interrupted):
+    import errno
+    import os
+    import shutil
+
+    from xdao.exporters.pdf import _check_and_move
+
+    target = tmp_path / "rendered.pdf"
+    target.write_bytes(b"%PDF-new")
+    output = tmp_path / "old.pdf"
+    output.write_bytes(b"%PDF-old")
+    replace = os.replace
+
+    def cross_device(src, dst):
+        if src == target:
+            raise OSError(errno.EXDEV, "different volume")
+        replace(src, dst)
+
+    def fail_copy(src, dst):
+        dst.write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", cross_device)
+    if interrupted:
+        monkeypatch.setattr(shutil, "copyfile", fail_copy)
+        with pytest.raises(OSError, match="disk full"):
+            _check_and_move(target, output)
+        assert output.read_bytes() == b"%PDF-old"
+    else:
+        _check_and_move(target, output)
+        assert output.read_bytes() == b"%PDF-new"
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_failed_pdf_does_not_replace_html_when_fallback_is_off(out_dir, artifacts_dir):
+    browser = make_fake_browser(artifacts_dir, write_pdf=False)
+    builder = PdfBuilder(FakeClient(), browser_path=str(browser), fallback_html=False)
+    thread = sample_thread()
+    old = builder.target_path(thread, out_dir).with_suffix(".html")
+    old.write_bytes(b"previous")
+    with pytest.raises(PdfError):
+        builder.save(thread, output_dir=out_dir)
+    assert old.read_bytes() == b"previous"
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+
+
 def test_fallback_reports_via_progress(out_dir):
     messages: list[str] = []
     builder = PdfBuilder(

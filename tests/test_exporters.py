@@ -5,6 +5,7 @@ EPUB 与 Markdown 的测试见 ``test_epub.py`` / ``test_markdown.py``。
 
 from __future__ import annotations
 
+import base64
 import threading
 import urllib.parse
 
@@ -1791,6 +1792,140 @@ def test_epub_does_not_support_merge() -> None:
 # ---------- 流式写盘（v0.21.16） ----------
 
 
+@pytest.mark.parametrize("key,site", [("html", "xdao"), ("markdown", "bog")])
+@pytest.mark.parametrize("merged", [False, True])
+def test_embed_retries_and_refreshes_between_documents(key, site, merged, tmp_path):
+    from xdao.export_report import take_missing_images
+
+    url = "https://cdn.example/shared.jpg"
+    client = FakeClient(fail_urls={url})
+    exporter = create_exporter(key, client, image_mode="embed")
+    threads = [
+        ThreadData(i, f"图{i}", "", [make_post(i, f'<img src="{url}">' * 2)], site=site)
+        for i in (1, 2)
+    ]
+
+    def save():
+        if merged:
+            return exporter.save_many(threads, output_dir=tmp_path).read_bytes()
+        return exporter.save(threads[0], output_dir=tmp_path).read_bytes()
+
+    for _ in range(2):
+        assert url.encode() in save()
+        assert take_missing_images(exporter) == (url,)
+    client.fail_urls.clear()
+    for data in (SAMPLE_JPEG, SAMPLE_JPEG + b"new"):
+        client.images[url] = data
+        assert save().count(base64.b64encode(data)) == (4 if merged else 2)
+        assert take_missing_images(exporter) == ()
+    assert client.downloaded == [url] * 4
+    assert not (exporter._image_cache if key == "html" else exporter._embedded)
+
+
+def test_html_stream_releases_written_images_and_preserves_shared_ones(tmp_path, monkeypatch):
+    from xdao.exporters._shared import IMAGE_WORKERS
+
+    client = FakeClient()
+    builder = HtmlBuilder(client)
+    posts = [make_post(i, f'<img src="https://cdn.example/{i}.jpg">') for i in range(30)]
+    first = ThreadData(1, "第一串", "", posts)
+    second = ThreadData(2, "第二串", "", [posts[0]])
+    original = builder._article_html
+    sizes = []
+
+    def observe(*args, **kwargs):
+        sizes.append(len(builder._image_cache))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(builder, "_article_html", observe)
+    path = builder.save_many([first, second], output_dir=tmp_path)
+    assert max(sizes) <= IMAGE_WORKERS + 1
+    assert not builder._image_cache
+    assert len(client.downloaded) == 30
+    assert path.read_bytes() == HtmlBuilder(FakeClient()).build_many([first, second]).encode()
+
+
+def test_html_stream_releases_images_on_cancel(tmp_path, monkeypatch):
+    builder = HtmlBuilder(FakeClient())
+
+    def cancel(*args, **kwargs):
+        assert builder._image_cache
+        raise ExportCancelled()
+
+    monkeypatch.setattr(builder, "_article_html", cancel)
+    with pytest.raises(ExportCancelled):
+        builder.save(sample_thread(), output_dir=tmp_path)
+    assert not builder._image_cache
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("key,site", [("html", "xdao"), ("markdown", "bog")])
+def test_embed_memory_build_starts_a_fresh_missing_report(key, site):
+    url = "https://cdn.example/a.jpg"
+    client = FakeClient(fail_urls={url})
+    exporter = create_exporter(key, client, image_mode="embed")
+    thread = ThreadData(1, "测试", "", [make_post(1, f'<img src="{url}">')], site=site)
+    assert url in exporter.build(thread)
+    assert exporter.missing_images == [url]
+    client.fail_urls.clear()
+    assert "data:image/jpeg;base64," in exporter.build_many([thread])
+    assert not exporter.missing_images
+
+
+def test_embedded_markdown_reports_many_failures_once_for_the_whole_merge():
+    urls = [f"https://cdn.example/{i}.jpg" for i in range(12)]
+    messages = []
+    client = FakeClient(fail_urls=set(urls))
+    exporter = MarkdownBuilder(client, progress=messages.append, image_mode="embed")
+    posts = [make_post(i, f'<img src="{url}">') for i, url in enumerate(urls)]
+    thread = ThreadData(1, "图册", "", posts, site="bog")
+    exporter.build_many([thread, thread])
+    assert exporter.missing_images == urls
+    assert client.downloaded == urls
+    assert sum("图片下载失败" in line for line in messages) == 10
+    assert sum("一共 12 张图片没下到" in line for line in messages) == 1
+    assert not any("没存进目录" in line for line in messages)
+
+
+def test_html_stream_large_floor_preserves_images_beyond_cache_capacity(tmp_path):
+    urls = [f"https://cdn.example/{i}.jpg" for i in range(15)]
+    client = FakeClient(images={url: SAMPLE_JPEG + bytes([i]) for i, url in enumerate(urls)})
+    exporter = HtmlBuilder(client)
+    exporter.MAX_CACHE_ENTRIES = 7
+    post = make_post(1, "".join(f'<img src="{url}">' for url in urls))
+    document = exporter.save(ThreadData(1, "大图册", "", [post]), output_dir=tmp_path)
+    content = document.read_bytes()
+    assert sorted(client.downloaded) == sorted(urls)
+    positions = [content.index(base64.b64encode(client.images[url])) for url in urls]
+    assert positions == sorted(positions)
+    assert not exporter._image_cache
+
+
+def test_html_parallel_failures_follow_post_order_and_log_on_the_writer_thread(tmp_path):
+    urls = [f"https://cdn.example/{i}.jpg" for i in range(2)]
+    released = threading.Event()
+
+    class OutOfOrderClient(FakeClient):
+        def download_image(self, url):
+            if url == urls[0]:
+                released.wait(3)
+            else:
+                released.set()
+            raise OSError("offline")
+
+    reports = []
+
+    def notify(line):
+        if "图片下载失败" in line:
+            reports.append((threading.get_ident(), line))
+
+    exporter = HtmlBuilder(OutOfOrderClient(), progress=notify)
+    posts = [make_post(i, f'<img src="{url}">') for i, url in enumerate(urls)]
+    exporter.save(ThreadData(1, "缺图", "", posts), output_dir=tmp_path)
+    assert exporter.missing_images == urls
+    assert [tid for tid, _ in reports] == [threading.get_ident()] * len(urls)
+
+
 def test_html_save_writes_exactly_what_build_returns(tmp_path: Path) -> None:
     """流式写盘与「先拼字符串」必须逐字节一致，否则老成品会变样。"""
     thread = sample_thread()
@@ -1810,6 +1945,109 @@ def test_merged_html_save_writes_exactly_what_build_many_returns(tmp_path: Path)
     path = HtmlBuilder(client).save_many([first, second], "all", tmp_path)
 
     assert path.read_bytes() == built
+
+
+@pytest.mark.parametrize(
+    "key,method",
+    [(key, method) for key in ("txt", "markdown", "html", "pdf") for method in ("save", "save_many")]
+    + [("epub", "save"), ("epub", "build")],
+)
+def test_interrupted_export_protects_existing_files(tmp_path, monkeypatch, key, method):
+    from xdao.exporters.pdf import PdfError
+
+    merged = method == "save_many"
+    builder = create_exporter(key, FakeClient())
+    thread = sample_thread()
+    threads = [thread, thread]
+    path = builder.merged_path(threads, tmp_path) if merged else builder.target_path(thread, tmp_path)
+    if key == "pdf":
+        # PDF 降级时写的是 HTML，也不能破坏用户之前导出的 HTML。
+        def unavailable(*args, **kwargs):
+            raise PdfError("offline")
+
+        monkeypatch.setattr(builder, "render_pdf", unavailable)
+        path = path.with_suffix(".html")
+    path.write_bytes(b"previous")
+    other = path.with_name(path.name + ".part")
+    other.write_bytes(b"other task")
+
+    def interrupt(*args, **kwargs):
+        raise OSError("disk full")
+
+    if key in ("html", "pdf"):
+        monkeypatch.setattr(HtmlBuilder, "_article_html", interrupt)
+    elif key == "epub":
+        monkeypatch.setattr(builder, "_render_post_xhtml", interrupt)
+    else:
+        def partial(target, text):
+            target.write_bytes(b"partial")
+            interrupt()
+
+        monkeypatch.setattr(builder, "write_text", partial)
+    with pytest.raises(OSError, match="disk full"):
+        if method == "build":
+            builder.build(thread, "all", path)
+        elif merged:
+            builder.save_many(threads, output_dir=tmp_path)
+        else:
+            builder.save(thread, output_dir=tmp_path)
+    assert path.read_bytes() == b"previous"
+    assert other.read_bytes() == b"other task"
+    assert set(tmp_path.iterdir()) == {path, other}
+
+
+def test_cancel_after_write_leaves_previous_product_intact(tmp_path, monkeypatch):
+    stop = threading.Event()
+    builder = TxtBuilder(FakeClient(), stop=stop)
+    thread = sample_thread()
+    old = builder.target_path(thread, tmp_path)
+    old.write_bytes(b"previous")
+    write = builder.write_text
+
+    def cancel_after_write(path, text):
+        write(path, text)
+        stop.set()
+
+    monkeypatch.setattr(builder, "write_text", cancel_after_write)
+    with pytest.raises(ExportCancelled):
+        builder.save(thread, output_dir=tmp_path)
+    assert old.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [old]
+
+
+def test_pdf_staging_cleans_up_after_cancelled_html(tmp_path):
+    from xdao.exporters.pdf import _prepare_staging
+
+    def cancelled(source):
+        source.write_bytes(b"partial")
+        raise ExportCancelled()
+
+    with pytest.raises(ExportCancelled):
+        _prepare_staging(None, tmp_path / "book.pdf", None, cancelled)
+    assert not list(tmp_path.iterdir())
+
+
+def test_pdf_replace_failure_preserves_old_file(tmp_path, monkeypatch):
+    import os
+    import shutil
+
+    from xdao.exporters.pdf import _check_and_move
+
+    old = tmp_path / "book.pdf"
+    old.write_bytes(b"%PDF-old")
+    new = tmp_path / "rendered.pdf"
+    new.write_bytes(b"%PDF-new")
+
+    def fail(*args, **kwargs):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(os, "replace", fail)
+    monkeypatch.setattr(shutil, "move", fail)
+    with pytest.raises(PermissionError, match="locked"):
+        _check_and_move(new, old)
+    assert old.read_bytes() == b"%PDF-old"
+    assert new.read_bytes() == b"%PDF-new"
+    assert set(tmp_path.iterdir()) == {old, new}
 
 
 def test_html_save_leaves_no_part_file_behind(tmp_path: Path) -> None:
