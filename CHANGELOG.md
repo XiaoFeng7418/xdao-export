@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.7](docs/releases/RELEASE_NOTES_v0.25.7.md) · 修正桌面预览范围，改进引用显示与退出清理
+
+- 桌面预览读取截止范围内第一串，范围为空时不访问站点。修改上限后丢弃旧预览。
+- 识别楼层开头的连续引用，提示首页预览的数量上限。关闭窗口时限时重试清理本次临时目录。
+
 ## [v0.25.6](docs/releases/RELEASE_NOTES_v0.25.6.md) · X 岛离线阅读支持点击引用跳转原楼
 
 - HTML、EPUB、Markdown 和 PDF 打印源按实际收录的楼层生成本串引用。保留 X 岛正文外链和未收录的引用文字。
