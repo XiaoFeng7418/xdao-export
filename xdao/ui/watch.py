@@ -11,7 +11,7 @@ from ..watcher import describe_targets
 
 
 def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bool:
-    """循环和单轮共用一个写盘名额；只有主线程消费结束消息后才能启动下一轮。"""
+    """循环与单轮互斥，主线程收到结束消息后才允许新任务写入。"""
     from .. import gui
 
     once = interval is None
