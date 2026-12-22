@@ -6,9 +6,12 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..appinfo import WINDOW_TITLE
@@ -68,6 +71,28 @@ def navigation_guard(html: str):
             args.Cancel = True
 
     return guard
+
+
+@contextmanager
+def _runtime_storage():
+    """Keep each private WebView2 session in its own temporary directory."""
+    root = Path(tempfile.mkdtemp(prefix="xdao-web-"))
+    try:
+        yield root / "runtime"
+    finally:
+        # WebView2 can hold a cache file briefly after the window has closed.
+        # Retry only this session; never hide a renderer exception on cleanup.
+        for delay in (0, 0.05, 0.15, 0.35, 0.65, 0.8):
+            if delay:
+                time.sleep(delay)
+            try:
+                shutil.rmtree(root)
+                break
+            except FileNotFoundError:
+                if not root.exists():
+                    break
+            except OSError:
+                continue
 
 
 def _open(webview, probe: str) -> bool:
@@ -183,11 +208,9 @@ def _open(webview, probe: str) -> bool:
     timer = threading.Thread(target=watchdog, daemon=True)
     timer.start()
     try:
-        # pywebview removes its private profile on exit. Keep a unique parent alive
-        # so TemporaryDirectory can retry cleanup after WebView2 releases its handles.
-        with tempfile.TemporaryDirectory(prefix="xdao-web-", ignore_cleanup_errors=True) as temp:
+        with _runtime_storage() as runtime:
             webview.start(gui="edgechromium", debug=False, http_server=False, private_mode=True,
-                          storage_path=str(Path(temp) / "runtime"))
+                          storage_path=str(runtime))
     finally:
         closed.set()
     if failures:

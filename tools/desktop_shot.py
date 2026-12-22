@@ -96,13 +96,23 @@ def inspect_window(window, out: Path) -> None:
         time.sleep(0.55)
         assert read(f'document.documentElement.dataset.theme === "{theme}"')
         capture(window, out / f"screenshot{suffix}.png")
-    run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
+    run('$("[name=until_thread_id]").value="1000"; $("[name=until_thread_id]").dispatchEvent(new Event("input"))')
+    assert read('!reading && $("iframe").hidden && !$("iframe").hasAttribute("srcdoc")')
+    run('$("#thread").value="1002\\n1000"; $("#thread").dispatchEvent(new Event("input"))')
     assert read('!reading && $("iframe").hidden')
     run('$("#preview").click()')
     wait_for(window, '!!reading && !$("#start").disabled')
     time.sleep(0.18)
     assert read('''$("iframe").contentDocument === null && !$("iframe").sandbox.length &&
-        $("iframe").srcdoc.includes("&lt;b&gt;Title") && $("iframe").srcdoc.includes("&lt;em&gt;Post")''')
+        reading.id === "1000" && $("iframe").srcdoc.includes("&lt;b&gt;Title") &&
+        $("iframe").srcdoc.includes("<blockquote>&gt;&gt;No.12\\n&gt;&gt;Po.34\\n&gt;&gt;56</blockquote>") &&
+        $("iframe").srcdoc.includes("<p>&gt;&gt;No.78 is text\\n&lt;em&gt;Post") &&
+        $("iframe").srcdoc.includes("本页有 31 层符合条件，仅预览前 30 层")''')
+    run('$("#preview").click(); $("[name=until_thread_id]").value=""; '
+        '$("[name=until_thread_id]").dispatchEvent(new Event("input"))')
+    wait_for(window, '!$("#start").disabled')
+    assert read('!reading && $("iframe").hidden && $("#status").hidden')
+    run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
 
 
 def exercise_controls(window, output: Path, watching: threading.Event) -> None:
@@ -143,7 +153,9 @@ def main() -> int:
 
     def preview(settings, entry):
         if entry == "1000":
-            return dict(SAMPLE, title="<b>Title</b>", posts=[dict(SAMPLE["posts"][0], text="<em>Post</em>")])
+            text = ">>No.12\n>>Po.34\n>>56\n>>No.78 is text\n<em>Post</em>"
+            posts = [dict(SAMPLE["posts"][0], text=text, floor=i) for i in range(1, 31)]
+            return dict(SAMPLE, id=entry, title="<b>Title</b>", posts=posts, matched=31)
         assert entry == SAMPLE["id"]
         return SAMPLE
 

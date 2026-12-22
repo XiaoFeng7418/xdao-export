@@ -920,6 +920,13 @@ def test_until_thread_id_keeps_the_list_order_and_plain_ids():
     assert skipped == threads[2:]
 
 
+def test_until_thread_id_is_a_numeric_limit_even_in_an_unsorted_list():
+    threads = ["7005", "7003", "7001", "7004", "7002"]
+    kept, skipped = filter_until_thread_id(threads, 7003)
+    assert kept == ["7003", "7001", "7002"]
+    assert skipped == ["7005", "7004"]
+
+
 def test_until_thread_id_keeps_unparseable_entries():
     """解析不出串号的条目（手写的备注之类）不参与比较，也不该被悄悄丢掉。"""
     threads = ["7001", "无效条目", ""]

@@ -151,7 +151,7 @@ async function connect() {
   $("#version").textContent = `X岛串导出 · v${initial.version}`;
   $("#account").replaceChildren(icon("person"),prefs.signed_in ? "已登录" : "未登录");
   $("#thread").oninput = invalidate;
-  for (const name of ["scope","include_hashes"]) $(`[name=${name}]`).oninput = invalidate;
+  for (const name of ["scope","include_hashes","until_thread_id"]) $(`[name=${name}]`).oninput = invalidate;
   $("#preferences").onclose = () => populate("#prefs",{...prefs,appearance:mode});
   $("#level").onchange = () => all("#logs li").forEach(filterLog);
   bind("clear",() => $("#logs").replaceChildren());

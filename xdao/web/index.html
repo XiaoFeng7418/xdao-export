@@ -35,7 +35,7 @@
             <textarea id="thread" rows="3" maxlength="131072" spellcheck="false" placeholder="粘贴 X 岛、B 岛链接或串号，每行一个"></textarea>
             <div class="row">
               <button type="button" data-icon="import" class="quiet" id="import">导入清单</button>
-              <button type="button" data-icon="eye" class="quiet tint" id="preview" title="加载第一个串的首页">预览</button>
+              <button type="button" data-icon="eye" class="quiet tint" id="preview" title="加载截止范围内第一串的首页">预览</button>
             </div>
           </div>
         </div>
@@ -57,7 +57,7 @@
           <div class="stack">
             <div class="pair">
               <label>每串最多页数<input type="number" min="0" name="max_pages" value="0" placeholder="0 表示不限" title="0 表示不限"></label>
-              <label>截止串号（含它）<input name="until_thread_id" maxlength="2048" placeholder="按清单顺序"></label>
+              <label>截止串号（含它）<input name="until_thread_id" maxlength="2048" placeholder="跳过更大的串号"></label>
             </div>
             <label>作者筛选<input name="include_hashes" maxlength="4096" placeholder="饼干用空格或逗号分隔，优先于导出范围"></label>
             <label>文件名模板<input name="filename_template" maxlength="255" placeholder="例如 {id} - {title}"></label>

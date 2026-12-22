@@ -9,5 +9,6 @@ strong { color:var(--accent); font-weight:600; }
 b { color:var(--accent); background:var(--tint); font-size:11px; line-height:19px; padding:0 6px; border-radius:5px; }
 article { padding:22px 0; border-bottom:1px solid var(--line); }
 article:last-child { border:none; }
-p { white-space:pre-wrap; margin:0; }
+p,blockquote { white-space:pre-wrap; }
+p { margin:0; }
 blockquote { border-left:3px solid var(--accent); margin:0 0 10px; padding:4px 12px; color:var(--accent); background:var(--tint); border-radius:0 6px 6px 0; font-size:13px; }

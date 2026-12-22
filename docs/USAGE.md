@@ -6,7 +6,7 @@
 
 ## 选择界面
 
-Windows 免安装包默认打开 [WebView2 工作区](desktop.md)，缺少系统运行时时自动使用经典版。粘贴网址或导入清单，点「预览」可读取第一串首页的文字，不会下载图片。选好格式和目录，按 `Ctrl+Enter` 导出。可在右侧「任务日志」筛选提醒和错误。
+Windows 免安装包默认打开 [WebView2 工作区](desktop.md)，缺少系统运行时时自动使用经典版。粘贴网址或导入清单，点「预览」可读取截止范围内第一串的首页文字，不会下载图片。选好格式和目录，按 `Ctrl+Enter` 导出。可在右侧「任务日志」筛选提醒和错误。
 
 下文涉及登录、代理、自检和更新的按钮位于经典版。点工作区顶部的账号状态或「设置 → 切换到经典版」并确认。两个界面共用已保存的配置，未提交的清单不会随窗口切换。完成设置后重新打开程序即可返回默认界面。
 
@@ -63,7 +63,7 @@ python main.py --input threads.txt -f markdown -o exports
 python main.py 50000001 --scope po --max-pages 20
 python main.py 50000001 --hashes abc123,def456
 
-# 串号截止包含该串；输入列表里有它时跳过它后面的串
+# 两个串都不超过上限，按输入顺序导出；即便上限出现在第一行也不会提前停止
 python main.py 50000001 12345678 --until 50000001
 
 # 已有成品跳过、合并、图片目录
@@ -142,7 +142,7 @@ python main.py --watch-import watch-list.json --watch-import-replace
 | `--site` | `auto` / `xdao` / `bog`，默认按输入自动识别站点 |
 | `--scope` / `--hashes` | `all` 或 `po` / 指定发言饼干筛选 |
 | `--max-pages` | 每串最多页数，0 = 不限 |
-| `--until` | 串号截止（含它）；列表中没有该串时按串号大小筛选 |
+| `--until` | 串号上限（含它）；跳过串号更大的串，保持清单顺序 |
 | `--page-workers` | 同时抓页数 1–6，默认 2；限流时自动退回顺序抓取 |
 | `--font-size` | HTML / PDF / EPUB 正文字号 10–28（CSS 像素），默认 14 |
 | `--template` | 文件名模板 |

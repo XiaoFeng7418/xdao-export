@@ -105,6 +105,38 @@ def test_preview_one_page_respects_scope_and_does_not_write(desktop, monkeypatch
     assert not list(desktop.directory.iterdir())
 
 
+@pytest.mark.parametrize('cutoff,expected', [('1001', '1001'), ('https://www.nmbxd.com/t/1000', '1000')])
+def test_preview_applies_inclusive_cutoff_before_choosing_first_entry(desktop, monkeypatch, cutoff, expected):
+    calls = []
+    monkeypatch.setattr(tasks, 'preview', lambda settings, entry: calls.append(entry) or dict(id=entry))
+    result(desktop, 'preview', text='1002\n1001\n1000', options={'until_thread_id': cutoff})
+    state = join(desktop)
+    assert calls == [expected]
+    assert state['preview']['id'] == expected
+    assert not list(desktop.directory.iterdir())
+
+
+@pytest.mark.parametrize('action', ['preview', 'export'])
+def test_empty_range_fails_before_creating_a_client(desktop, monkeypatch, action):
+    clients = []
+    monkeypatch.setattr(tasks, 'make_client', lambda settings: clients.append(settings))
+    result(desktop, action, text='1002\n1001', options={'until_thread_id': '1000'})
+    state = join(desktop)
+    assert not clients
+    assert state['failed'] and '截止范围内没有可导出的串' in state['message'] and 'preview' not in state
+    assert any(event[2:] == ('warn', '按截止串号跳过 2 个串。') for event in state['events'])
+
+
+@pytest.mark.parametrize('size', [0, 1, 30, 31])
+def test_preview_reports_matching_page_size_not_whole_thread(desktop, monkeypatch, size):
+    page = ThreadPage(1000, '标题', 'Alpha', 100, 4, posts() * size)
+    adapter = SimpleNamespace(fetch_page=lambda *a: page.to_payload(), raise_for_error=lambda *a: None)
+    monkeypatch.setattr(tasks, 'get_site_adapter', lambda site: adapter)
+    result(desktop, 'preview', text='1000', options={'scope': 'po'})
+    data = join(desktop)['preview']
+    assert data['matched'] == size and len(data['posts']) == min(size, 30)
+
+
 def test_preview_caps_data_and_filters_author_without_renumbering(desktop, monkeypatch):
     many = posts() * 50
     many[1].content = '字' * 20000
@@ -113,7 +145,7 @@ def test_preview_caps_data_and_filters_author_without_renumbering(desktop, monke
     monkeypatch.setattr(tasks, 'get_site_adapter', lambda site: adapter)
     result(desktop, 'preview', text='https://bog.ac/t/1000', options={'include_hashes': 'Beta'})
     data = join(desktop)['preview']
-    assert data['site'] == 'bog' and len(data['posts']) == 30
+    assert data['site'] == 'bog' and len(data['posts']) == 30 and data['matched'] == 50
     assert data['posts'][0]['floor'] == 2 and len(data['posts'][0]['text']) == 4001
 
 
