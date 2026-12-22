@@ -330,8 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--until",
         default=None,
         metavar="串号",
-        help="导出多个串时抓到该串号为止（含它），它后面的串跳过；"
-        "没写这个串号时，列表里串号不超过它的串都导",
+        help="按串号设上限（含它），跳过串号更大的串，不改变清单顺序",
     )
     parser.add_argument(
         "--font-size",

@@ -36,7 +36,8 @@ def preview(settings: AppSettings, entry: str) -> dict:
     adapter.raise_for_error(payload, ref.thread_id)
     page = normalized_page(payload)
     thread = ThreadData(page.thread_id, page.title, page.po_hash, page.posts, ref.site)
-    shown = {id(p) for p in thread.filter_posts(settings.scope, settings.parse_hashes())}
+    matches = thread.filter_posts(settings.scope, settings.parse_hashes())
+    shown = {id(p) for p in matches}
     posts = []
     for floor, post in enumerate(page.posts, 1):
         if id(post) not in shown:
@@ -48,7 +49,7 @@ def preview(settings: AppSettings, entry: str) -> dict:
         if len(posts) == 30:
             break
     return dict(site=ref.site, id=str(ref.thread_id), title=plain_text(page.title[:256]),
-                pages=page.pages, replies=page.reply_count, posts=posts)
+                pages=page.pages, replies=page.reply_count, matched=len(matches), posts=posts)
 
 
 def destinations(settings: AppSettings, output: Path, pinned: bool, task) -> tuple[Path, Path]:
@@ -65,12 +66,17 @@ def destinations(settings: AppSettings, output: Path, pinned: bool, task) -> tup
     return choice.path, cache
 
 
-def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
+def in_range(settings: AppSettings, entries: list[str], task) -> list[str]:
     entries, skipped = filter_until_thread_id(entries, parse_thread_id(settings.until_thread_id))
     if skipped:
         task.log(f"按截止串号跳过 {len(skipped)} 个串。", "warn")
     if not entries:
         raise ValueError("截止范围内没有可导出的串。")
+    return entries
+
+
+def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
+    entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
         task.log("未登录，X 岛每串只能读取前 100 页。", "warn")
     output, cache = destinations(settings, output, pinned, task)

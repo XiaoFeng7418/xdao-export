@@ -63,6 +63,9 @@ function showPreview(data) {
   append(doc.body, "small", `${data.site === "bog" ? "B 岛" : "X 岛"}  /  No.${data.id}`);
   append(doc.body, "h1", data.title || "无标题");
   append(doc.body, "small", `共 ${data.replies} 条回复　·　第 1 页，共 ${data.pages} 页`);
+  if (data.matched > data.posts.length) {
+    append(doc.body, "p", `本页有 ${data.matched} 层符合条件，仅预览前 ${data.posts.length} 层。`);
+  }
   if (!data.posts.length) append(doc.body, "p", "本页没有符合筛选条件的楼层。");
   for (const post of data.posts) {
     const article = append(doc.body, "article");
@@ -71,10 +74,11 @@ function showPreview(data) {
     if (post.po) append(head, "b", "PO");
     append(head, "time", post.time);
     append(head, "span", `#${post.floor}`);
-    const [first, ...rest] = post.text.split("\n");
-    const quote = /^>>[0-9]+$/.test(first.trim());
-    if (quote) append(article, "blockquote", first);
-    append(article, "p", quote ? rest.join("\n") : post.text);
+    const lines = post.text.split("\n");
+    let start = 0;
+    while (start < lines.length && /^>>(?:No\.|Po\.)?[0-9]+$/i.test(lines[start].trim())) start++;
+    if (start) append(article, "blockquote", lines.slice(0, start).join("\n"));
+    if (start < lines.length) append(article, "p", lines.slice(start).join("\n"));
     if (post.images) append(article, "small", `附图 ${post.images} 张`);
   }
   frame.srcdoc = "<!doctype html>" + doc.documentElement.outerHTML;

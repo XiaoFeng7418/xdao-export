@@ -144,7 +144,8 @@ class Service:
             try:
                 if kind == 'preview':
                     task.update(message='正在读取第一页…')
-                    result = tasks.preview(settings, entries[0])
+                    first = tasks.in_range(settings, entries, task)[0]
+                    result = tasks.preview(settings, first)
                     cancel.check(task.stop)
                     task.update(preview=result, message='预览已就绪')
                 elif kind == 'export':

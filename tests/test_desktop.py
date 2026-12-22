@@ -132,6 +132,45 @@ def test_only_the_initial_packaged_navigation_is_accepted():
         assert args.Cancel == cancel
 
 
+@pytest.mark.parametrize('locks', [0, 2, 100])
+def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks):
+    import shutil
+
+    calls, waits = [], []
+    original = shutil.rmtree
+    neighbor = artifacts_dir / 'other'
+    neighbor.mkdir()
+
+    def remove(path):
+        calls.append(Path(path))
+        if len(calls) <= locks:
+            raise PermissionError('busy')
+        original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.tempfile, 'tempdir', str(artifacts_dir))
+        patch.setattr(launcher.shutil, 'rmtree', remove)
+        patch.setattr(launcher.time, 'sleep', waits.append)
+        with pytest.raises(RuntimeError, match='renderer failed'):
+            with launcher._runtime_storage() as runtime:
+                assert runtime.parent.parent == artifacts_dir
+                runtime.mkdir()
+                (runtime / 'cache').write_bytes(b'example')
+                raise RuntimeError('renderer failed')
+    assert neighbor.is_dir() and set(calls) == {runtime.parent}
+    assert len(calls) == len(waits) + 1 <= 6 and sum(waits) <= 2
+    if locks < 100:
+        assert not runtime.parent.exists() and len(waits) == locks
+    else:
+        assert 1 < len(calls) and runtime.exists()
+
+
+def test_runtime_cleanup_already_removed(monkeypatch):
+    with launcher._runtime_storage() as runtime:
+        runtime.parent.rmdir()
+        monkeypatch.setattr(launcher.time, 'sleep', lambda _: pytest.fail('unexpected retry'))
+
+
 def test_renderer_is_checked_and_native_chrome_is_preserved(monkeypatch, artifacts_dir):
     monkeypatch.setenv("APPDATA", str(artifacts_dir))
 
