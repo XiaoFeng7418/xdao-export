@@ -293,6 +293,164 @@ def test_incremental_fetch_only_downloads_missing_pages(artifacts_dir):
     assert "增量更新" in result.reason
 
 
+def test_more_replies_on_same_last_page_refresh_only_that_page(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[1]["ReplyCount"] = 7
+    api.pages[3] = make_page(7001, 3, [make_reply(i) for i in (105, 106, 107)], reply_count=7, page_count=3)
+    api.requests.clear()
+    update = fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 3)]
+    assert update.new_posts == 1 and update.posts[-1].id == 107
+    api.requests.clear()
+    same = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert api.requests == [(7001, 1)] and not same.changed and same.posts[-1].id == 107
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_short_old_tail_is_completed_when_new_page_appears(artifacts_dir, workers):
+    api = build_three_page_api()
+    api.pages[1]["ReplyCount"] = 5
+    api.pages[3] = make_page(7001, 3, [make_reply(105)], reply_count=5, page_count=3)
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=workers)
+    fetcher.fetch(7001)
+    api.pages[1].update(PageCount=4, ReplyCount=7)
+    api.pages[3] = make_page(7001, 3, [make_reply(105), make_reply(106)], reply_count=7, page_count=4)
+    api.pages[4] = make_page(7001, 4, [make_reply(107)], reply_count=7, page_count=4)
+    api.requests.clear()
+    result = fetcher.fetch(7001)
+    assert sorted(api.requests) == [(7001, 1), (7001, 3), (7001, 4)]
+    assert result.new_posts == 2 and [p.id for p in result.posts[-2:]] == [106, 107]
+
+
+def test_tail_change_outside_page_limit_is_found_when_limit_is_lifted(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[1]["ReplyCount"] = 7
+    api.pages[3] = make_page(7001, 3, [make_reply(i) for i in (105, 106, 107)], reply_count=7, page_count=3)
+    api.requests.clear()
+    limited = fetcher.fetch(7001, max_pages=2, verify_cached=True)
+    assert limited.meta.pages == 2 and api.requests == [(7001, 1)]
+    api.requests.clear()
+    full = fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 3)] and full.posts[-1].id == 107
+
+
+def test_main_post_edit_is_not_reported_again_from_old_middle_pages(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[1]["content"] = "更新后的主帖"
+    assert fetcher.fetch(7001).edited_posts == 1
+    api.requests.clear()
+    same = fetcher.fetch(7001)
+    assert same.posts[0].content == "更新后的主帖" and not same.changed
+    assert api.requests == [(7001, 1)]
+
+
+def test_retry_note_belongs_to_current_fetch_only(artifacts_dir):
+    api = FlakyApi(build_three_page_api().pages, {2: 1})
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    assert "补抓成功" in fetcher.fetch(7001).retry_note
+    assert not fetcher.fetch(7001).retry_note
+
+
+def test_verified_tail_edit_survives_an_ordinary_cache_read(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[3]["Replies"][-1]["content"] = "修订正文"
+    verified = fetcher.fetch(7001, verify_cached=True)
+    assert verified.edited_posts == 1
+    api.requests.clear()
+    ordinary = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert api.requests == [(7001, 1)] and ordinary.posts[-1].content == "修订正文"
+    assert ordinary.edited_posts == 0 and not ordinary.changed
+
+
+def test_shrunk_thread_does_not_resurrect_deleted_pages(artifacts_dir):
+    api = build_three_page_api()
+    make_fetcher(api, artifacts_dir).fetch(7001)
+    api.pages[1].update(ReplyCount=2, PageCount=1)
+    for verify in (False, False, True):
+        result = make_fetcher(api, artifacts_dir).fetch(7001, verify_cached=verify)
+        assert [p.id for p in result.posts] == [7001, 101, 102]
+        assert ThreadCache.load(artifacts_dir, 7001).pages == 1
+    # 即使总页数和回复数恢复到原值，也不能拿删除前的页来填。
+    api.pages[1].update(ReplyCount=6, PageCount=3)
+    for page in (2, 3):
+        api.pages[page]["Replies"] = [make_reply(200 + 2 * page + i) for i in (0, 1)]
+    make_fetcher(api, artifacts_dir).fetch(7001, max_pages=1)
+    result = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert [p.id for p in result.posts] == [7001, 101, 102, 204, 205, 206, 207]
+
+
+def test_deletion_moves_replies_between_pages_even_when_page_count_is_unchanged(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    for page, ids in enumerate(((101, 103), (104, 105), (106,)), 1):
+        api.pages[page] = make_page(7001, page, [make_reply(i) for i in ids], reply_count=5, page_count=3)
+    fetcher.fetch(7001, max_pages=1)
+    assert [p.id for p in fetcher.fetch(7001).posts] == [7001, 101, 103, 104, 105, 106]
+
+
+def test_limited_fetch_reads_only_selected_pages_once(artifacts_dir, monkeypatch):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    read = []
+    load = ThreadCache.load_page
+
+    def track(cache, page):
+        read.append(page)
+        return load(cache, page)
+
+    monkeypatch.setattr(ThreadCache, "load_page", track)
+    fetcher.fetch(7001, max_pages=2)
+    assert read.count(2) == 1 and set(read) <= {1, 2}
+    api.requests.clear()
+    assert len(fetcher.fetch(7001).posts) == 7
+    assert api.requests == [(7001, 1)]
+
+
+@pytest.mark.parametrize("damage", [b"\xff", b'{"_normalized_page":1,"posts":42}', b'[]'])
+def test_corrupt_tail_is_refetched(artifacts_dir, damage):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    cache.page_path(3).write_bytes(damage)
+    api.requests.clear()
+    assert len(fetcher.fetch(7001).posts) == 7
+    assert api.requests == [(7001, 1), (7001, 3)]
+
+
+def test_old_tail_with_newer_saved_hash_is_repaired(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    tail = ThreadCache.load(artifacts_dir, 7001).page_path(3)
+    old = tail.read_bytes()
+    api.pages[3]["Replies"][-1]["content"] = "修订正文"
+    fetcher.fetch(7001, verify_cached=True)
+    tail.write_bytes(old)  # 旧版只更新了指纹，页文件还是原文。
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts[-1].content == "修订正文"
+    assert api.requests == [(7001, 1), (7001, 3)]
+
+
+def test_failed_optional_verification_preserves_cached_tail(artifacts_dir):
+    api = build_three_page_api()
+    make_fetcher(api, artifacts_dir).fetch(7001)
+    flaky = FlakyApi(api.pages, {3: 1})
+    result = make_fetcher(flaky, artifacts_dir).fetch(7001, verify_cached=True)
+    assert "校验失败" in result.reason and not result.failed_pages
+    assert not result.changed and result.posts[-1].id == 106
+
+
 def test_verify_cached_detects_edited_post(artifacts_dir):
     api = build_three_page_api()
     fetcher = CachedThreadFetcher(api, cache_dir=artifacts_dir)

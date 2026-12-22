@@ -33,6 +33,28 @@ def bog_client(monkeypatch):
     return client, calls
 
 
+def test_bog_refreshes_tail_when_reply_count_changes_within_one_page(artifacts_dir, monkeypatch):
+    count = 21
+    calls = []
+    client = XdaoClient(throttle=0, retries=0)
+
+    def request(url, **kwargs):
+        page = int(url.rsplit("/", 1)[1])
+        calls.append(page)
+        data = bog_page(page, count)
+        if count == 22 and page == 2:
+            data["info"]["reply"].append(dict(data["info"]["reply"][0], id=7001237, content="新回复"))
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(client, "_request", request)
+    fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir, retry_delay=0)
+    fetcher.fetch("12345678", site="bog")
+    calls.clear()
+    count = 22
+    result = fetcher.fetch("12345678", site="bog")
+    assert calls == [1, 2] and result.new_posts == 1 and result.posts[-1].content == "新回复"
+
+
 def test_disk_key_is_separate_from_numeric_id(artifacts_dir):
     x = ThreadCache.load(artifacts_dir, 12345678)
     b = ThreadCache.load(artifacts_dir, 12345678, site="bog")

@@ -991,19 +991,44 @@ def test_download_image_keeps_the_cache_clean_under_concurrency(tmp_path) -> Non
 # 等于悄悄放大了对站点的请求密度。这两条把「只放一个线程进等待区」钉住。
 
 
+def test_throttle_keeps_the_full_interval_across_coarse_clock_ticks(monkeypatch) -> None:
+    """两次调用相隔 1 毫秒却跨过一个 16 毫秒的系统时钟刻度。"""
+    from types import SimpleNamespace
+
+    client = _quiet_client()
+    client._throttle_interval = 0.020
+    current = 10.015
+
+    def advance(delay):
+        nonlocal current
+        current += delay
+
+    clock = SimpleNamespace(
+        monotonic=lambda: int(current * 1000) // 16 * 0.016,
+        perf_counter=lambda: current,
+        sleep=advance,
+    )
+    monkeypatch.setattr(client_module, "time", clock)
+    client._throttle()
+    advance(0.001)
+    client._throttle()
+    assert current == pytest.approx(10.035)
+
+
 def test_throttle_makes_concurrent_callers_wait_their_turn() -> None:
     """四个线程一起进来，实际总耗时仍要凑够三次间隔。"""
     interval = 0.02
     client = _quiet_client()
     client._throttle_interval = interval
 
-    started = time.monotonic()
+    started = time.perf_counter()
     threads = [threading.Thread(target=client._throttle) for _ in range(4)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=5.0)
-    elapsed = time.monotonic() - started
+    assert all(not thread.is_alive() for thread in threads)
+    elapsed = time.perf_counter() - started
 
     floor = interval * 3 * 0.9
     assert elapsed >= floor, f"四个线程只用了 {elapsed:.3f} 秒，节流被并发绕过了"

@@ -222,6 +222,18 @@ def check_once(
             fetch_options["site"] = target.site
         fetched = fetcher.fetch(target.url_or_id, **fetch_options)
         cancel.check(stop_event)
+        # 自动更新不能用缺页的副本覆盖成品。用户主动设置的页数上限不属于抓取失败。
+        missing = getattr(fetched, "failed_pages", None)
+        if missing:
+            shown = "、".join(str(page) for page in missing[:8])
+            detail = f"第 {shown} 页"
+            if len(missing) > 8:
+                detail += f"等共 {len(missing)} 页"
+            raise XdaoError(f"{detail}未抓取成功，本次未导出。下次检查时会重试。")
+        if getattr(fetched, "truncated", False) and (
+            not target.max_pages or fetched.meta.pages < target.max_pages
+        ):
+            raise XdaoError(f"只抓到第 {fetched.meta.pages} 页，未达到预期范围，本次未导出。请检查页数设置或稍后重试。")
         thread: ThreadData = ThreadData(
             thread_id=fetched.meta.thread_id,
             title=fetched.meta.title,

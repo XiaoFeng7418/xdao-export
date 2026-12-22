@@ -4,11 +4,10 @@
 
 - 每个串一个状态文件 ``<缓存目录>/threads/<串号>.json``，记录已抓到的页数、
   已知回复数、最后一页的指纹和各页帖子的简短指纹（用于发现被编辑的楼层）。
-- 抓取时先读缓存：页码在已知范围内就直接复用，只向服务器请求新增的页，
-  长串第二次导出几乎不再翻页。
-- 服务器上的回复数没有变化时，一次请求即可判定「无更新」，这是监控功能的基础；
-  若需要确认老楼层是否被编辑，可用 ``verify_cached=True`` 做指纹校验
-  （不额外增加请求，因为最终页本来就要重新抓一次）。
+- 用首页确定本次范围，只读取范围内的缓存。增量抓取时补新页和可能变化的旧尾页；
+  回复减少时楼层可能整体前移，重新抓取所需范围。
+- 回复数不变且缓存完整时通常只请求首页。开启 verify_cached 后会再请求串末页
+  校验编辑，不会越过用户设置的页数上限。
 """
 
 from __future__ import annotations
@@ -168,8 +167,9 @@ class ThreadCache:
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
     def contiguous_pages(self) -> int:
@@ -216,7 +216,7 @@ class ThreadCache:
         cache = cls(cache_dir=Path(cache_dir), thread_id=thread_id, site=site)
         try:
             data = json.loads(cache.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return cache
         if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
             return cache
@@ -492,6 +492,48 @@ class CachedThreadFetcher:
 
     # ---------- 抓取 ----------
 
+    def _read_cached_pages(
+        self, cache: ThreadCache, first: dict, requested_pages: int,
+    ) -> dict[int, dict]:
+        """只读请求范围内仍有效的页。失效的页交给普通补抓流程，保留原文件。"""
+        pages = self._adapter.page_count(first)
+        replies = self._adapter.reply_count(first)
+        if cache.pages > pages or cache.reply_count > replies:
+            # 删帖可能使后面的回复整体前移，即使本次只导首页也要作废旧的连续范围。
+            cache.pages = 0
+            return {}
+
+        cached = {}
+        for number in range(1, min(cache.pages, requested_pages) + 1):
+            check_cancel(self.stop)
+            raw = cache.load_page(number)
+            if raw is None:
+                break
+            try:
+                payload = self._adapter.normalize_page(self._client, raw, number)
+            except (XdaoError, TypeError, ValueError, KeyError):
+                break
+            posts = payload.get("posts")
+            if not isinstance(posts, list) or not posts:
+                break
+            if number > 1:
+                # 限页抓取或补抓失败后，串级计数可能已经更新，要看该页下载时的记录。
+                old_pages = self._adapter.page_count(payload)
+                if number == pages:
+                    if old_pages != pages or self._adapter.reply_count(payload) != replies:
+                        break
+                    # 旧版本校验到编辑后可能只保存了新指纹，没有回写正文。
+                    if (
+                        cache.last_page_count == number and cache.last_page_hash
+                        and cache.last_page_hash != ThreadCache.hash_payload(payload)
+                    ):
+                        break
+                elif len(posts) == 1 or (number == old_pages and len(posts) < len(first["posts"])):
+                    # 跨页增长：原本未满的尾页可能刚刚填满，满页则不重复下载。
+                    continue
+            cached[number] = payload
+        return cached
+
     def fetch(
         self,
         url_or_id: str,
@@ -511,6 +553,8 @@ class CachedThreadFetcher:
         原先的样子 —— 调用方要区分"用户填的上限"与"安全阀"，用户上限更小时
         就把更小的那个传进来，没填时照旧用默认值。
         """
+        self._retried_ok = 0
+        self._last_page_error = ""
         ref = resolve_thread_ref(url_or_id, site=site or self.site)
         thread_id = ref.thread_id if ref else None
         if thread_id is None:
@@ -532,17 +576,6 @@ class CachedThreadFetcher:
         cache = ThreadCache.load(self.cache_dir, thread_id, site=self._adapter.name) if self.use_cache else ThreadCache(
             cache_dir=self.cache_dir, thread_id=thread_id, site=self._adapter.name
         )
-        cached_pages: dict[int, dict] = {}
-        if self.use_cache:
-            for page in range(1, cache.pages + 1):
-                payload = cache.load_page(page)
-                if payload is None:
-                    break
-                try:
-                    cached_pages[page] = self._adapter.normalize_page(self._client, payload, page)
-                except (XdaoError, TypeError, ValueError, KeyError):
-                    break
-
         self._notify("正在获取第 1 页…")
         first = self._fetch_page(thread_id, 1)
         self._adapter.raise_for_error(first, thread_id)
@@ -554,41 +587,11 @@ class CachedThreadFetcher:
         # 当前批次之前的已知楼层：用于区分"新增楼层"与"被编辑的老楼层"。
         previous_ids = cache.known_post_ids()
 
-        # ---- 判定是否需要抓取 ----
-        cached_first = cached_pages.get(1)
-        # `cache.pages` 的语义是"从第 1 页起、中间不缺页的那一段有多长"
-        # （由 contiguous_pages() 维护，见 _assemble）。缓存能不能直接用，
-        # 要同时满足两件事：那段长度和缓存里的页数对得上（天然成立，防脏数据），
-        # 以及它已经盖到**这次要抓的范围**。后者才是关键：
-        #   * 盖满了、回复数也没变 → 一次请求都不用多花，直接用（默认行为）；
-        #   * 首页接口没报总页数（page_count == 1）→ 跟以前一样只刷新第 1 页；
-        #   * 只盖住前几页、串后面还有页（含"中间某页当时没抓下来、
-        #     后面几页却已落盘"那种）→ 必须去补，不能在这儿提前返回，
-        #     否则下一次导出会一直复用中间缺页的缓存（实测曾出现该问题）。
-        # 接口自称的总页数先被页数上限压一次：撞上上限时"够不够用"该按上限算，
-        # 不然缓存里已经盖满全串时会绕过上限、把整串都交出去。
-        requested_pages = page_count
-        if max_pages > 0:
-            requested_pages = min(page_count, max_pages)
-        # 早退这条路只管"一次请求都不多发"。判据有两层，缺一不可：
-        #   * `len(cached_pages) == cache.pages`：状态文件说的那段连续区间
-        #     真的都读出来了（页文件被删/坏了时对不上，就得去补，别复用缺口）；
-        #   * `cache.pages == requested_pages`：那段区间**正好**盖到这次要抓的
-        #     页数。上限把范围压小、而缓存里存着更多页（上次是另一条上限，
-        #     或者没填）时这条不成立，落下去走抓取流程 —— 那里按上限把缓存剪到
-        #     requested_pages 页再交出产物，既不多发请求，也不混进超出上限的内容。
-        cache_shortcut = (
-            bool(cached_pages)
-            and len(cached_pages) == cache.pages
-            and cache.pages == requested_pages
-        )
-        if (
-            self.use_cache
-            and cached_first is not None
-            and cache.reply_count == reply_count
-            and (cache_shortcut or page_count <= 1)
-        ):
-            if not verify_cached:
+        # 先限页再读缓存、建下载队列。未指定上限时仍然遵守安全阀。
+        requested_pages = min(page_count, max_pages if max_pages > 0 else SAFETY_MAX_PAGES)
+        cached_pages = self._read_cached_pages(cache, first, requested_pages) if self.use_cache else {}
+        if cached_pages and len(cached_pages) == requested_pages and cache.reply_count == reply_count:
+            if not verify_cached or requested_pages < page_count:
                 payloads = dict(cached_pages)
                 payloads[1] = first
                 return self._assemble(
@@ -636,6 +639,8 @@ class CachedThreadFetcher:
                         page_count=page_count,
                         requested_pages=requested_pages,
                     )
+                # 校验发现编辑后，正文和指纹必须一起更新，否则普通读取会退回旧内容。
+                cache.store_page(page_count, fresh_last)
                 cached_pages[page_count] = fresh_last
                 payloads = dict(cached_pages)
                 payloads[1] = first
@@ -684,23 +689,12 @@ class CachedThreadFetcher:
         if self.use_cache:
             cache.store_page(1, first)
 
-        # 抓取上界（页号，含）：requested_pages 已经含了页数上限这一层；
-        # 上限没填时保留原先那道安全阀，防止把畸形的超长串一次性拉实际。
-        # 页数上限与安全阀必须分开看：用户上限更小时以用户上限为准，
-        # 没填时才轮到安全阀 —— 两者混成一个数就分不出"是因为哪个停下的"。
-        # 队列本身只到 requested_pages，所以这里的 min 只在"没填上限"时起作用。
-        upper_bound = requested_pages
-        if max_pages <= 0:
-            upper_bound = min(upper_bound, SAFETY_MAX_PAGES)
-
         # 可选：先把后面几页并发下载好（只在 page_workers > 1 时做）。
         # 顺序不变 —— 解析、写缓存、判断"实际了"仍然在下面的循环里按页号
         # 从小到大做，所以产物与串行时逐字节一致（见 _prefetch_pages）。
         self._prefetched = {}
         if self.page_workers > 1:
-            self._prefetch_pages(
-                thread_id, [page for page in pages_to_fetch if page <= upper_bound]
-            )
+            self._prefetch_pages(thread_id, pages_to_fetch)
 
         # 抓不下来的页先记进"重试队列"，不再像以前那样当场 break 把后面
         # 所有页一起丢掉。原因：接口偶发超时/限流/返回空壳时，旧行为会静默
@@ -709,10 +703,6 @@ class CachedThreadFetcher:
         attempted = 0
         for page in pages_to_fetch:
             check_cancel(self.stop)
-            if page > upper_bound:
-                # 撞上页数上限：剩下的页一个都没抓。这里什么都不用记 ——
-                # 产物是否不完整由 `_assemble` 拿最后一页与要抓的页数比出来。
-                break
             attempted = page
             status = self._process_page(
                 thread_id, page, payloads, cache=cache, failed=failed
@@ -747,7 +737,7 @@ class CachedThreadFetcher:
             stop_at = max(missing) + len(failed)
             failed.update(
                 page
-                for page in range(1, min(page_count, stop_at) + 1)
+                for page in range(1, min(requested_pages, stop_at) + 1)
                 if page not in payloads
             )
             missing = sorted(failed)
@@ -879,9 +869,11 @@ class CachedThreadFetcher:
             failed.add(page)
             self._last_page_error = str(exc)
             return "fail"
-        if page > 1 and not parsed["posts"]:
-            # 空页：接口说这页什么都没有，当作实际。
-            return "end"
+        if page > 1 and len(parsed["posts"]) <= 1:
+            # 串末页可能只有主帖。若比首页声明的末页更早结束，不能缓存空壳，
+            # 也不能用它覆盖历史页，否则日后抓取可能永远漏掉这里的回复。
+            if not parsed["posts"] or page < self._adapter.page_count(payloads[1]):
+                return "end"
         payloads[page] = raw
         if self.use_cache:
             cache.store_page(page, raw)
@@ -957,42 +949,35 @@ class CachedThreadFetcher:
         （产物是否明确不完整）就出来了。
         """
         posts: list[Post] = []
-        seen: set[int] = set()
         title = ""
         po_hash = ""
         reply_count = 0
         last_page = max(payloads) if payloads else 1
 
-        previous_ids = set(previous_post_ids or ())
-        old_fingerprints = dict(cache.fingerprints)
+        previous_ids = previous_post_ids or set()
 
         # 只在解析一次的同时统计新增/被编辑的楼层。
         new_posts = 0
         edited_posts = 0
-        seen_ids: set[str] = set()
-        parsed_pages: dict[int, list[Post]] = {}
+        fingerprints: dict[str, str] = {}
 
         for page in sorted(payloads):
             payload = payloads[page]
             parsed = self._adapter.parse_thread_page(payload, page)
-            parsed_pages[page] = parsed["posts"]
             if page == 1:
                 title = parsed["title"]
                 po_hash = parsed["po_hash"] or ""
                 reply_count = self._adapter.reply_count(payload)
             for post in parsed["posts"]:
                 key = str(post.id)
-                if key in seen_ids:
-                    continue  # 主帖会在多页出现，只统计一次
-                seen_ids.add(key)
+                if key in fingerprints:
+                    continue  # 重复的主帖必须以新首页为准，旧中间页不能覆盖它的指纹。
+                fingerprints[key] = post_fingerprint(post)
                 if key in previous_ids:
-                    if old_fingerprints.get(key) != post_fingerprint(post):
+                    if cache.fingerprints.get(key) != fingerprints[key]:
                         edited_posts += 1
                 else:
                     new_posts += 1
-                if post.id in seen:
-                    continue
-                seen.add(post.id)
                 # 记录来源页，供缓存指纹使用。
                 post.page = page
                 posts.append(post)
@@ -1013,17 +998,18 @@ class CachedThreadFetcher:
 
         if self.use_cache:
             cache.reply_count = reply_count
-            # 只把"从第 1 页起连续存在"的页数记成已抓范围：某一页失败时它后面
-            # 的页可能已经落盘了，若直接记 max(page)，下一页抓取会误判成
-            # "缓存完整"而复用中间缺页的缓存（测试中曾出现：第 4 页失败后，
-            # 下一次导出直接复用了缺页的缓存，用户拿到的产物还是缺的）。
-            cache.pages = max(cache.pages, cache.contiguous_pages())
+            # 从实际装配的页推算连续范围，避免再读一遍全部页文件，尤其是限页导出时。
+            # 主动限页不缩短已知范围；缺页和写入失败则不能把旧文件当作本次的成果。
+            if cache.write_error:
+                cache.pages = 0
+            elif failed_pages:
+                cache.pages = min(failed_pages) - 1
+            else:
+                cache.pages = max(cache.pages, last_page)
             cache.last_page_hash = ThreadCache.hash_payload(payloads[last_page])
             cache.last_page_count = last_page
             cache.last_fetch_at = time.time()
-            for page in sorted(parsed_pages):
-                for post in parsed_pages[page]:
-                    cache.fingerprints[str(post.id)] = post_fingerprint(post)
+            cache.fingerprints.update(fingerprints)
             cache.save()
 
         if cache.fetch_error:
