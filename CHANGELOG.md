@@ -2,6 +2,12 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.4](docs/releases/RELEASE_NOTES_v0.25.4.md) · 降低多图导出内存占用，保护已有成品
+
+- HTML、EPUB 写盘和 PDF 源文档分批内嵌图片。上一份成品缺图，不再影响下一份下载和统计。
+- HTML、Markdown、TXT、EPUB 和 PDF 写完才替换旧文件，避免写入中断时丢失旧成品。
+- PDF 渲染失败且允许回退时，优先保留已经生成的 HTML，避免再次下载图片。
+
 ## [v0.25.3](docs/releases/RELEASE_NOTES_v0.25.3.md) · 修复批量导出和监控刷新时的图片目录
 
 - 选择“存到同名目录”时，分别导出的 HTML 和 Markdown 不再误用上一份成品的图片路径。合并导出仍共用一个图片目录。
