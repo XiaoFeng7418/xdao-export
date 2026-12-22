@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import datetime as _datetime
+from collections.abc import Callable
 from pathlib import Path
 
 from ..client import Post
@@ -20,6 +21,7 @@ from ._shared import (
     attachment_image_urls,
     iter_post_image_urls,
     markdown_image,
+    merged_prefixes,
     plain_text,
     render_inline_content,
 )
@@ -95,17 +97,13 @@ class MarkdownBuilder(Exporter):
         index: int,
         post: Post,
         thread: ThreadData,
-        reference_targets: dict[int, str] | None = None,
-        anchor_prefix: str = "",
+        reference_link: Callable[[int], str],
     ) -> str:
         """单楼渲染。"""
         is_po = thread.is_po_post(post)
         prefix = "[PO] " if is_po else ""
         cookie = post.user_hash or "未知"
         lines = [f"## {index}. {prefix}{cookie} · {post.now or ''} · No.{post.id}"]
-        if thread.site != "xdao":
-            anchor = f"{anchor_prefix}{post.id}" if anchor_prefix else f"p{post.id}"
-            lines.insert(0, f'<a id="{anchor}"></a>')
 
         notes = [f"饼干 `{cookie}`"]
         if post.admin:
@@ -127,16 +125,12 @@ class MarkdownBuilder(Exporter):
         elif self.image_mode == "folder":
             embedder = self._image_target
 
-        def reference_link(post_id: int) -> str:
-            if not reference_targets or post_id not in reference_targets:
-                return ""
-            return f"#{anchor_prefix or 'p'}{post_id}"
-
         body = render_inline_content(
             self._client, post.content,
             image_mode="embed" if embedder else self.image_mode,
             embedder=embedder,
-            reference_link=reference_link if thread.site != "xdao" else None,
+            reference_link=reference_link,
+            external_links=thread.site == "xdao",
         )
         if body:
             lines.append("")
@@ -159,11 +153,19 @@ class MarkdownBuilder(Exporter):
         *,
         anchor_prefix: str = "",
     ) -> str:
-        """Render a thread, optionally namespacing B-island anchors in a merge."""
+        """Render a thread with references scoped to the exported posts."""
         export_time = _datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         posts = thread.filter_posts(scope, include_hashes)
         self._preload_images(posts)
-        reference_targets = {post.id: post.id for post in posts}
+        prefix = anchor_prefix or "p"
+        targets = {post.id for post in posts}
+        linked: set[int] = set()
+
+        def reference_link(post_id: int) -> str:
+            if post_id not in targets:
+                return ""
+            linked.add(post_id)
+            return f"#{prefix}{post_id}"
 
         lines = [
             f"# {thread.title or '无标题'}",
@@ -176,12 +178,15 @@ class MarkdownBuilder(Exporter):
             "---",
             "",
         ]
+        # 先收集实际引用，再给目标楼层加锚点，普通 X 岛正文仍保持纯 Markdown。
+        blocks = []
         for index, post in enumerate(posts, start=1):
             self.check_cancel()
-            lines.append(
-                self._render_post(index, post, thread, reference_targets, anchor_prefix)
-            )
-            lines.append("")
+            blocks.append(self._render_post(index, post, thread, reference_link))
+        for post, block in zip(posts, blocks, strict=True):
+            if thread.site != "xdao" or post.id in linked:
+                lines.append(f'<a id="{prefix}{post.id}"></a>')
+            lines.extend((block, ""))
         return "\n".join(lines)
 
     def build(
@@ -215,9 +220,9 @@ class MarkdownBuilder(Exporter):
                     thread,
                     scope,
                     include_hashes,
-                    anchor_prefix=f"bog-{index}-" if thread.site == "bog" else "",
+                    anchor_prefix=prefix,
                 )
-                for index, thread in enumerate(threads, start=1)
+                for thread, prefix in zip(threads, merged_prefixes(threads), strict=True)
             ]
             self._images.report(embedded=self._embed_public)
             return "\n\n---\n\n".join(blocks)

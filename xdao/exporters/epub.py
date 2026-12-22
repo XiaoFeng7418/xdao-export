@@ -152,7 +152,7 @@ class EpubBuilder(Exporter):
             image_mode = "embed"
         posts = thread.filter_posts(scope, include_hashes)
         self._reference_targets = {
-            post.id: f"post-{index:04d}.xhtml#p{post.id}"
+            post.id: f"post-{index:04d}.xhtml#{self._anchor(thread, post, index)}"
             for index, post in enumerate(posts, start=1)
         }
         self.missing_images.clear()
@@ -224,14 +224,18 @@ class EpubBuilder(Exporter):
 
     # ---------- 正文 ----------
 
-    def _render_body(self, post: Post, image_mode: str, references: bool = False) -> str:
+    @staticmethod
+    def _anchor(thread: ThreadData, post: Post, index: int) -> str:
+        return f"p{post.id}" if thread.site != "xdao" else f"post-{index:04d}"
+
+    def _render_body(self, post: Post, image_mode: str, *, external_links: bool) -> str:
         """直接从原始正文生成 XHTML，避免把文字示例误识别为 Markdown 图片。"""
-        parts = inline_parts(post.content or "", links=not references)
+        parts = inline_parts(post.content or "", links=external_links)
         parts.extend(InlineImage(url) for url in attachment_image_urls(self._client, post))
         return render_xhtml_parts(
             parts,
             lambda src: self._image_src(resolve_image_url(self._client, src), image_mode),
-            reference_link=self._reference_targets.get if references else None,
+            reference_link=self._reference_targets.get,
         )
 
     def _render_post_xhtml(
@@ -257,8 +261,8 @@ class EpubBuilder(Exporter):
         meta.append(f'<span class="no">No.{post.id}</span>')
 
         # 正文与附件图都在这里渲染，正文为空时也会输出图片。
-        body = self._render_body(post, image_mode, references=thread.site != "xdao")
-        anchor = f"p{post.id}" if thread.site != "xdao" else f"post-{index:04d}"
+        body = self._render_body(post, image_mode, external_links=thread.site == "xdao")
+        anchor = self._anchor(thread, post, index)
 
         heading = f"第 {index} 楼"
         return (
