@@ -7,7 +7,7 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
-from ..export_report import ReportEntry, take_missing_images, write_report
+from ..export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
 from ..exporters import ThreadData, create_exporter
 from ..exporters._shared import plain_text
 from ..notifications import Notifier
@@ -91,6 +91,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     reports: list[ReportEntry] = []
     pending: list[ThreadData] = []
     errors = 0
+    reused = 0
     total = len(entries)
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
@@ -112,6 +113,9 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     pending.append(thread)
                 else:
                     path = exporter.save(thread, settings.scope, output, include_hashes=hashes)
+                    if getattr(exporter, "last_skipped", False):
+                        reused += 1
+                        continue
                     report.output = path.name
                     report.missing_images = take_missing_images(exporter)
                     task.log(f"已保存 · {path.name}", "ok")
@@ -126,12 +130,11 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             cancel.check(task.stop)
             task.update(message="正在写入合并文件")
             path = exporter.save_many(pending, settings.scope, output, include_hashes=hashes)
-            for report in reports:
-                report.output = path.name
-            missing = take_missing_images(exporter)
-            if missing:
-                reports.append(ReportEntry(label="合并文件", output=path.name, missing_images=missing))
-            task.log(f"合并完成 · {path.name}", "ok")
+            finish_merged_report(reports, exporter, path)
+            if getattr(exporter, "last_skipped", False):
+                reused = len(pending)
+            else:
+                task.log(f"合并完成 · {path.name}", "ok")
     finally:
         if fetcher.page_workers < settings.page_workers:
             task.update(workers=fetcher.page_workers)
@@ -142,7 +145,9 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(f"缺页或缺图清单 · {report_path.name}", "warn")
             except OSError as exc:
                 task.log(f"报告写入失败 · {exc}", "warn")
-    summary = f"成功 {total - errors} 个串，失败 {errors} 个"
+    summary = f"成功 {total - errors - reused} 个串，失败 {errors} 个"
+    if reused:
+        summary += f"，跳过已有成品 {reused} 个串"
     if any(item.has_problem for item in reports):
         summary += "，部分内容不完整"
     task.update(done=total, message=summary)

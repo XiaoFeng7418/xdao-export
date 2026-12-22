@@ -134,8 +134,6 @@ class EpubBuilder(Exporter):
         self.font_size = _font_size(options.get("font_size"))
         # url -> data URI。
         self._uri_cache: dict[str, str] = {}
-        # 没下到的图片地址（按出现顺序），build 结束时汇总成一句告诉用户。
-        self.missing_images: list[str] = []
 
     # ---------- 基础工具 ----------
 
@@ -182,6 +180,7 @@ class EpubBuilder(Exporter):
     ) -> Path:
         """在 output_dir 下按文件名模板（或推导结果）保存。"""
         # 先确认目录可写，避免抓了几分钟才在最后一步失败。
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         existing = self.existing_output(thread, output_dir)
         if existing is not None:

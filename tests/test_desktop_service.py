@@ -145,6 +145,48 @@ def test_merged_export_report_and_worker_fallback(desktop, monkeypatch):
     assert json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))['page_workers'] == 1
 
 
+def test_merged_images_are_not_counted_as_an_extra_thread(desktop, monkeypatch):
+    def partial(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.retry_note = '达到页数上限'
+        return item
+
+    class Exporter:
+        supports_merge = True
+
+        def save_many(self, pending, scope, output, **kwargs):
+            self.missing_images = ['https://cdn.example/a.jpg'] * 2
+            return output / 'merged.html'
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
+    monkeypatch.setattr(tasks, 'create_exporter', lambda *a, **k: Exporter())
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'html', 'merge_export': True})
+    assert '不完整' in join(desktop)['message']
+    report, = desktop.directory.glob('导出报告-*.txt')
+    text = report.read_text(encoding='utf-8')
+    assert '这次有 2 个串没能完整导出。' in text
+    assert '── 合并文件' in text and text.count('https://cdn.example/a.jpg') == 1
+
+
+@pytest.mark.parametrize('merge', [True, False])
+def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypatch, merge):
+    def partial(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.retry_note = '达到页数上限'
+        return item
+
+    opts = {'format_key': 'html', 'merge_export': merge, 'skip_existing': True}
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    result(desktop, 'export', text='1000\n1001', options=opts)
+    join(desktop)
+    assert len(list(desktop.directory.glob('*.html'))) == (1 if merge else 2)
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
+    result(desktop, 'export', text='1000\n1001', options=opts)
+    state = join(desktop)
+    assert '不完整' not in state['message'] and '跳过' in state['message']
+    assert not list(desktop.directory.glob('导出报告-*.txt'))
+
+
 def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
     def fail_first(fetcher, entry, **kwargs):
         if entry == '1000':

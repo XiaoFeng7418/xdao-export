@@ -3164,7 +3164,8 @@ def test_export_worker_reports_a_failed_merge(app: gui.App, monkeypatch: pytest.
     _fetcher, fake = _run_export(app, monkeypatch, [_FetchResult()], exporter=exporter, merge=True)
 
     assert len(fake.many) == 1 and len(fake.many[0]) == 1
-    logs, _done = _drained(app)
+    logs, done = _drained(app)
+    assert done[-1][:3] == (0, 1, ["https://www.nmbxd1.com/t/12345678"])
     text = "\n".join(logs)
     assert "已收进合并文件" in text
     assert "合并失败：目标文件被占用" in text
@@ -3179,7 +3180,30 @@ def test_export_worker_marks_a_cancelled_merge(app: gui.App, monkeypatch: pytest
 
     logs, done = _drained(app)
     assert "已取消：合并文件没有生成" in "\n".join(logs)
+    assert done[-1][:3] == (0, 1, [])
     assert done[-1][5] is True
+
+
+def test_cancel_during_fetch_does_not_save_a_partial_merge(app, monkeypatch):
+    from xdao.cancel import ExportCancelled
+
+    urls = ["https://www.nmbxd1.com/t/12345678", "https://www.nmbxd1.com/t/50577215"]
+    _, fake = _run_export(app, monkeypatch, [_FetchResult(retry_note="缺页"), ExportCancelled()],
+                          urls=urls, merge=True)
+    logs, done = _drained(app)
+    assert not fake.many and not any("缺页/缺图的清单" in line for line in logs)
+    assert done[-1][:3] == (0, 2, []) and done[-1][4:] == ([], True)
+
+
+def test_merge_io_error_keeps_retry_order_and_drops_unwritten_notes(app, monkeypatch):
+    urls = ["https://www.nmbxd1.com/t/12345678", "https://www.nmbxd1.com/t/50577215"]
+    exporter = _FakeExporter(many_error=OSError("磁盘满了"))
+    _run_export(app, monkeypatch, [_FetchResult(retry_note="缺页"), OSError("抓取失败")],
+                exporter=exporter, urls=urls, merge=True)
+    logs, done = _drained(app)
+    assert done[-1][:3] == (0, 2, urls) and done[-1][4:] == ([], False)
+    assert any("合并失败" in line and "磁盘满了" in line for line in logs)
+    assert not any("缺页/缺图的清单" in line for line in logs)
 
 
 def test_clear_log_empties_the_read_only_box(app: gui.App) -> None:

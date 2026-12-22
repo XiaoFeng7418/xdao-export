@@ -18,6 +18,7 @@ EPUB 直接写 zip，PDF 要交给浏览器渲染，还可能退而存 HTML。
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -85,6 +86,21 @@ class Exporter:
         self.skip_existing = bool(options.get("skip_existing"))
         #: 这一趟是否「跳过」而不是真导出（调用方据此计数/写日志）
         self.last_skipped = False
+        self.missing_images: list[str] = []
+
+    def _reset_save_state(self) -> None:
+        """同一实例服务整批任务。即使本次跳过 build，也要重置上份结果。"""
+        self.last_skipped = False
+        self.missing_images.clear()
+
+    def _should_skip(self, path: Path) -> bool:
+        if not self.skip_existing:
+            return False
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
     # ---------- 基础工具 ----------
 
@@ -101,16 +117,13 @@ class Exporter:
         if not self.skip_existing:
             return None
         path = self.target_path(thread, output_dir)
-        try:
-            if path.exists() and path.stat().st_size > 0:
-                return path
-        except OSError:
-            return None
-        return None
+        return path if self._should_skip(path) else None
 
     def reuse_existing(self, path: Path) -> Path:
         """把「跳过」这件事记在对象上并提示一句，然后返回原路径。"""
         self.last_skipped = True
+        # PDF 打印失败后可能复用同名 HTML，渲染阶段的缺图不属于旧成品。
+        self.missing_images.clear()
         self._notify(f"已存在，跳过：{path.name}")
         return path
 
@@ -179,6 +192,7 @@ class Exporter:
 
         目录先探一次是因为抓一个长串可能要几分钟，写不进去的话那一趟就白跑了。
         """
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         existing = self.existing_output(thread, output_dir)
         if existing is not None:
@@ -204,9 +218,10 @@ class Exporter:
         与 :meth:`save` 同一套骨架：先探目录、再定路径、生成内容、最后才落盘。
         只有 ``supports_merge`` 为真的导出器才会被调用到这里。
         """
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self.merged_path(threads, output_dir)
-        if self.skip_existing and path.exists() and path.stat().st_size > 0:
+        if self._should_skip(path):
             return self.reuse_existing(path)
         if self.save_message:
             self._notify(self.save_message)

@@ -760,7 +760,7 @@ def run_cli(args: argparse.Namespace) -> int:
     """命令行导出 / 监控。返回进程退出码。"""
     from xdao.cache import CachedThreadFetcher, filter_until_thread_id
     from xdao.client import XdaoClient, XdaoError
-    from xdao.export_report import ReportEntry, take_missing_images, write_report
+    from xdao.export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
     from xdao.exporters import EXPORTERS, ThreadData, choose_writable_dir, create_exporter
     from xdao.human import duration as human_duration
     from xdao.settings import AppSettings
@@ -1015,6 +1015,14 @@ def run_cli(args: argparse.Namespace) -> int:
         ("合并导出：开启（所有串写进同一份文件）" if merge_export else "合并导出：关闭"),
         "",
     ]
+
+    def size_hint(path: Path) -> str:
+        # 写盘已经成功，文件大小读不到也不能把成功项再记成失败。
+        try:
+            return f"（{path.stat().st_size / 1024 / 1024:.1f} MB）"
+        except OSError:
+            return ""
+
     merged_threads: list[ThreadData] = []
     report_entries: list[ReportEntry] = []
     started = time.time()
@@ -1054,49 +1062,37 @@ def run_cli(args: argparse.Namespace) -> int:
                 # 否则会以为下次能续上。
                 print(f"    提示：{result.cache_warning}", file=sys.stderr)
                 log_lines.append(f"    提示：{result.cache_warning}")
+            report = ReportEntry(
+                label=str(thread.thread_id), title=thread.title, posts=len(thread.posts),
+                note=getattr(result, "retry_note", "") or "",
+            )
             if merge_export:
                 merged_threads.append(thread)
-                report_entries.append(
-                    ReportEntry(
-                        label=str(thread.thread_id),
-                        title=thread.title,
-                        output="",
-                        posts=len(thread.posts),
-                        note=getattr(result, "retry_note", ""),
-                        missing_images=take_missing_images(exporter),
-                    )
-                )
-                succeeded += 1
-                print("    已收进合并文件（全部抓完后统一生成）")
-                log_lines.append("    已收进合并文件")
+                report_entries.append(report)
+                print("    已加入合并队列（全部抓完后统一生成）")
+                log_lines.append("    已加入合并队列")
                 continue
             path = exporter.save(thread, scope, output_dir, include_hashes=hashes)
-            report_entries.append(
-                ReportEntry(
-                    label=str(thread.thread_id),
-                    title=thread.title,
-                    output=path.name,
-                    posts=len(thread.posts),
-                    note=getattr(result, "retry_note", ""),
-                    missing_images=take_missing_images(exporter),
-                )
-            )
+            skipped = getattr(exporter, "last_skipped", False)
+            if not skipped:
+                report.output = path.name
+                report.missing_images = take_missing_images(exporter)
+                report_entries.append(report)
             succeeded += 1
-            size = f"（{path.stat().st_size / 1024 / 1024:.1f} MB）" if path.exists() else ""
-            print(f"    完成：{path}{size}")
-            log_lines.append(f"    完成：{path}{size}")
+            action = "跳过已有成品" if skipped else "完成"
+            message = f"    {action}：{path}{size_hint(path)}"
+            print(message)
+            log_lines.append(message)
             # 例如 PDF 渲染失败改存了 HTML —— 必须在日志里留下原因
             note = getattr(exporter, "fallback_note", "")
             if note:
                 print(f"    说明：{note}")
                 log_lines.append(f"    说明：{note}")
-        except XdaoError as exc:
-            failed.append(raw)
-            print(f"    失败：{exc}", file=sys.stderr)
-            log_lines.append(f"    失败：{exc}")
         except Exception as exc:
             failed.append(raw)
-            detail = f"{type(exc).__name__}: {exc}"
+            # 写到一半失败，不能把缺图留给下一个可能跳过写盘的串。
+            take_missing_images(exporter)
+            detail = str(exc) if isinstance(exc, XdaoError) else f"{type(exc).__name__}: {exc}"
             print(f"    失败：{detail}", file=sys.stderr)
             log_lines.append(f"    失败：{detail}")
 
@@ -1105,23 +1101,24 @@ def run_cli(args: argparse.Namespace) -> int:
             merged_path = exporter.save_many(
                 merged_threads, scope, output_dir, include_hashes=hashes
             )
-            size = (
-                f"（{merged_path.stat().st_size / 1024 / 1024:.1f} MB）"
-                if merged_path.exists()
-                else ""
-            )
-            print(f"    合并完成：{merged_path}{size}")
-            log_lines.append(f"    合并完成：{merged_path}{size}")
-            for entry in report_entries:
-                entry.output = merged_path.name
+        except Exception as exc:
+            # 只有一个成品。若它写入失败，所有输入（含先前抓取失败的）都要重试。
+            failed = list(export_urls)
+            report_entries.clear()
+            detail = str(exc) if isinstance(exc, XdaoError) else f"{type(exc).__name__}: {exc}"
+            print(f"    合并失败：{detail}", file=sys.stderr)
+            log_lines.append(f"    合并失败：{detail}")
+        else:
+            succeeded = len(merged_threads)
+            finish_merged_report(report_entries, exporter, merged_path)
+            action = "跳过已有成品" if getattr(exporter, "last_skipped", False) else "合并完成"
+            message = f"    {action}：{merged_path}{size_hint(merged_path)}"
+            print(message)
+            log_lines.append(message)
             note = getattr(exporter, "fallback_note", "")
             if note:
                 print(f"    说明：{note}")
                 log_lines.append(f"    说明：{note}")
-        except XdaoError as exc:
-            failed.extend(merged_threads and [getattr(t, "thread_id", "") for t in merged_threads])
-            print(f"    合并失败：{exc}", file=sys.stderr)
-            log_lines.append(f"    合并失败：{exc}")
 
     # 有缺页或缺图就落一份清单：命令行跑完窗口一关，缺了什么就再也查不到了。
     try:
@@ -1146,15 +1143,17 @@ def run_cli(args: argparse.Namespace) -> int:
     log_lines.append(summary)
     if failed:
         print(f"失败 {len(failed)} 个：" + "、".join(failed), file=sys.stderr)
-        print("（以上失败原因已写入导出目录下的 xdao-export.log）", file=sys.stderr)
         log_lines.append("失败清单：" + "、".join(failed))
 
     try:
         (output_dir / "xdao-export.log").write_text(
             "\n".join(log_lines) + "\n", encoding="utf-8"
         )
-    except OSError:
-        pass  # 写日志失败不影响导出结果
+    except OSError as exc:
+        print(f"    日志 xdao-export.log 没能写入：{exc}", file=sys.stderr)
+    else:
+        if failed:
+            print("（以上失败原因已写入导出目录下的 xdao-export.log）", file=sys.stderr)
 
     if failed:
         return 1
