@@ -128,6 +128,8 @@ python main.py --watch-import watch-list.json --watch-import-replace
 
 单轮检查也可中途停止。桌面版从主窗口取消，经典版在监控窗口点「停止监控」。正在进行的请求可能需要一点时间才能返回。请等任务结束后再开始下一次导出或检查，避免同时写入同一份缓存和成品。已经完成的串不会回滚。
 
+如果补抓后仍然缺页，或在预期范围之前异常结束，监控会报错并保留旧文件，不发送更新通知。下次检查会再次尝试。主动设置「最多页数」并抓满指定范围不算失败。
+
 列表文件保存监控规则，不包含上次检查进度。默认导入与现有列表合并，只有明确使用 `--watch-import-replace` 才替换。定期备份列表即可在换机后恢复设置。
 
 ## 其余 CLI 参数速查
@@ -152,7 +154,7 @@ python main.py --watch-import watch-list.json --watch-import-replace
 | `--image-mode` | `embed` / `url` / `drop` / `folder`，适用格式见上表 |
 | `--no-cache` / `--cache-dir` | 完整重抓 / 指定缓存目录 |
 | `--cookie` | 本次登录 userhash，覆盖本机保存值 |
-| `--verify` | 校验已缓存楼层是否编辑，每轮额外请求 |
+| `--verify` | 未限掉串末页时，额外校验缓存末页是否有编辑 |
 | `--watch` / `--interval` | 持续监控 / 检查间隔秒数（默认 300，最小 15） |
 | `--no-notify` | 监控时不弹桌面通知 |
 | `--watch-export` / `--watch-import` | 导出 / 合并导入监控列表 |
@@ -166,6 +168,7 @@ python main.py --watch-import watch-list.json --watch-import-replace
 
 - Windows 配置文件：`%APPDATA%\xdao-export\config.json`，包含登录饼干、导出偏好和监控列表；没有 `APPDATA` 时使用 `~/.xdao-export/`。饼干未加密，不应共享这份文件。
 - 默认缓存在导出目录下的 `.cache/`，可在设置或 `--cache-dir` 指定。`threads/` 保存抓取状态，`pages/` 保存页面，`images/` 保存图片，`watch/` 保存监控进度。
+- 同页新增回复时会更新末页；跨页增长时会补齐未满的旧末页。回复数减少可能造成楼层跨页移动，因此会重新抓取所需范围。若需核对中间页的编辑，请关闭本地缓存完整重抓。
 - 页面和图片缓存用于断点续传与增量更新；清空缓存不会删除已经导出的成品，下次需要重新下载。
 - 缓存目录不可写时会尝试本机备用目录并记日志；也可用 `--no-cache` 关闭。
 - 手动指定的导出目录不可写时，先修正该目录或换到允许写入的位置。不要把「能读目录」当作「当前程序能写目录」。

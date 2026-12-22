@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.9](docs/releases/RELEASE_NOTES_v0.25.9.md) · 补齐增量导出漏掉的回复，监控缺页时保留原文件
+
+- 修复同页新增、跨页增长和删帖缩页时的缓存复用，限页导出不再重读全部页文件。
+- 末页校验同步保存编辑后的正文，避免重复报告主帖编辑。监控未抓全时保留旧文件，下次重试。
+
 ## [v0.25.8](docs/releases/RELEASE_NOTES_v0.25.8.md) · 让停止监控对当前串生效，修复经典版单轮检查
 
 - 持续监控和单轮检查都能中途停止当前串，取消不记为失败。
