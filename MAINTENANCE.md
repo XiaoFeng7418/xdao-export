@@ -1248,9 +1248,11 @@ epo_check.py 早在
   - 需求：一次贴几十个串、跑到一半断了，重跑会把前面的全做一遍（长串一份要几分钟）。
   - 开关：`AppSettings.skip_existing`（默认 False；`_as_bool` 宽容解析，手改配置写
     `"1"` / `"开"` 也认）、界面「设置 → ③ 导出」勾选框、命令行 `--skip-existing`。
-  - 底座：`Exporter.skip_existing` / `last_skipped`，模板方法 `save()` 先调
-    `existing_output()`（文件存在且 `st_size > 0` 才算），命中就 `reuse_existing()`
-    返回原路径并提示「已存在，跳过」；PDF / EPUB 各自的 `save()` 覆盖里同样先查。
+  - 底座：`Exporter.skip_existing` / `last_skipped`。五种格式的 `save()` 都先用
+    `_save_path()` 定下实际目标，再用 `_should_skip()` 检查是否为非空普通文件。命中就
+    `reuse_existing()` 返回原路径并提示「已存在，跳过」。批量任务每批创建一个导出器，
+    `batch=True` 时按目录和安全化后的文件名记录站点与串号。查询 `target_path()` 不占名；
+    实际保存时即便跳过或写入失败也保留本批的名字。合并文件和监控不使用这张表。
     `create_exporter(..., skip_existing=None)` 走 `options` 传给构造器。
   - 只影响手动 / 命令行导出；监控每轮本来就该导出新回复，不接这个开关。
   - 用例：3（settings 开关与宽容解析）+ 5（导出器跳过 / 空文件重做 / 三格式 / 传参）

@@ -17,11 +17,11 @@
 
 Windows desktop workspace with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-The project is stable and maintained as needed. The [v0.25.10 Windows release](docs/releases/RELEASE_NOTES_v0.25.10.md) opens the WebView2 workspace by default and falls back to the classic interface if the system runtime is unavailable. The desktop UI is in Chinese.
+The project is stable and maintained as needed. The [v0.25.11 Windows release](docs/releases/RELEASE_NOTES_v0.25.11.md) opens the WebView2 workspace by default and falls back to the classic interface if the system runtime is unavailable. The desktop UI is in Chinese.
 
 ## Your first export in three steps
 
-1. **Download and unzip.** Get `xdao-export-v0.25.10-win64.zip` and `xdao-export-v0.25.10-win64.zip.sha256` from the official **v0.25.10** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
+1. **Download and unzip.** Get `xdao-export-v0.25.11-win64.zip` and `xdao-export-v0.25.11-win64.zip.sha256` from the official **v0.25.11** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
 2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. X island guests can read the first 100 pages. For longer threads, switch to classic mode from “设置” and sign in via “登录 / 设置饼干”.
 3. **Choose a format and destination.** Click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` to export.
 
@@ -33,8 +33,8 @@ The portable build is unsigned. Check its source before opening it. Login cookie
 Put the zip and checksum file in the same folder, then run in PowerShell:
 
 ```powershell
-Get-FileHash .\xdao-export-v0.25.10-win64.zip -Algorithm SHA256
-Get-Content .\xdao-export-v0.25.10-win64.zip.sha256
+Get-FileHash .\xdao-export-v0.25.11-win64.zip -Algorithm SHA256
+Get-Content .\xdao-export-v0.25.11-win64.zip.sha256
 ```
 
 The SHA256 values should match. This verifies the downloaded bytes against the published checksum; it does not replace checking the download source or protect against both release assets being replaced together.
@@ -59,7 +59,7 @@ Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox 
 | Read offline | HTML with embedded images or an image folder | Follow quotes to included posts in the same thread. See author IDs and original-poster markers, switch themes or open images in a lightbox |
 | Read on an e-reader or print | EPUB or PDF | One EPUB per thread. PDF requires a local Chromium browser. The HTML fallback respects the option to skip existing files |
 | Organize an archive | Markdown or TXT, with author and range filters | Customize filenames. Merge threads in HTML, PDF, Markdown or TXT |
-| Resume a batch | Cached pages and images, incremental updates | Retry failed items or skip existing exports |
+| Resume a batch | Cached pages and images, incremental updates | Retry failed items or skip existing exports. Threads with matching names get separate files within a batch |
 | Follow a thread | Scheduled checks, automatic exports and desktop notifications | Import or export watch lists. The default interval is five minutes |
 
 [Formats and images (中文)](docs/USAGE.md#格式与图片模式) · [Privacy](docs/PRIVACY.md) · [Documentation](docs/README.md)
