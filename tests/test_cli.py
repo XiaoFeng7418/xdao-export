@@ -660,6 +660,29 @@ def test_pdf_settings_are_not_logged_for_other_formats(out_dir, monkeypatch, cap
     assert "PDF 设置" not in capsys.readouterr().out
 
 
+def test_watch_waits_after_the_verbose_first_round(out_dir, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from xdao import watcher
+
+    patch_offline(monkeypatch)
+    events = []
+
+    def fake_check(client, target, out, **kwargs):
+        events.append(target.label)
+        return watcher.WatchResult(target, error="本次检查失败")
+
+    def stop(seconds):
+        events.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(watcher, "check_once", fake_check)
+    monkeypatch.setattr(watcher, "time", SimpleNamespace(sleep=stop))
+    assert main(["5009", "--watch", "--interval", "42", "--no-notify", "-o", str(out_dir)]) == 0
+    assert events == ["5009", 42]
+    assert capsys.readouterr().out.count("本次检查失败") == 1
+
+
 def test_watch_mode_hands_pdf_options_to_every_check(out_dir, monkeypatch):
     """串监控也要用上 PDF 纸张/边距 —— 仅覆盖手动导出路径是看不出来的漏洞。"""
     import xdao.watcher as watcher_module

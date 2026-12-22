@@ -151,8 +151,7 @@ class WatchController:
             if getattr(item, "error", ""):
                 self.log(f"监控 No.{target.label}：出错 {item.error}")
             elif getattr(item, "exported", None):
-                label = "首次导出" if item.first_run else f"新增 {item.new_posts} 楼"
-                self.log(f"监控 No.{target.label}：{label} → {item.exported.name}")
+                self.log(f"监控 No.{target.label}：{item.update_label} → {item.exported.name}")
             else:
                 self.log(f"监控 No.{target.label}：{item.reason or '无更新'}")
             if gui.notify_result(self._watch_notifier, item):

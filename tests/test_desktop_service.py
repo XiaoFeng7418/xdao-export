@@ -265,6 +265,20 @@ def test_pickers_use_native_choices_and_preserve_folder(desktop):
     assert opened == [str(path.parent.resolve())]
 
 
+def test_watch_two_manual_checks_do_not_rewrite_the_same_file(desktop, monkeypatch):
+    from tests.test_cache import build_three_page_api
+
+    api = build_three_page_api()
+    monkeypatch.setattr(tasks, 'make_client', lambda settings: api)
+    desktop.settings.cache_dir = str(desktop.directory / 'cache')
+    result(desktop, 'add', text='7001', options={'format_key': 'txt'})
+    for expected in ('已导出', '无更新'):
+        result(desktop, 'once', options={'notify': False})
+        state = join(desktop)
+        assert state['done'] == 1 and expected in str(state['events']), state
+    assert len(api.requests) == 4 and api.requests[-1] == (7001, 1)
+
+
 def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
     path = desktop.directory / 'watch.json'
     desktop.choose = lambda action: path

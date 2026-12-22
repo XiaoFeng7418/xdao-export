@@ -18,10 +18,11 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import cancel
+from . import cancel, watch_output
 from .cache import CachedThreadFetcher, default_cache_dir, parse_thread_id  # noqa: F401
 from .client import XdaoClient, XdaoError
 from .exporters import EXPORTERS, ThreadData, create_exporter
+from .exporters.base import staged_output
 from .notifications import Notifier, message_for
 from .sites import resolve_thread_ref
 
@@ -54,6 +55,9 @@ class WatchTarget:
     thread_id: int | None = None
     #: Optional site override; append it to retain all legacy positional arguments.
     site: str = "auto"
+
+    # 记录文件暂时写不进去时，连续监控在本进程内仍能复用成功结果。
+    _unsaved: tuple[Path, dict] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.site = str(self.site or "auto").lower()
@@ -127,6 +131,16 @@ class WatchResult:
     error: str = ""
 
     @property
+    def update_label(self) -> str:
+        if self.first_run:
+            return "首次导出"
+        if self.new_posts:
+            return f"新增 {self.new_posts} 楼"
+        if self.edited_posts:
+            return f"修改 {self.edited_posts} 楼"
+        return "重新生成"
+
+    @property
     def ok(self) -> bool:
         return not self.error
 
@@ -150,33 +164,32 @@ def _export_state_path(cache_dir: Path, target: WatchTarget) -> Path:
 
 def load_export_state(cache_dir: Path, target: WatchTarget) -> dict:
     """读取这个监控条目上次导出时的状态。"""
+    path = _export_state_path(cache_dir, target)
+    if target._unsaved and target._unsaved[0] == path:
+        return target._unsaved[1]
     try:
-        data = json.loads(_export_state_path(cache_dir, target).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
-def save_export_state(cache_dir: Path, target: WatchTarget, posts: int, exports: int) -> None:
+def save_export_state(
+    cache_dir: Path, target: WatchTarget, posts: int, exports: int, *, receipt: dict | None = None,
+) -> None:
     path = _export_state_path(cache_dir, target)
+    record = target.to_dict()
+    record.update(thread_id=target.thread_id, posts=posts, exports=exports,
+                  exported_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    if receipt is not None:
+        record["receipt"] = receipt
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 配置那几项走 to_dict()（与配置文件同一个形态），再补上跑出来的计数。
-        record = dict(target.to_dict())
-        record.update(
-            {
-                "thread_id": target.thread_id,
-                "posts": posts,
-                "exports": exports,
-                "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-        )
-        path.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with staged_output(path) as part:
+            part.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        target._unsaved = None
     except OSError:
-        pass  # 记录写入失败不影响本次导出
+        target._unsaved = (path, record)
 
 
 def check_once(
@@ -242,8 +255,6 @@ def check_once(
             site=getattr(fetched.meta, "site", "xdao"),
         )
         result.total_posts = len(thread.posts)
-        result.new_posts = fetched.new_posts
-        result.edited_posts = fetched.edited_posts
         result.reason = fetched.reason
 
         scope_posts = thread.filter_posts(target.scope, target.include_hashes)
@@ -255,25 +266,33 @@ def check_once(
             target.state = "无内容"
             return result
 
-        # 是否要重新导出，由这个监控条目自己的记录决定：
-        # 抓取层报"无变化"不代表这份文件已经生成过（例如同一个串同时按
-        # HTML 与 TXT 监控，第二次抓取会命中缓存，但 txt 文件还没写过）。
         state = load_export_state(cache_dir, target)
-        last_posts = int(state.get("posts") or 0)
-        target.exports = int(state.get("exports") or target.exports or 0)
-        needs_export = (
-            last_posts != len(thread.posts)
-            or fetched.changed
-            or not target.last_export_path
+        exports = state.get("exports")
+        if type(exports) is int and exports >= 0:
+            target.exports = exports
+        previous = state.get("receipt")
+        if not isinstance(previous, dict):
+            previous = {}
+        receipt = watch_output.snapshot(thread, scope_posts, target.format_key, font_size, pdf_options, stop_event)
+        updated, result.new_posts, result.edited_posts = watch_output.changes(previous, receipt)
+        expected, template, slot, owned = watch_output.choose_output(
+            thread, Path(output_dir), target.format_key, previous,
         )
-
-        if not needs_export:
+        if not updated and owned:
+            target.last_export_path = str(expected)
             target.last_check = time.time()
             target.last_error = ""
             target.state = f"无更新（{result.total_posts} 楼）"
+            result.reason = target.state
             return result
 
         cancel.check(stop_event)
+        options = {}
+        if template:
+            options["filename_template"] = template
+        if target.format_key == "pdf" and expected.with_suffix(".html").exists():
+            # 浏览器失败时也不能改写另一个任务的 HTML。
+            options["fallback_html"] = False
         exporter = create_exporter(
             target.format_key,
             client,
@@ -283,6 +302,7 @@ def check_once(
             browser_path=browser_path,
             pdf_options=pdf_options,
             font_size=font_size,
+            **options,
         )
         path = exporter.save(
             thread,
@@ -290,19 +310,20 @@ def check_once(
             Path(output_dir),
             include_hashes=target.include_hashes,
         )
+        if target.format_key == "pdf" and path.suffix.lower() != ".pdf":
+            raise XdaoError(f"PDF 渲染失败，已改存 {path.name}。下次检查将重试 PDF。")
+        receipt.update(slot=slot, file=watch_output.file_stamp(path))
         result.exported = path
         result.changed = True
-        result.first_run = last_posts == 0
+        result.first_run = not previous and not state.get("posts")
         target.exports += 1
         target.last_export_path = str(path)
-        save_export_state(cache_dir, target, len(thread.posts), target.exports)
+        save_export_state(cache_dir, target, len(thread.posts), target.exports, receipt=receipt)
         target.last_check = time.time()
         target.last_error = ""
-        target.state = (
-            f"已导出 {len(scope_posts)} 楼"
-            if result.first_run
-            else f"新增 {result.new_posts} 楼，已导出 {len(scope_posts)} 楼"
-        )
+        target.state = f"已导出 {len(scope_posts)} 楼"
+        if not result.first_run:
+            target.state = f"{result.update_label}，{target.state}"
         return result
     except cancel.ExportCancelled:
         raise
@@ -330,10 +351,12 @@ def watch_forever(
     pdf_options=None,
     font_size: int | None = None,
     page_workers: int | None = None,
+    *,
+    wait_first: bool = False,
 ) -> None:
     """后台循环：每 interval 秒检查一轮，直到 stop_event 被设置。
 
-    每轮的顺序是「先检查、后等待」，所以启动后马上就会出一次结果。
+    默认立即检查；CLI 已经单独跑过首轮时传 wait_first=True，避免启动时连查两次。
     ``notifier`` 不为空时，检查出更新的串会同时弹一条桌面通知
     （节流由 :class:`~xdao.notifications.Notifier` 负责）。
     ``browser_path`` / ``pdf_options`` / ``font_size`` / ``page_workers`` 与
@@ -341,6 +364,12 @@ def watch_forever(
     """
     interval = max(15.0, float(interval or 60))
     while not (stop_event and stop_event.is_set()):
+        if wait_first:
+            if stop_event is None:
+                time.sleep(interval)
+            elif stop_event.wait(interval):
+                return
+        wait_first = True
         for target in list(targets):
             if stop_event and stop_event.is_set():
                 return
@@ -358,12 +387,6 @@ def watch_forever(
                 except Exception:
                     pass  # 回调异常不该终止监控
             notify_result(notifier, result)
-        # 用 wait 而不是 sleep，这样停止指令能立刻生效。
-        if stop_event:
-            if stop_event.wait(interval):
-                return
-        else:
-            time.sleep(interval)
 
 
 def notify_result(notifier: "Notifier | None", result: WatchResult) -> bool:
@@ -374,7 +397,7 @@ def notify_result(notifier: "Notifier | None", result: WatchResult) -> bool:
     """
     if notifier is None or not result.ok or not result.changed:
         return False
-    if result.first_run and result.new_posts <= 0:
+    if result.first_run or result.new_posts <= 0:
         return False
     title = "串有更新，已自动导出" if result.exported else "串有更新"
     body = message_for(result.target.label, result.new_posts, result.total_posts, result.exported)
