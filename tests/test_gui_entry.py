@@ -3450,6 +3450,25 @@ def test_watch_dialog_check_now_refuses_an_empty_list(
     assert calls and "先添加" in calls[0][1]
 
 
+def test_watch_dialog_tracks_single_check_shutdown(dialog_root, artifacts_dir, monkeypatch):
+    app = _watch_loop_app(artifacts_dir, _two_watch_targets())
+    dialog = _open_watch(dialog_root, app)
+    monkeypatch.setattr(app, "check_watch_once", lambda: setattr(app, "_watching", True))
+    try:
+        dialog._check_now()
+        assert dialog.toggle_button.cget("text") == "停止监控"
+        app._watching = False
+        app._watch_stopping = True
+        dialog._poll()
+        assert dialog.toggle_button.instate(["disabled"])
+        app._watch_stopping = False
+        dialog._poll()
+        assert dialog.toggle_button.instate(["!disabled"])
+        assert dialog.toggle_button.cget("text") == "开始监控"
+    finally:
+        _close(dialog)
+
+
 def test_watch_dialog_check_now_triggers_one_round(dialog_root, artifacts_dir) -> None:
     app = _watch_loop_app(artifacts_dir, _two_watch_targets())
     dialog = _open_watch(dialog_root, app)

@@ -1577,6 +1577,110 @@ def _drain_watch(app: gui.App, rounds: int = 40) -> None:
         time.sleep(0.05)
 
 
+@pytest.mark.parametrize("once", [False, True])
+def test_watch_holds_busy_until_worker_acknowledges_stop(app, monkeypatch, tmp_path, once):
+    app.watch_targets = [gui.WatchTarget("50000001")]
+    app.output_var.set(str(tmp_path))
+    app.notify_var.set(False)
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    stops = []
+
+    def blocked(*args, **kwargs):
+        from xdao.watcher import WatchResult
+
+        stops.append(kwargs.get("stop_event"))
+        started.set()
+        release.wait(5)
+        finished.set()
+        return WatchResult(target=app.watch_targets[0], reason="一轮结果")
+
+    monkeypatch.setattr(gui, "check_once" if once else "watch_forever", blocked)
+    try:
+        app.check_watch_once() if once else app.start_watching(30)
+        assert started.wait(3)
+        assert app.is_busy()
+        app.stop_watching()
+        assert stops[0].is_set()
+        assert app.is_busy() and not app._watching
+    finally:
+        release.set()
+        assert finished.wait(3)
+    for _ in range(40):
+        app._poll_watch()
+        if not app.is_busy():
+            break
+        time.sleep(0.02)
+    assert not app.is_busy() and app._watch_stop is None
+
+
+def test_single_watch_check_polls_until_the_delayed_result_arrives(app, monkeypatch, tmp_path):
+    from xdao.watcher import WatchResult
+
+    app.watch_targets = [gui.WatchTarget("50000001")]
+    app.output_var.set(str(tmp_path))
+    scheduled, workers = [], []
+
+    class Deferred:
+        def __init__(self, target, daemon):
+            self.worker = target
+
+        def start(self):
+            workers.append(self.worker)
+
+    monkeypatch.setattr(gui.threading, "Thread", Deferred)
+    monkeypatch.setattr(app.root, "after", lambda delay, fn, *args: scheduled.append(fn))
+    monkeypatch.setattr(gui, "check_once", lambda *a, **kw: WatchResult(app.watch_targets[0], reason="延迟返回"))
+    app.check_watch_once()
+    assert app._poll_watch in scheduled and app.is_busy()
+    workers[0]()
+    scheduled[scheduled.index(app._poll_watch)]()
+    assert not app.is_busy() and "延迟返回" in app.log_text.get("1.0", "end-1c")
+
+
+def test_single_watch_start_failure_leaves_the_window_idle(app, monkeypatch, tmp_path):
+    app.watch_targets = [gui.WatchTarget("50000001")]
+    app.output_var.set(str(tmp_path))
+
+    def fail(thread):
+        raise RuntimeError("线程未启动")
+
+    monkeypatch.setattr(gui.threading.Thread, "start", fail)
+    assert app.check_watch_once() is False
+    assert not app.is_busy() and app._watch_stop is None
+    assert "线程未启动" in app.log_text.get("1.0", "end-1c")
+
+
+def test_classic_watch_notifies_once_on_the_ui_thread(app, monkeypatch, tmp_path):
+    from xdao import watcher
+
+    target = gui.WatchTarget("50000001")
+    app.watch_targets = [target]
+    app.output_var.set(str(tmp_path))
+    app.notify_var.set(True)
+    calls = []
+
+    class Recorder:
+        def __init__(self, min_interval):
+            pass
+
+        def available(self):
+            return True
+
+        def notify(self, *args, **kwargs):
+            calls.append(threading.current_thread())
+            return True
+
+    def one_update(*args, **kwargs):
+        kwargs["stop_event"].set()
+        return watcher.WatchResult(target, changed=True, new_posts=1, total_posts=3)
+
+    monkeypatch.setattr(gui, "Notifier", Recorder)
+    monkeypatch.setattr(watcher, "check_once", one_update)
+    app.start_watching(30)
+    _drain_watch(app)
+    assert calls == [threading.current_thread()]
+
+
 def test_start_watching_runs_the_loop_and_reports_results(
     app: gui.App, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -434,7 +434,7 @@ class CachedThreadFetcher:
         self._progress = progress
         self.use_cache = use_cache
         # 用户在界面上点「取消导出」时，这里举起停止位；每抓一页、每次补抓前都会看一眼
-        # （见 cancel.check）。None ＝ 不响应取消（命令行与监控都没有这个按钮）。
+        # （见 cancel.check）。None ＝ 不响应取消。
         self.stop = stop
         # 并行抓页的并发数：1＝串行（默认，行为与旧版一致）。
         self.page_workers = normalize_page_workers(page_workers)

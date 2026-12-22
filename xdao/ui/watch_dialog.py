@@ -305,19 +305,23 @@ class WatchDialog(tk.Toplevel):
         if not self.app.watch_targets:
             messagebox.showwarning("提示", "请先添加要监控的串。", parent=self)
             return
-        self.app.check_watch_once()
+        if self.app.check_watch_once() is False:
+            return
+        self._sync_toggle()
         self.status_var.set("已触发一次检查，结果见主窗口日志。")
 
     def _sync_toggle(self) -> None:
         if not self.winfo_exists():
             return
         watching = self.app._watching
+        stopping = getattr(self.app, "_watch_stopping", False)
         self.toggle_button.config(
-            text="停止监控" if watching else "开始监控",
+            text="正在停止…" if stopping else ("停止监控" if watching else "开始监控"),
+            state="disabled" if stopping else "normal",
             style="Secondary.TButton" if watching else "TButton",
         )
         self.status_label.configure(style="Accent.TLabel" if watching else "Muted.TLabel")
-        state = "监控进行中" if self.app._watching else "监控未启动"
+        state = "正在停止监控" if stopping else ("监控进行中" if watching else "监控未启动")
         self.status_var.set(state)
         self.title(f"监控串更新 · {state}")
 
@@ -325,6 +329,7 @@ class WatchDialog(tk.Toplevel):
         # 不消费共享队列：主窗口负责把结果写进日志，这里只刷新状态列。
         if not self.winfo_exists():
             return
+        self._sync_toggle()
         if self.app._watching:
             self.status_var.set(f"监控进行中（{len(self.app.watch_targets)} 个串）")
         self._refresh()
