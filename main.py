@@ -993,6 +993,7 @@ def run_cli(args: argparse.Namespace) -> int:
         pdf_options=pdf_options,
         font_size=font_size,
         skip_existing=skip_existing,
+        batch=len(export_urls) > 1,
     )
     if merge_export and not getattr(exporter, "supports_merge", False):
         # 说明未执行合并的原因：用户勾了合并却发现还是一串一份会很困惑。

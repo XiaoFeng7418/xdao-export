@@ -89,6 +89,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         image_mode=settings.image_mode, browser_path=settings.pdf_browser or None,
         pdf_options=pdf_opts.from_settings(settings), font_size=settings.export_font_size,
         stop=task.stop, skip_existing=settings.skip_existing,
+        batch=len(entries) > 1,
     )
     merge = settings.merge_export and getattr(exporter, "supports_merge", False)
     if settings.merge_export and not merge:

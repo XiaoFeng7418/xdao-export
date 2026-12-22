@@ -1937,3 +1937,18 @@ def test_cli_says_when_the_fetch_fell_back_to_one_lane(out_dir, monkeypatch, cap
 
     out = capsys.readouterr().out
     assert "撞上限流" in out
+
+
+def test_batch_collision_resume_checks_each_document(out_dir, monkeypatch):
+    _, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note())
+    args = ["50000001", "7001002", "-f", "txt", "--template", "同名", "-o", str(out_dir)]
+    assert main(args) == 0
+    first, second = out_dir / "同名.txt", out_dir / "No.7001002 同名.txt"
+    assert "测试串 50000001" in first.read_text(encoding="utf-8")
+    assert "测试串 7001002" in second.read_text(encoding="utf-8")
+    first.write_bytes(b"keep")
+    second.unlink()
+    assert main([*args, "--skip-existing"]) == 0
+    assert first.read_bytes() == b"keep" and "测试串 7001002" in second.read_text(encoding="utf-8")
+    assert len(list(out_dir.glob("*.txt"))) == 2

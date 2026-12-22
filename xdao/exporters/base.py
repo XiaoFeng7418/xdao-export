@@ -84,6 +84,8 @@ class Exporter:
         # 批量断点续跑：同名成品已存在且非空就不重做。只影响手动/命令行导出，
         # 监控每轮本来就该重新导出新回复，所以不走这条路。
         self.skip_existing = bool(options.get("skip_existing"))
+        # 一个实例对应一批任务；只留文件名和串标识，不持有已导出的楼层。
+        self._batch_owners: dict[str, tuple[str, int]] | None = {} if options.get("batch") else None
         #: 这一趟是否「跳过」而不是真导出（调用方据此计数/写日志）
         self.last_skipped = False
         self.missing_images: list[str] = []
@@ -131,9 +133,35 @@ class Exporter:
         """按文件名模板（若设置）推导文件名主体。"""
         return render_filename(self.filename_template, thread, derive_filename(thread))
 
+    @staticmethod
+    def _path_key(path: Path) -> str:
+        from unicodedata import normalize
+
+        return normalize("NFC", str(path.absolute()).casefold())
+
     def target_path(self, thread: ThreadData, output_dir: Path | str) -> Path:
-        """产物路径：目录 + 安全化的文件名主体 + :attr:`suffix`。"""
-        return Path(output_dir) / (sanitize_filename(self.output_name(thread)) + self.suffix)
+        """查询路径，不占名。批内按安全化后的文件名判断冲突，首个串沿用原名。"""
+        stem = sanitize_filename(self.output_name(thread))
+        path = Path(output_dir) / (stem + self.suffix)
+        if not self._batch_owners:
+            return path
+        owner = (thread.site, thread.thread_id)
+        number = 1
+        while self._batch_owners.get(self._path_key(path), owner) != owner:
+            # 前缀不会被 80 字截断。若模板本身也叫这个名字，再加序号。
+            label = "B.No." if thread.site == "bog" else "No."
+            prefix = "" if number == 1 else f"({number}) "
+            name = sanitize_filename(f"{prefix}{label}{thread.thread_id} {stem}")
+            path = path.with_name(name + self.suffix)
+            number += 1
+        return path
+
+    def _save_path(self, thread: ThreadData, output_dir: Path) -> Path:
+        """跳过检查和实际写出用同一路径。即便跳过或写入失败也保留本批次的归属。"""
+        path = self.target_path(thread, output_dir)
+        if self._batch_owners is not None:
+            self._batch_owners[self._path_key(path)] = (thread.site, thread.thread_id)
+        return path
 
     def merged_name(self, threads: list[ThreadData]) -> str:
         """合并产物的文件名主体：第一个串的名字 + 「等 N 个串」。"""
@@ -194,12 +222,11 @@ class Exporter:
         """
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        existing = self.existing_output(thread, output_dir)
-        if existing is not None:
-            return self.reuse_existing(existing)
+        path = self._save_path(thread, output_dir)
+        if self._should_skip(path):
+            return self.reuse_existing(path)
         if self.save_message:
             self._notify(self.save_message)
-        path = self.target_path(thread, output_dir)
         self.prepare_output(path)
         content = self.build(thread, scope, include_hashes)
         with staged_output(path, self.stop) as part:

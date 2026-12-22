@@ -182,13 +182,13 @@ class EpubBuilder(Exporter):
         # 先确认目录可写，避免抓了几分钟才在最后一步失败。
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        existing = self.existing_output(thread, output_dir)
-        if existing is not None:
-            return self.reuse_existing(existing)
+        path = self._save_path(thread, output_dir)
+        if self._should_skip(path):
+            return self.reuse_existing(path)
         return self.build(
             thread,
             scope,
-            self.target_path(thread, output_dir),
+            path,
             image_mode=image_mode,
             include_hashes=include_hashes,
         )

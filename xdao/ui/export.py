@@ -203,6 +203,7 @@ class ExportController:
                 font_size=self.settings.export_font_size,
                 stop=stop_event,
                 skip_existing=self.settings.skip_existing,
+                batch=len(urls) > 1,
             )
             if merge_export and not getattr(exporter, "supports_merge", False):
                 # 勾了合并却选了不支持的格式：说一声再按一串一份走。
