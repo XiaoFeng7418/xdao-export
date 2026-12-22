@@ -1469,6 +1469,12 @@ def test_folder_keeps_distinct_images_on_case_insensitive_disks(key, tmp_path):
     images = _folder_images(doc)
     assert len({image.name.casefold() for image in images}) == 3
     assert [image.read_bytes() for image in images] == payloads
+    reversed_post = make_post(1, "".join(f'<img src="{url}">' for url in reversed(urls)))
+    refreshed = create_exporter(key, client, image_mode="folder").save(
+        ThreadData(1, "图册", "", [reversed_post]), output_dir=tmp_path
+    )
+    assert _folder_images(refreshed) == images[::-1]
+    assert len(list(images[0].parent.iterdir())) == 3
 
 
 @pytest.mark.parametrize("key", ["html", "markdown"])
@@ -1542,6 +1548,8 @@ def test_folder_refresh_reuses_identical_files_but_keeps_changed_image_content(k
     assert updated_image != first_image
     assert updated_image.read_bytes() == SAMPLE_JPEG + b"changed"
     assert first_image.read_bytes() == SAMPLE_JPEG
+    for _ in range(3):
+        assert _folder_images(exporter.save(thread, output_dir=tmp_path)) == [updated_image]
     assert len(list(first_image.parent.iterdir())) == 2
 
 
@@ -1559,7 +1567,77 @@ def test_folder_preserves_different_images_with_the_same_name_across_formats(tmp
     assert first.read_bytes() == SAMPLE_JPEG
     assert second.read_bytes() == SAMPLE_JPEG + b"2"
     assert first != second
+    assert export("html", "https://cdn.example/3/PIC.jpg", SAMPLE_JPEG + b"2") == second
     assert len(list(first.parent.iterdir())) == 2
+
+
+def test_folder_refresh_handles_numbered_originals_gaps_and_changed_order(tmp_path):
+    folder = tmp_path / "图册.files"
+    folder.mkdir()
+    (folder / "pic-7.jpg").write_bytes(SAMPLE_JPEG + b"a")
+    (folder / "pic-7-9.jpg").write_bytes(SAMPLE_JPEG + b"b")
+    urls = ["https://cdn.example/pic.jpg", "https://cdn.example/pic-7.jpg"]
+    client = FakeClient(images={urls[0]: SAMPLE_JPEG + b"a", urls[1]: SAMPLE_JPEG + b"b"})
+    for order in (urls, urls[::-1]):
+        post = make_post(1, "".join(f'<img src="{url}">' for url in order))
+        doc = create_exporter("html", client, image_mode="folder").save(
+            ThreadData(1, "图册", "", [post]), output_dir=tmp_path
+        )
+        assert [image.read_bytes() for image in _folder_images(doc)] == [client.images[u] for u in order]
+        assert len(list(folder.iterdir())) == 2
+
+
+def test_folder_refresh_with_unnamed_images_does_not_depend_on_directory_size(tmp_path):
+    from xdao.exporters._shared import ImageFolderWriter
+
+    writer = ImageFolderWriter(lambda _: None)
+    client = FakeClient()
+    url = "https://cdn.example/?id=123"
+    writer.prepare(tmp_path / "图册.html")
+    first = writer.write(client, url)
+    writer.finish()
+    assert first
+    writer.prepare(tmp_path / "图册.md")
+    assert writer.write(client, url) == first
+    assert len(list((tmp_path / "图册.files").iterdir())) == 1
+
+
+def test_folder_write_failure_removes_only_the_partial_image(tmp_path, monkeypatch):
+    from xdao.exporters._shared import ImageFolderWriter
+
+    writer = ImageFolderWriter(lambda _: None)
+    url = "https://cdn.example/test.jpg"
+    folder = tmp_path / "图册.files"
+    folder.mkdir()
+    old = folder / "test.jpg"
+    old.write_bytes(b"existing")
+    writer.prepare(tmp_path / "图册.html")
+    original_open = Path.open
+
+    class BrokenFile:
+        def __enter__(self):
+            return self
+
+        def write(self, data):
+            self.handle.write(data[:3])
+            raise OSError("disk full")
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+    def patched_open(path, mode="r", *args, **kwargs):
+        handle = original_open(path, mode, *args, **kwargs)
+        if mode == "xb":
+            broken = BrokenFile()
+            broken.handle = handle
+            return broken
+        return handle
+
+    monkeypatch.setattr(Path, "open", patched_open)
+    assert not writer.write(FakeClient(), url)
+    assert writer.missing == [url]
+    assert old.read_bytes() == b"existing"
+    assert list(folder.iterdir()) == [old]
 
 
 # ---------- 合并导出（v0.21.0） ----------
