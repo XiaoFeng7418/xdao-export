@@ -154,6 +154,89 @@ def test_check_detects_new_replies_and_reexports():
     assert "新增" in target.state
 
 
+def test_missing_page_preserves_previous_export_until_recovered(artifacts_dir, monkeypatch):
+    from tests.test_cache import FlakyApi
+    from xdao.cache import CachedThreadFetcher
+    from xdao.watcher import load_export_state, notify_result
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt")
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    first = check_once(api, target, out, cache_dir=cache)
+    original = first.exported.read_bytes()
+    previous = load_export_state(cache, target)
+    api.pages[1].update(PageCount=5, ReplyCount=10)
+    for n in (4, 5):
+        api.pages[n] = make_page(7001, n, [make_reply(99 + n * 2), make_reply(100 + n * 2)], reply_count=10, page_count=5)
+    failed = check_once(FlakyApi(api.pages, {4: 99}), target, out, cache_dir=cache)
+    assert not failed.ok and "第 4 页" in failed.error and "未导出" in failed.error
+    assert not failed.changed and not failed.exported and not notify_result(object(), failed)
+    assert first.exported.read_bytes() == original and target.exports == 1
+    assert load_export_state(cache, target) == previous
+    result = check_once(api, target, out, cache_dir=cache)
+    assert result.ok and result.changed and target.exports == 2 and not target.last_error
+    assert "回复 107" in result.exported.read_text(encoding="utf-8")
+    assert "回复 110" in result.exported.read_text(encoding="utf-8")
+
+
+def test_failed_tail_refresh_retries_even_after_cache_count_advanced(artifacts_dir, monkeypatch):
+    from tests.test_cache import FlakyApi
+    from xdao.cache import CachedThreadFetcher, ThreadCache
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt")
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    path = check_once(api, target, out, cache_dir=cache).exported
+    page = ThreadCache.load(cache, 7001).page_path(3)
+    original, old_page = path.read_bytes(), page.read_bytes()
+    api.pages[1]["ReplyCount"] = 7
+    api.pages[3]["ReplyCount"] = 7
+    api.pages[3]["Replies"].append(make_reply(107))
+    failure = check_once(FlakyApi(api.pages, {3: 99}), target, out, cache_dir=cache)
+    assert not failure.ok and "第 3 页" in failure.error
+    assert path.read_bytes() == original and page.read_bytes() == old_page
+    api.requests.clear()
+    success = check_once(api, target, out, cache_dir=cache)
+    assert api.requests == [(7001, 1), (7001, 3)] and success.new_posts == 1
+    assert success.ok and success.changed and "回复 107" in success.exported.read_text(encoding="utf-8")
+    assert target.exports == 2
+
+
+def test_first_incomplete_watch_does_not_publish_a_partial_file(artifacts_dir, monkeypatch):
+    from tests.test_cache import FlakyApi
+    from xdao.cache import CachedThreadFetcher
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = FlakyApi(build_three_page_api().pages, {2: 99})
+    target = WatchTarget("7001", format_key="txt")
+    result = check_once(api, target, artifacts_dir, cache_dir=artifacts_dir / "cache")
+    assert not result.ok and "第 2 页" in result.error and not result.changed
+    assert not list(artifacts_dir.glob("*.txt")) and not target.exports
+    assert not (artifacts_dir / "cache/watch").exists()
+
+
+def test_watch_retries_unexpected_early_end_instead_of_publishing(artifacts_dir):
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt")
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    replies = api.pages[2].pop("Replies")
+    failed = check_once(api, target, out, cache_dir=cache, page_workers=1)
+    assert not failed.ok and not failed.exported and "未导出" in failed.error
+    api.pages[2]["Replies"] = replies
+    recovered = check_once(api, target, out, cache_dir=cache, page_workers=1)
+    assert recovered.ok and recovered.total_posts == 7 and recovered.first_run
+
+
+def test_explicit_page_limit_is_not_a_watch_failure(artifacts_dir):
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt", max_pages=2)
+    result = check_once(api, target, artifacts_dir, cache_dir=artifacts_dir / "cache")
+    assert result.ok and result.exported.is_file() and result.total_posts == 5
+    assert api.requests == [(7001, 1), (7001, 2)]
+
+
 def test_check_respects_format_and_scope():
     _, out, cache = prepare_dirs("watcher-format")
     api = build_three_page_api()
