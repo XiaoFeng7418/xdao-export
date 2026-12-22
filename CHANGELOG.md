@@ -2,6 +2,12 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.3](docs/releases/RELEASE_NOTES_v0.25.3.md) · 修复批量导出和监控刷新时的图片目录
+
+- 选择“存到同名目录”时，分别导出的 HTML 和 Markdown 不再误用上一份成品的图片路径。合并导出仍共用一个图片目录。
+- 同名不同内容的图片分别保存。监控刷新时复用内容相同的编号副本，减少重复文件。图片分批下载、按正文顺序写入，降低大串导出时的内存占用。
+- 经典版启动时复用有效的更新检查缓存，在下载前重新确认发布信息。
+
 ## [v0.25.2](docs/releases/RELEASE_NOTES_v0.25.2.md) · 保留公告外链，修正正文图片地址
 
 - Markdown 和 EPUB 保留公告中的文字链接，TXT 在链接文字后附上网址。网址本身作标签时只显示一次。

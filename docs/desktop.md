@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [使用指南](USAGE.md) · [隐私说明](PRIVACY.md)
 
-[v0.25.2 免安装包](releases/RELEASE_NOTES_v0.25.2.md)包含 WebView2 工作区和经典 Tk 界面。默认优先打开 WebView2 工作区。两种界面和 CLI 共用配置、站点适配器、缓存和导出器。
+[v0.25.3 免安装包](releases/RELEASE_NOTES_v0.25.3.md)包含 WebView2 工作区和经典 Tk 界面。默认优先打开 WebView2 工作区。两种界面和 CLI 共用配置、站点适配器、缓存和导出器。
 
 ## 打开工作区
 
