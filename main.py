@@ -963,11 +963,12 @@ def run_cli(args: argparse.Namespace) -> int:
                                     pdf_options=pdf_options,
                                     font_size=font_size,
                                     page_workers=page_workers)
+                on_result(result)
                 notify_result(notifier, result)
             watch_forever(
                 client, targets, output_dir, max(15.0, interval),
                 cache_dir=cache_dir, on_result=on_result, verify_cached=args.verify,
-                notifier=notifier,
+                notifier=notifier, wait_first=True,
                 browser_path=args.pdf_browser or settings.pdf_browser or None,
                 pdf_options=pdf_options,
                 font_size=font_size,

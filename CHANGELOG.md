@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.10](docs/releases/RELEASE_NOTES_v0.25.10.md) · 修复监控重复导出，补回丢失的成品并保留同名文件
+
+- 按监控规则核对已导出的楼层、排版与主文件，避免重复写入或遗漏编辑；发生同名冲突时另存。
+- 首次导出与补回文件不提醒，PDF 失败后继续重试。命令行首轮检查后按设定间隔等待。
+
 ## [v0.25.9](docs/releases/RELEASE_NOTES_v0.25.9.md) · 补齐增量导出漏掉的回复，监控缺页时保留原文件
 
 - 修复同页新增、跨页增长和删帖缩页时的缓存复用，限页导出不再重读全部页文件。

@@ -710,8 +710,9 @@ traceback 指向 `main.py` 的 `output_dir.mkdir(parents=True, exist_ok=True)`�
   影响导出。测试用注入 `runner` / `platform` / `beep` 代替真的弹窗。
 - 节流按「监控条目键」算（`xdao.watcher.target_key`），默认 900 秒；
   `settings.notify_interval` 可调。
-- **「首次导出」不提醒**（`result.first_run and result.new_posts <= 0`）：一次加十个
-  监控不该弹十条通知。
+- **首次导出不提醒**。只有已建立基准的条目成功写出新增楼层时才提醒；仅修改、删除、重新排版或补回文件不提醒。
+- 不用共享抓页缓存的变化标志判断某个格式是否已导出。`watch_output.py` 只比较该条目上次成功写出的楼层、排版和成品状态；
+  记录保存在缓存的 `watch/` 下，不能把本机成品路径或帖子正文写进配置或列表。遇到旧记录或同名文件无法确认归属时另存。
 - 界面上通知在主线程 `_poll_watch` 里发（那里已经有日志和队列），监控线程不碰 GUI。
 - 想验证真的能弹：`XDAO_LIVE_NOTIFY=1 python -m pytest tests/test_live_notify.py -q -s`
   （连真实接口抓 No.50000001，伪造 3 个新楼层，跑完「判定 → 导出 → 通知」全链路）。

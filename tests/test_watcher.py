@@ -128,6 +128,241 @@ def test_second_check_costs_one_request_and_writes_nothing():
     assert "无更新" in target.state
 
 
+def test_watch_restores_a_receipt_without_private_paths_or_post_bodies(artifacts_dir):
+    from xdao.watcher import load_export_state
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    first = check_once(api, target, artifacts_dir, cache)
+    again = WatchTarget.from_dict(target.to_dict())
+    api.requests.clear()
+    second = check_once(api, again, artifacts_dir, cache)
+    assert second.ok and not second.changed and second.exported is None
+    assert again.last_export_path == str(first.exported) and again.exports == 1
+    assert api.requests == [(7001, 1)]
+    state = json.dumps(load_export_state(cache, again), ensure_ascii=False)
+    assert artifacts_dir.name not in state and "主帖正文" not in state and "测试串标题" not in state
+    assert "last_export_path" not in again.to_dict()
+
+
+@pytest.mark.parametrize("change", ["remove", "truncate", "directory"])
+def test_watch_repairs_missing_output_without_claiming_new_replies(artifacts_dir, change):
+    from xdao.watcher import notify_result
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    output = artifacts_dir
+    first = check_once(api, target, output, cache)
+    if change == "remove":
+        first.exported.unlink()
+    elif change == "truncate":
+        first.exported.write_bytes(b"")
+    else:
+        output = artifacts_dir / "other"
+    repaired = check_once(api, target, output, cache)
+    assert repaired.ok and repaired.changed and repaired.exported.parent == output
+    assert "回复 106" in repaired.exported.read_text(encoding="utf-8")
+    assert repaired.new_posts == 0 and not repaired.first_run and "新增" not in target.state
+    assert not notify_result(object(), repaired)
+    assert not check_once(api, target, output, cache).changed
+
+
+def test_watch_does_not_overwrite_another_scope_or_local_changes(artifacts_dir):
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    full = WatchTarget("7001", format_key="txt")
+    po = WatchTarget("7001", scope="po", format_key="txt")
+    first = check_once(api, full, artifacts_dir, cache)
+    other = check_once(api, po, artifacts_dir, cache)
+    assert first.exported != other.exported
+    assert "回复 101" in first.exported.read_text(encoding="utf-8")
+    assert "回复 101" not in other.exported.read_text(encoding="utf-8")
+    first.exported.write_bytes(b"my edited copy")
+    rebuilt = check_once(api, full, artifacts_dir, cache)
+    assert rebuilt.changed and first.exported.read_bytes() == b"my edited copy"
+    assert rebuilt.exported not in {first.exported, other.exported}
+    for target in (full, po):
+        assert not check_once(api, WatchTarget.from_dict(target.to_dict()), artifacts_dir, cache).changed
+
+
+def test_watch_each_format_detects_edits_already_in_shared_cache(artifacts_dir):
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    targets = [WatchTarget("7001", format_key=key) for key in ("html", "txt")]
+    for target in targets:
+        assert check_once(api, target, artifacts_dir, cache).ok
+    api.pages[1]["content"] = "更正后的主帖"
+    for target in targets:
+        updated = check_once(api, target, artifacts_dir, cache)
+        assert updated.ok and updated.changed and updated.edited_posts == 1
+        assert "更正后的主帖" in updated.exported.read_text(encoding="utf-8")
+        assert updated.new_posts == 0 and "新增" not in target.state
+
+
+def test_watch_filtered_out_reply_does_not_trigger_rewrite(artifacts_dir):
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", scope="po")
+    assert check_once(api, target, artifacts_dir, cache).changed
+    api.pages[1]["Replies"][0]["content"] = "路人编辑"
+    second = check_once(api, target, artifacts_dir, cache)
+    assert second.ok and not second.changed and not second.edited_posts
+    api.pages[1]["title"] = "更正标题"
+    assert check_once(api, target, artifacts_dir, cache).changed
+
+
+def test_watch_retries_edit_after_save_failed_and_cache_advanced(artifacts_dir, monkeypatch):
+    from xdao.exporters import TxtBuilder
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    first = check_once(api, target, artifacts_dir, cache)
+    api.pages[1]["content"] = "校订后"
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TxtBuilder, "save", fail)
+        assert not check_once(api, target, artifacts_dir, cache).ok
+    assert target.exports == 1 and "校订后" not in first.exported.read_text(encoding="utf-8")
+    retry = check_once(api, target, artifacts_dir, cache)
+    assert retry.ok and retry.edited_posts == 1 and retry.exported == first.exported
+    assert "校订后" in first.exported.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("key,redo", [("html", True), ("epub", True), ("txt", False)])
+def test_watch_rebuilds_only_for_relevant_layout_changes(artifacts_dir, key, redo):
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key=key)
+    assert check_once(api, target, artifacts_dir, cache, font_size=14).ok
+    second = check_once(api, target, artifacts_dir, cache, font_size=17)
+    assert second.ok and second.changed is redo and not second.new_posts
+    assert not check_once(api, target, artifacts_dir, cache, font_size=17).changed
+
+
+@pytest.mark.parametrize("existing_html", [True, False])
+def test_watch_pdf_fallback_is_not_a_successful_pdf(artifacts_dir, monkeypatch, existing_html):
+    from xdao.exporters import pdf
+    from xdao.pdf_opts import PdfOptions
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="pdf")
+    html = artifacts_dir / "测试串标题.html"
+    if existing_html:
+        html.write_bytes(b"keep html")
+
+    def render(html, output_pdf, **kwargs):
+        if not ready:
+            raise pdf.PdfError("not ready")
+        Path(output_pdf).write_bytes(b"%PDF-1.4")
+        return Path(output_pdf)
+
+    monkeypatch.setattr(pdf, "render_html_to_pdf", render)
+    ready = False
+    failed = check_once(api, target, artifacts_dir, cache)
+    assert not failed.ok and not failed.changed and target.exports == 0
+    if existing_html:
+        assert html.read_bytes() == b"keep html"
+    else:
+        assert html.is_file()
+    ready = True
+    retry = check_once(api, target, artifacts_dir, cache)
+    assert retry.ok and retry.first_run and retry.exported.suffix == ".pdf"
+    assert not check_once(api, target, artifacts_dir, cache, pdf_options=PdfOptions()).changed
+    assert check_once(api, target, artifacts_dir, cache, pdf_options=PdfOptions(paper="a3")).changed
+
+
+@pytest.mark.parametrize("broken", [b"\xff", b'{"posts":[],"exports":"bad"}'])
+def test_corrupt_receipt_cannot_block_future_checks(artifacts_dir, broken):
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    assert check_once(api, target, artifacts_dir, cache).ok
+    next((cache / "watch").glob("*.json")).write_bytes(broken)
+    assert check_once(api, target, artifacts_dir, cache).ok
+    assert not check_once(api, target, artifacts_dir, cache).changed
+
+
+def test_first_watch_never_notifies_even_with_a_cold_cache(artifacts_dir):
+    from xdao.watcher import notify_result
+
+    first = check_once(build_three_page_api(), WatchTarget("7001"), artifacts_dir, artifacts_dir / "cache")
+    assert first.first_run and first.total_posts == 7
+    first.new_posts = 7  # 旧调用方也可能把冷缓存的全部楼层报为新增。
+    assert not notify_result(object(), first)
+
+
+def test_watch_reuses_in_memory_receipt_when_state_cannot_be_written(artifacts_dir):
+    cache = artifacts_dir / "cache"
+    cache.mkdir()
+    (cache / "watch").write_bytes(b"not a directory")
+    target = WatchTarget("7001", format_key="txt")
+    api = build_three_page_api()
+    first = check_once(api, target, artifacts_dir, cache)
+    assert first.ok and not check_once(api, target, artifacts_dir, cache).changed
+    target.scope = "po"
+    other = check_once(api, target, artifacts_dir, cache)
+    assert other.first_run and other.exported != first.exported
+    assert "回复 101" in first.exported.read_text(encoding="utf-8")
+
+
+def test_watch_keeps_old_file_when_upgrading_a_legacy_record(artifacts_dir):
+    from xdao.watcher import save_export_state
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    save_export_state(cache, target, 7, 4)
+    old = artifacts_dir / "测试串标题.txt"
+    old.write_bytes(b"previous export")
+    upgraded = check_once(api, target, artifacts_dir, cache)
+    assert upgraded.ok and not upgraded.first_run and not upgraded.new_posts
+    assert target.exports == 5 and upgraded.exported != old and old.read_bytes() == b"previous export"
+    assert not check_once(api, target, artifacts_dir, cache).changed
+
+
+def test_watch_both_formats_count_new_posts_after_first_cache_refresh(artifacts_dir):
+    from unittest.mock import Mock
+
+    from xdao.watcher import notify_result
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    targets = [WatchTarget("7001", format_key=key) for key in ("html", "txt")]
+    notifier = Mock()
+    for target in targets:
+        assert check_once(api, target, artifacts_dir, cache).ok
+    api.pages[1]["ReplyCount"] = api.pages[3]["ReplyCount"] = 7
+    api.pages[3]["Replies"].append(make_reply(107))
+    for target in targets:
+        updated = check_once(api, target, artifacts_dir, cache)
+        assert updated.new_posts == 1 and notify_result(notifier, updated)
+        assert not notify_result(notifier, check_once(api, target, artifacts_dir, cache))
+    assert notifier.notify.call_count == 2
+
+
+def test_watch_receipt_is_atomic_even_if_replacement_fails(artifacts_dir, monkeypatch):
+    from xdao.watcher import load_export_state, save_export_state
+
+    target = WatchTarget("7001")
+    save_export_state(artifacts_dir, target, 7, 1)
+    old = load_export_state(artifacts_dir, target)
+
+    def fail(*args):
+        raise OSError("locked")
+
+    monkeypatch.setattr("os.replace", fail)
+    save_export_state(artifacts_dir, target, 8, 2)
+    assert load_export_state(artifacts_dir, WatchTarget("7001")) == old
+    assert not list((artifacts_dir / "watch").glob("*.part"))
+
+
 def test_check_detects_new_replies_and_reexports():
     _, out, cache = prepare_dirs("watcher-new")
     api = build_three_page_api()
