@@ -62,6 +62,10 @@ def take_missing_images(exporter: object) -> tuple[str, ...]:
 
 def finish_merged_report(entries: list[ReportEntry], exporter: object, path: Path) -> None:
     """合并写盘成功后才能取到缺图。缺页按串列，缺图按文件列一次。"""
+    if getattr(exporter, "last_skipped", False):
+        # 本轮抓取的缺页不能用来判断旧成品的完整性。
+        entries.clear()
+        return
     for entry in entries:
         entry.output = path.name
     missing = take_missing_images(exporter)

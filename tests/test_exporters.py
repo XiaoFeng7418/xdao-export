@@ -1374,6 +1374,44 @@ def test_html_pdf_and_epub_all_honour_skip_existing(out_dir):
         assert path.read_bytes() == b"already here", key
 
 
+@pytest.mark.parametrize("key", ["txt", "html", "markdown", "epub", "pdf"])
+def test_skip_existing_only_applies_to_current_document(key, tmp_path):
+    from xdao.export_report import take_missing_images
+
+    exporter = create_exporter(key, FakeClient(), skip_existing=True, browser_path="C:/不存在.exe")
+    thread = sample_thread("第一份")
+    path = exporter.target_path(thread, tmp_path)
+    path.write_bytes(b"old")
+    if key != "txt":
+        getattr(exporter, "_html", exporter).missing_images.append("https://cdn.example/old.jpg")
+    assert exporter.save(thread, output_dir=tmp_path) == path and exporter.last_skipped
+    assert take_missing_images(exporter) == ()
+    new = exporter.save(sample_thread("第二份"), output_dir=tmp_path)
+    assert new.is_file() and new != path and not exporter.last_skipped
+    if exporter.supports_merge:
+        threads = [thread, thread]
+        combined = exporter.merged_path(threads, tmp_path)
+        combined.write_bytes(b"old")
+        assert exporter.save_many(threads, output_dir=tmp_path) == combined and exporter.last_skipped
+        combined.unlink()
+        assert exporter.save_many(threads, output_dir=tmp_path).is_file() and not exporter.last_skipped
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_directory_is_not_an_existing_document(merged, tmp_path):
+    exporter = TxtBuilder(FakeClient(), skip_existing=True)
+    thread = sample_thread()
+    threads = [thread, thread]
+    path = exporter.merged_path(threads, tmp_path) if merged else exporter.target_path(thread, tmp_path)
+    path.mkdir()
+    with pytest.raises(OSError):
+        if merged:
+            exporter.save_many(threads, output_dir=tmp_path)
+        else:
+            exporter.save(thread, output_dir=tmp_path)
+    assert path.is_dir() and not exporter.last_skipped
+
+
 def test_create_exporter_hands_the_skip_switch_to_the_builder():
     assert create_exporter("html", FakeClient(), skip_existing=True).skip_existing is True
     assert create_exporter("html", FakeClient()).skip_existing is False

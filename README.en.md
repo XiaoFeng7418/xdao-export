@@ -57,7 +57,7 @@ Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox 
 | Goal | Try | Details |
 | --- | --- | --- |
 | Read offline | HTML with embedded images or an image folder | Keep reply numbers, references, author IDs and original-poster markers. Switch themes or open images in a lightbox |
-| Read on an e-reader or print | EPUB or PDF | One EPUB per thread. PDF requires a local Chromium browser. If rendering fails, the app saves HTML and explains why |
+| Read on an e-reader or print | EPUB or PDF | One EPUB per thread. PDF requires a local Chromium browser. The HTML fallback respects the option to skip existing files |
 | Organize an archive | Markdown or TXT, with author and range filters | Customize filenames. Merge threads in HTML, PDF, Markdown or TXT |
 | Resume a batch | Cached pages and images, incremental updates | Retry failed items or skip existing exports |
 | Follow a thread | Scheduled checks, automatic exports and desktop notifications | Import or export watch lists. The default interval is five minutes |

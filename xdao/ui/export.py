@@ -291,6 +291,9 @@ class ExportController:
                             thread, scope, Path(output_dir), include_hashes=include_hashes
                         )
                         succeeded += 1
+                        if getattr(exporter, "last_skipped", False):
+                            self._export_queue.put(("log", f"[{index}/{len(urls)}] 跳过已有成品：{path.name}"))
+                            continue
                         report.output = path.name
                         report.missing_images = take_missing_images(exporter)
                         self._export_queue.put(("log", f"[{index}/{len(urls)}] 完成：{path.name}"))
@@ -339,7 +342,11 @@ class ExportController:
                 else:
                     succeeded = len(merged_threads)
                     finish_merged_report(report_entries, exporter, merged_path)
-                    self._export_queue.put(("log", f"合并完成：{merged_path.name}"))
+                    if getattr(exporter, "last_skipped", False):
+                        incomplete.clear()
+                        self._export_queue.put(("log", f"跳过已有成品：{merged_path.name}"))
+                    else:
+                        self._export_queue.put(("log", f"合并完成：{merged_path.name}"))
                 if not succeeded:
                     report_entries.clear()
                     incomplete.clear()

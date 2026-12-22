@@ -541,6 +541,47 @@ def test_failed_pdf_does_not_replace_html_when_fallback_is_off(out_dir, artifact
     assert not list(out_dir.glob(".xdao-pdf-*"))
 
 
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("started", [False, True])
+def test_skip_existing_also_protects_pdf_fallback_html(out_dir, artifacts_dir, merged, started):
+    from xdao.export_report import take_missing_images
+
+    browser = str(make_fake_browser(artifacts_dir, write_pdf=False)) if started else "C:/不存在.exe"
+    client = FakeClient()
+    builder = PdfBuilder(client, browser_path=browser, skip_existing=True)
+    thread = sample_thread("保留原件")
+    threads = [thread, thread]
+    pdf = builder.merged_path(threads, out_dir) if merged else builder.target_path(thread, out_dir)
+    old = pdf.with_suffix(".html")
+    old.write_bytes(b"original")
+    stamp = old.stat().st_mtime_ns
+    save = (lambda: builder.save_many(threads, output_dir=out_dir)) if merged else (
+        lambda: builder.save(thread, output_dir=out_dir)
+    )
+    assert save() == old
+    assert old.read_bytes() == b"original" and old.stat().st_mtime_ns == stamp
+    assert builder.last_skipped and "跳过" in builder.fallback_note and "已改存" not in builder.fallback_note
+    assert take_missing_images(builder) == ()
+    if not started:
+        assert not client.downloaded
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+    old.write_bytes(b"")
+    assert save() == old and old.read_bytes().startswith(b"<!DOCTYPE html>")
+    assert not builder.last_skipped and "已改存" in builder.fallback_note
+    pdf.write_bytes(b"%PDF-current")
+    assert save() == pdf and builder.last_skipped and not builder.fallback_note
+
+
+def test_existing_html_does_not_prevent_pdf_render(out_dir, artifacts_dir):
+    builder = PdfBuilder(FakeClient(), browser_path=str(make_fake_browser(artifacts_dir)), skip_existing=True)
+    thread = sample_thread("保留同名网页")
+    old = builder.target_path(thread, out_dir).with_suffix(".html")
+    old.write_bytes(b"original")
+    path = builder.save(thread, output_dir=out_dir)
+    assert path.read_bytes().startswith(b"%PDF") and old.read_bytes() == b"original"
+    assert not builder.last_skipped and not builder.fallback_note
+
+
 def test_fallback_reports_via_progress(out_dir):
     messages: list[str] = []
     builder = PdfBuilder(

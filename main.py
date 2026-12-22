@@ -1073,13 +1073,16 @@ def run_cli(args: argparse.Namespace) -> int:
                 log_lines.append("    已加入合并队列")
                 continue
             path = exporter.save(thread, scope, output_dir, include_hashes=hashes)
-            report.output = path.name
-            report.missing_images = take_missing_images(exporter)
-            report_entries.append(report)
+            skipped = getattr(exporter, "last_skipped", False)
+            if not skipped:
+                report.output = path.name
+                report.missing_images = take_missing_images(exporter)
+                report_entries.append(report)
             succeeded += 1
-            size = size_hint(path)
-            print(f"    完成：{path}{size}")
-            log_lines.append(f"    完成：{path}{size}")
+            action = "跳过已有成品" if skipped else "完成"
+            message = f"    {action}：{path}{size_hint(path)}"
+            print(message)
+            log_lines.append(message)
             # 例如 PDF 渲染失败改存了 HTML —— 必须在日志里留下原因
             note = getattr(exporter, "fallback_note", "")
             if note:
@@ -1108,9 +1111,10 @@ def run_cli(args: argparse.Namespace) -> int:
         else:
             succeeded = len(merged_threads)
             finish_merged_report(report_entries, exporter, merged_path)
-            size = size_hint(merged_path)
-            print(f"    合并完成：{merged_path}{size}")
-            log_lines.append(f"    合并完成：{merged_path}{size}")
+            action = "跳过已有成品" if getattr(exporter, "last_skipped", False) else "合并完成"
+            message = f"    {action}：{merged_path}{size_hint(merged_path)}"
+            print(message)
+            log_lines.append(message)
             note = getattr(exporter, "fallback_note", "")
             if note:
                 print(f"    说明：{note}")

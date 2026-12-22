@@ -4562,6 +4562,27 @@ def test_gui_export_writes_a_report_when_a_thread_is_incomplete(
     )
 
 
+@pytest.mark.parametrize("merge", [True, False])
+def test_gui_does_not_attach_new_notes_to_skipped_documents(artifacts_dir, monkeypatch, merge):
+    _patch_gui_export_with_note(monkeypatch, note="缺第 3 页")
+    exporter = _MergeExporter()
+    exporter.last_skipped = True
+    monkeypatch.setattr(gui, "create_exporter", lambda *a, **k: exporter)
+    settings = AppSettings(_path=artifacts_dir / "config.json")
+    settings.userhash = "TESTHASH"
+    settings.merge_export = merge
+    settings.skip_existing = True
+    out = artifacts_dir / "out"
+    out.mkdir()
+    app = _FakeApp(settings, out)
+    gui.App.start(app, ["50000001", "7001002"])
+    messages = _drain(app)
+    done = next(payload for kind, payload in messages if kind == "done")
+    assert done[:3] == (2, 2, []) and not done[4]
+    assert not list(out.glob("导出报告-*.txt"))
+    assert any("跳过已有成品" in str(msg) for kind, msg in messages if kind == "log")
+
+
 def test_gui_export_writes_no_report_when_everything_is_clean(artifacts_dir, monkeypatch):
     """一次干净的导出不留空文件：导出目录里只该有产物。"""
     _patch_gui_export_with_note(monkeypatch)

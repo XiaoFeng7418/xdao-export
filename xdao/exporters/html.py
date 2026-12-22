@@ -306,9 +306,8 @@ class HtmlBuilder(Exporter):
         self.font_size = _font_size(options.get("font_size"))
         # 没下到的图片地址（按出现顺序）：单张失败只在日志里提一次，
         # 截到 MAX_MISSING_LOGS 条为止，剩下留到 build 结束时汇总成一句。
-        self.missing_images: list[str] = (
-            self._images.missing if self.image_mode == "folder" else []
-        )
+        if self.image_mode == "folder":
+            self.missing_images = self._images.missing
 
     #: 日志里逐张列出失败图片的上限，超过就只报总数（图多的串不至于刷屏）。
     MAX_MISSING_LOGS = 10
@@ -646,6 +645,7 @@ class HtmlBuilder(Exporter):
         output_dir: Path | str = ".",
         include_hashes: list[str] | None = None,
     ) -> Path:
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         existing = self.existing_output(thread, output_dir)
         if existing is not None:
@@ -666,9 +666,10 @@ class HtmlBuilder(Exporter):
         output_dir: Path | str = ".",
         include_hashes: list[str] | None = None,
     ) -> Path:
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self.merged_path(threads, output_dir)
-        if self.skip_existing and path.exists() and path.stat().st_size > 0:
+        if self._should_skip(path):
             return self.reuse_existing(path)
         if self.save_message:
             self._notify(self.save_message)

@@ -1358,6 +1358,22 @@ def test_skip_existing_flag_reaches_the_exporter(out_dir, monkeypatch):
     assert "已存在就跳过：开启" in log
 
 
+@pytest.mark.parametrize("merge", [False, True])
+def test_skipping_an_existing_file_does_not_label_it_incomplete(out_dir, monkeypatch, merge):
+    _, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note())
+    args = ["50000001", "7001002", "--skip-existing", "-f", "txt", "-o", str(out_dir)]
+    if merge:
+        args.append("--merge")
+    assert main(args) == 0
+    old = {p.name: p.read_bytes() for p in out_dir.glob("*.txt")}
+    assert len(old) == (1 if merge else 2)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页"))
+    assert main(args) == 0
+    assert {p.name: p.read_bytes() for p in out_dir.glob("*.txt")} == old
+    assert "跳过已有成品" in (out_dir / "xdao-export.log").read_text(encoding="utf-8")
+
+
 def test_skip_existing_defaults_to_off(out_dir, monkeypatch):
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])

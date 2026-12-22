@@ -168,6 +168,25 @@ def test_merged_images_are_not_counted_as_an_extra_thread(desktop, monkeypatch):
     assert '── 合并文件' in text and text.count('https://cdn.example/a.jpg') == 1
 
 
+@pytest.mark.parametrize('merge', [True, False])
+def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypatch, merge):
+    def partial(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.retry_note = '达到页数上限'
+        return item
+
+    opts = {'format_key': 'html', 'merge_export': merge, 'skip_existing': True}
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    result(desktop, 'export', text='1000\n1001', options=opts)
+    join(desktop)
+    assert len(list(desktop.directory.glob('*.html'))) == (1 if merge else 2)
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
+    result(desktop, 'export', text='1000\n1001', options=opts)
+    state = join(desktop)
+    assert '不完整' not in state['message'] and '跳过' in state['message']
+    assert not list(desktop.directory.glob('导出报告-*.txt'))
+
+
 def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
     def fail_first(fetcher, entry, **kwargs):
         if entry == '1000':

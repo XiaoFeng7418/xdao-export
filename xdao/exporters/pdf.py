@@ -207,7 +207,20 @@ class _FallbackHtml:
 
     write: Callable[[Path], Path]
     path: Path
+    should_skip: Callable[[Path], bool]
     saved: bool = False
+    skipped: bool = False
+
+    def save(self, source: Path | None = None) -> None:
+        # 到确定需要回退时再查 HTML，不能因为有网页就直接跳过 PDF 打印。
+        if self.should_skip(self.path):
+            self.skipped = True
+            return
+        if source is None:
+            self.write(self.path)  # 浏览器未启动，没有可用的源文档。
+        else:
+            os.replace(source, self.path)
+        self.saved = True
 
     def __call__(self, target: Path) -> Path:
         return self.write(target)
@@ -224,8 +237,7 @@ def _pdf_workspace(
         if isinstance(html_writer, _FallbackHtml):
             # 浏览器出错时源文档已完整写好，重做可能重复下载，甚至丢掉第一次成功的图。
             check_cancel(stop)
-            os.replace(source, html_writer.path)
-            html_writer.saved = True
+            html_writer.save(source)
         raise
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -529,6 +541,11 @@ class PdfBuilder(Exporter):
         )
         # 图片模式以内部 HTML 导出器归一化后的值为准（认不出的值在那里会退回 embed）。
         self.image_mode = self._html.image_mode
+        self.missing_images = self._html.missing_images
+
+    def _reset_save_state(self) -> None:
+        self.fallback_note = ""
+        super()._reset_save_state()
 
     def render_pdf(self, html: str | None, _work_dir: Path, output_pdf: Path, html_writer=None) -> Path:
         self.check_cancel()
@@ -557,17 +574,20 @@ class PdfBuilder(Exporter):
         return self.render_pdf(None, output_pdf.parent, output_pdf, html_writer=writer)
 
     def _save_pdf(self, path: Path, write_html: Callable[[Path], Path]) -> Path:
-        self.fallback_note = ""
         if not self.fallback_html:
             return self.render_pdf(None, path.parent, path, html_writer=write_html)
-        fallback = _FallbackHtml(write_html, path.with_suffix(".html"))
+        fallback = _FallbackHtml(write_html, path.with_suffix(".html"), self._should_skip)
         try:
             return self.render_pdf(None, path.parent, path, html_writer=fallback)
         except PdfError:
+            if not fallback.saved and not fallback.skipped:
+                self.check_cancel()
+                fallback.save()
+            if fallback.skipped:
+                self.fallback_note = f"PDF 渲染失败，已跳过已有成品 {fallback.path.name}，未改写原文件。"
+                self._notify(self.fallback_note)
+                return self.reuse_existing(fallback.path)
             self._notify("PDF 渲染失败，改为保存 HTML（可在浏览器里打印成 PDF）…")
-            if not fallback.saved:
-                # 浏览器不存在时，渲染器还没来得及生成源文档。
-                write_html(fallback.path)
             self.fallback_note = (
                 f"PDF 渲染失败，已改存 {fallback.path.name}；"
                 "在浏览器里打开它，按 Ctrl+P 选「另存为 PDF」即可得到同样的结果。"
@@ -587,9 +607,10 @@ class PdfBuilder(Exporter):
         失败时与单串一样可退而存 HTML（``fallback_html`` 打开时），
         因为用户自己还能按 Ctrl+P 补出来。
         """
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self.merged_path(threads, output_dir)
-        if self.skip_existing and path.exists() and path.stat().st_size > 0:
+        if self._should_skip(path):
             return self.reuse_existing(path)
         self._notify(self.save_message)
         return self._save_pdf(
@@ -604,6 +625,7 @@ class PdfBuilder(Exporter):
         include_hashes: list[str] | None = None,
     ) -> Path:
         # PDF 与 HTML 一样，先确认目录可写，别等渲染完才失败。
+        self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         existing = self.existing_output(thread, output_dir)
         if existing is not None:
