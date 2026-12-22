@@ -1436,6 +1436,210 @@ def test_folder_mode_still_downloads_the_images_once():
     HtmlBuilder(client, image_mode="folder").build(thread, "all")
     assert client.downloaded.count("https://image.nmb.best/image/abcdef.jpg") == 1
 
+
+def _folder_images(document: Path) -> list[Path]:
+    """按正文顺序解析成品的相对地址，检查离线阅读时真正会读到的文件。"""
+    text = document.read_text(encoding="utf-8")
+    pattern = r'<img class="post-img" src="([^"]+)"' if document.suffix == ".html" else r"!\[图片\]\(([^)]+)\)"
+    return [document.parent / urllib.parse.unquote(src) for src in re.findall(pattern, text)]
+
+
+@pytest.mark.parametrize("key", ["html", "markdown"])
+def test_folder_batch_keeps_each_document_portable(key, tmp_path):
+    exporter = create_exporter(key, FakeClient(), image_mode="folder")
+    for title in ("第一 份", "第二 份"):
+        doc = exporter.save(sample_thread(title), output_dir=tmp_path)
+        images = _folder_images(doc)
+        assert len(images) == 2
+        assert all(
+            image.parent.resolve() == doc.with_suffix(".files").resolve()
+            for image in images
+        )
+        assert [image.read_bytes() for image in images] == [SAMPLE_JPEG, SAMPLE_JPEG]
+    assert exporter._images._data == {}
+
+
+@pytest.mark.parametrize("key", ["html", "markdown"])
+def test_folder_keeps_distinct_images_on_case_insensitive_disks(key, tmp_path):
+    urls = ["https://cdn.example/a/Photo.jpg", "https://cdn.example/b/photo.jpg", "https://cdn.example/b/photo.jpg?v=2"]
+    payloads = [SAMPLE_JPEG + bytes([i]) for i in range(len(urls))]
+    client = FakeClient(images=dict(zip(urls, payloads, strict=True)))
+    post = make_post(1, "".join(f'<img src="{url}">' for url in urls))
+    doc = create_exporter(key, client, image_mode="folder").save(ThreadData(1, "图册", "", [post]), output_dir=tmp_path)
+    images = _folder_images(doc)
+    assert len({image.name.casefold() for image in images}) == 3
+    assert [image.read_bytes() for image in images] == payloads
+    reversed_post = make_post(1, "".join(f'<img src="{url}">' for url in reversed(urls)))
+    refreshed = create_exporter(key, client, image_mode="folder").save(
+        ThreadData(1, "图册", "", [reversed_post]), output_dir=tmp_path
+    )
+    assert _folder_images(refreshed) == images[::-1]
+    assert len(list(images[0].parent.iterdir())) == 3
+
+
+@pytest.mark.parametrize("key", ["html", "markdown"])
+def test_folder_retries_missing_image_only_in_next_document(key, tmp_path):
+    from xdao.export_report import take_missing_images
+
+    url = "https://cdn.example/shared.jpg"
+    client = FakeClient(fail_urls={url})
+    exporter = create_exporter(key, client, image_mode="folder")
+    thread = ThreadData(1, "断线", "", [make_post(1, f'<img src="{url}">' * 2)])
+    first = exporter.save(thread, output_dir=tmp_path)
+    assert first.read_text(encoding="utf-8").count(url) == 2
+    assert take_missing_images(exporter) == (url,)
+    client.fail_urls.clear()
+    thread.title = "恢复"
+    second = exporter.save(thread, output_dir=tmp_path)
+    assert client.downloaded == [url, url]
+    assert take_missing_images(exporter) == ()
+    assert [image.read_bytes() for image in _folder_images(second)] == [SAMPLE_JPEG, SAMPLE_JPEG]
+
+
+@pytest.mark.parametrize("key", ["html", "markdown"])
+def test_folder_merge_shares_images_within_one_output_only(key, tmp_path):
+    client = FakeClient()
+    exporter = create_exporter(key, client, image_mode="folder")
+    first, second = sample_thread("甲"), sample_thread("乙")
+    second.thread_id = 2001
+    exporter.save(first, output_dir=tmp_path)
+    client.downloaded.clear()
+    merged = exporter.save_many([first, second], output_dir=tmp_path)
+    images = _folder_images(merged)
+    assert len(images) == 4 and images[:2] == images[2:]
+    assert set(images) == set(merged.with_suffix(".files").glob("*.jpg"))
+    assert len(client.downloaded) == 2
+
+
+def test_folder_reuses_identical_image_across_formats(tmp_path):
+    url = "https://cdn.example/1/pic.jpg"
+    thread = ThreadData(1, "同名", "", [make_post(1, f'<img src="{url}">')])
+    html = create_exporter("html", FakeClient(images={url: SAMPLE_JPEG}), image_mode="folder")
+    markdown = create_exporter(
+        "markdown", FakeClient(images={url: SAMPLE_JPEG}), image_mode="folder"
+    )
+
+    html_doc = html.save(thread, output_dir=tmp_path)
+    markdown_doc = markdown.save(thread, output_dir=tmp_path)
+    html_image, = _folder_images(html_doc)
+    markdown_image, = _folder_images(markdown_doc)
+
+    assert markdown_image == html_image
+    assert markdown_image.read_bytes() == SAMPLE_JPEG
+    assert len(list(markdown_image.parent.iterdir())) == 1
+
+
+@pytest.mark.parametrize("key", ["html", "markdown"])
+def test_folder_refresh_reuses_identical_files_but_keeps_changed_image_content(key, tmp_path):
+    url = "https://cdn.example/Photo.jpg"
+    client = FakeClient(images={url: SAMPLE_JPEG})
+    exporter = create_exporter(key, client, image_mode="folder")
+    thread = ThreadData(1, "监控更新", "", [make_post(1, f'<img src="{url}">')])
+
+    first_doc = exporter.save(thread, output_dir=tmp_path)
+    first_image, = _folder_images(first_doc)
+    second_doc = exporter.save(thread, output_dir=tmp_path)
+    assert _folder_images(second_doc) == [first_image]
+    assert len(list(first_image.parent.iterdir())) == 1
+
+    client.images[url] = SAMPLE_JPEG + b"changed"
+    updated_doc = exporter.save(thread, output_dir=tmp_path)
+    updated_image, = _folder_images(updated_doc)
+    assert updated_image != first_image
+    assert updated_image.read_bytes() == SAMPLE_JPEG + b"changed"
+    assert first_image.read_bytes() == SAMPLE_JPEG
+    for _ in range(3):
+        assert _folder_images(exporter.save(thread, output_dir=tmp_path)) == [updated_image]
+    assert len(list(first_image.parent.iterdir())) == 2
+
+
+def test_folder_preserves_different_images_with_the_same_name_across_formats(tmp_path):
+    """同名 HTML 和 Markdown 共用目录时，内容不同的图片必须各自保留。"""
+    def export(key, url, data):
+        thread = ThreadData(1, "同名", "", [make_post(1, f'<img src="{url}">')])
+        client = FakeClient(images={url: data})
+        doc = create_exporter(key, client, image_mode="folder").save(thread, output_dir=tmp_path)
+        image, = _folder_images(doc)
+        return image
+
+    first = export("html", "https://cdn.example/1/pic.jpg", SAMPLE_JPEG)
+    second = export("markdown", "https://cdn.example/2/pic.jpg", SAMPLE_JPEG + b"2")
+    assert first.read_bytes() == SAMPLE_JPEG
+    assert second.read_bytes() == SAMPLE_JPEG + b"2"
+    assert first != second
+    assert export("html", "https://cdn.example/3/PIC.jpg", SAMPLE_JPEG + b"2") == second
+    assert len(list(first.parent.iterdir())) == 2
+
+
+def test_folder_refresh_handles_numbered_originals_gaps_and_changed_order(tmp_path):
+    folder = tmp_path / "图册.files"
+    folder.mkdir()
+    (folder / "pic-7.jpg").write_bytes(SAMPLE_JPEG + b"a")
+    (folder / "pic-7-9.jpg").write_bytes(SAMPLE_JPEG + b"b")
+    urls = ["https://cdn.example/pic.jpg", "https://cdn.example/pic-7.jpg"]
+    client = FakeClient(images={urls[0]: SAMPLE_JPEG + b"a", urls[1]: SAMPLE_JPEG + b"b"})
+    for order in (urls, urls[::-1]):
+        post = make_post(1, "".join(f'<img src="{url}">' for url in order))
+        doc = create_exporter("html", client, image_mode="folder").save(
+            ThreadData(1, "图册", "", [post]), output_dir=tmp_path
+        )
+        assert [image.read_bytes() for image in _folder_images(doc)] == [client.images[u] for u in order]
+        assert len(list(folder.iterdir())) == 2
+
+
+def test_folder_refresh_with_unnamed_images_does_not_depend_on_directory_size(tmp_path):
+    from xdao.exporters._shared import ImageFolderWriter
+
+    writer = ImageFolderWriter(lambda _: None)
+    client = FakeClient()
+    url = "https://cdn.example/?id=123"
+    writer.prepare(tmp_path / "图册.html")
+    first = writer.write(client, url)
+    writer.finish()
+    assert first
+    writer.prepare(tmp_path / "图册.md")
+    assert writer.write(client, url) == first
+    assert len(list((tmp_path / "图册.files").iterdir())) == 1
+
+
+def test_folder_write_failure_removes_only_the_partial_image(tmp_path, monkeypatch):
+    from xdao.exporters._shared import ImageFolderWriter
+
+    writer = ImageFolderWriter(lambda _: None)
+    url = "https://cdn.example/test.jpg"
+    folder = tmp_path / "图册.files"
+    folder.mkdir()
+    old = folder / "test.jpg"
+    old.write_bytes(b"existing")
+    writer.prepare(tmp_path / "图册.html")
+    original_open = Path.open
+
+    class BrokenFile:
+        def __enter__(self):
+            return self
+
+        def write(self, data):
+            self.handle.write(data[:3])
+            raise OSError("disk full")
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+    def patched_open(path, mode="r", *args, **kwargs):
+        handle = original_open(path, mode, *args, **kwargs)
+        if mode == "xb":
+            broken = BrokenFile()
+            broken.handle = handle
+            return broken
+        return handle
+
+    monkeypatch.setattr(Path, "open", patched_open)
+    assert not writer.write(FakeClient(), url)
+    assert writer.missing == [url]
+    assert old.read_bytes() == b"existing"
+    assert list(folder.iterdir()) == [old]
+
+
 # ---------- 合并导出（v0.21.0） ----------
 
 

@@ -5,12 +5,12 @@ from __future__ import annotations
 import base64
 import html as html_lib
 import os
-import urllib.parse
 from pathlib import Path
 
 from ..client import Post, XdaoClient
 from ..paths import ensure_writable
 from ._shared import (
+    ImageFolderWriter,
     ThreadData,
     attachment_image_urls,
     download_images,
@@ -20,7 +20,6 @@ from ._shared import (
     iter_post_image_urls,
     plain_text,
     resolve_image_url,
-    sanitize_filename,
 )
 from .base import Exporter
 
@@ -304,17 +303,14 @@ class HtmlBuilder(Exporter):
         self._image_cache: dict[str, str] = {}
         # 图片怎么处理：embed＝内嵌（默认）、url＝只留外链、drop＝丢掉、folder＝存到同名目录。
         self.image_mode = _image_mode(options.get("image_mode"))
-        # 存到同名目录时要用的两个值：目录本身、目录名（正文里写相对路径用）。
-        # 没经过 save()（例如 PDF 在内存里渲染 HTML）时它们是 None/空串，按内嵌处理。
-        self._image_dir: Path | None = None
-        self._image_rel = ""
-        self._folder_names: set[str] = set()
-        self._folder_serial = 0
+        self._images = ImageFolderWriter(self._notify)
         # 正文字号（px）：用户设的那个值；旧配置未设置时保持 14px。
         self.font_size = _font_size(options.get("font_size"))
         # 没下到的图片地址（按出现顺序）：单张失败只在日志里提一次，
         # 截到 MAX_MISSING_LOGS 条为止，剩下留到 build 结束时汇总成一句。
-        self.missing_images: list[str] = []
+        self.missing_images: list[str] = (
+            self._images.missing if self.image_mode == "folder" else []
+        )
         # 并发预取期间由 _preload_images 置位：这时进度由它统一报「已下载 x/y」，
         # embed_image 不再逐张刷 URL（六条线程交错打，日志会变成一锅粥）。
         self._preloading = False
@@ -322,23 +318,14 @@ class HtmlBuilder(Exporter):
     #: 日志里逐张列出失败图片的上限，超过就只报总数（图多的串不至于刷屏）。
     MAX_MISSING_LOGS = 10
 
-    #: 存到目录时按 MIME 给扩展名；认不出就写 .img（浏览器多半也能按内容猜出来）。
-    _IMAGE_SUFFIXES = {
-        "image/jpeg": ".jpg",
-        "image/png": ".png",
-        "image/gif": ".gif",
-        "image/webp": ".webp",
-    }
-
     # ---------- 图片 ----------
 
     def prepare_output(self, path: Path) -> None:
         """记下成品的落盘位置（基类的 ``save()`` 在建 build 之前调）。"""
         if self.image_mode != "folder":
             return
-        folder = path.with_name(path.stem + ".files")
-        self._image_dir = folder
-        self._image_rel = folder.name
+        self._images.prepare(path)
+        self._image_cache.clear()
 
     def resolve_image_url(self, src: str) -> str:
         return resolve_image_url(self._client, src)
@@ -350,22 +337,26 @@ class HtmlBuilder(Exporter):
         if self.image_mode == "url" or is_data_uri(url):
             return url
         # 「存到同名目录」得先有落盘位置；没有（PDF 内存渲染）就退回内嵌。
-        folder_mode = self.image_mode == "folder" and self._image_dir is not None
+        folder_mode = self.image_mode == "folder" and self._images.enabled
         cached = self._image_cache.get(url)
         if cached is not None:
             return cached
+        if folder_mode:
+            value = self._images.write(self._client, url)
+            if not value:
+                value = url
+            if len(self._image_cache) < self.MAX_CACHE_ENTRIES:
+                self._image_cache[url] = value
+            return value
 
         if not self._preloading:
             self._notify(f"正在下载图片：{url}")
         data = fetch_image(self._client, url)
         value = ""
         if data:
-            if folder_mode:
-                value = self._write_image_file(url, data)
-            else:
-                mime = guess_mime(url, data)
-                b64 = base64.b64encode(data).decode("ascii")
-                value = f"data:{mime};base64,{b64}"
+            mime = guess_mime(url, data)
+            b64 = base64.b64encode(data).decode("ascii")
+            value = f"data:{mime};base64,{b64}"
         if not value:
             # 下载失败（或图片存不进目录）时保留原链接；日志里前几张逐条提，再多就汇总。
             if url not in self.missing_images:
@@ -379,38 +370,10 @@ class HtmlBuilder(Exporter):
             self._image_cache[url] = value
         return value
 
-    def _image_file_name(self, url: str, data: bytes) -> str:
-        """给要落盘的图起个不重名的文件名（保留原名的词根，便于翻找）。"""
-        mime = guess_mime(url, data)
-        suffix = self._IMAGE_SUFFIXES.get(mime, ".img")
-        stem = ""
-        try:
-            stem = Path(urllib.parse.urlsplit(url).path).stem
-        except (TypeError, ValueError):
-            stem = ""
-        stem = sanitize_filename(stem, fallback="") if stem else ""
-        if not stem:
-            stem = f"img{len(self._folder_names) + 1:03d}"
-        name = f"{stem}{suffix}"
-        # 同名不同图（不同域名、带不同参数）会互相覆盖，加序号区分。
-        while name in self._folder_names:
-            self._folder_serial += 1
-            name = f"{stem}-{self._folder_serial}{suffix}"
-        self._folder_names.add(name)
-        return name
-
-    def _write_image_file(self, url: str, data: bytes) -> str:
-        """把图片写进成品旁边的同名目录，返回正文里要用的相对路径；失败返回空串。"""
-        if self._image_dir is None:
-            return ""
-        try:
-            self._image_dir.mkdir(parents=True, exist_ok=True)
-            name = self._image_file_name(url, data)
-            (self._image_dir / name).write_bytes(data)
-        except OSError:
-            return ""
-        # 相对地址一律用正斜杠，空格/中文按 URL 规则转义（浏览器才不会把空格当分隔符）。
-        return urllib.parse.quote(f"{self._image_rel}/{name}", safe="/")
+    def _finish_folder_output(self) -> None:
+        if self.image_mode == "folder":
+            self._images.finish()
+            self._image_cache.clear()
 
     def _report_missing_images(self) -> None:
         """把没下到的图片汇总成一句（失败很多时日志不再逐条刷）。"""
@@ -755,9 +718,12 @@ class HtmlBuilder(Exporter):
             self._notify(self.save_message)
         path = self.target_path(thread, output_dir)
         self.prepare_output(path)
-        return self._save_streamed(
-            path, lambda target: self.write_document(thread, scope, include_hashes, target)
-        )
+        try:
+            return self._save_streamed(
+                path, lambda target: self.write_document(thread, scope, include_hashes, target)
+            )
+        finally:
+            self._finish_folder_output()
 
     def save_many(
         self,
@@ -773,15 +739,26 @@ class HtmlBuilder(Exporter):
         if self.save_message:
             self._notify(self.save_message)
         self.prepare_output(path)
-        return self._save_streamed(
-            path, lambda target: self.write_merged(threads, scope, include_hashes, target)
-        )
+        try:
+            return self._save_streamed(
+                path, lambda target: self.write_merged(threads, scope, include_hashes, target)
+            )
+        finally:
+            self._finish_folder_output()
 
     # ---------- 图片预取 ----------
 
     def _preload_images(self, thread: ThreadData, posts: list[Post]) -> None:
         """并发预取图片，让后续渲染阶段不必串行等待。"""
-        if self.image_mode not in ("embed", "folder"):
+        if self.image_mode == "folder" and self._images.enabled:
+            urls = [
+                url
+                for post in posts
+                for url in iter_post_image_urls(self._client, post, include_data=False)
+            ]
+            self._images.prefetch(self._client, urls, check_cancel=self.check_cancel)
+            return
+        if self.image_mode != "embed":
             # 只留外链 / 丢掉图片时根本不用下载，省掉整趟网络。
             return
         # 按出现顺序去重。超出缓存容量的图片留到流式写出时处理，避免预取后立即丢弃。

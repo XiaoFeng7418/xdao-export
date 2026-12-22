@@ -11,11 +11,14 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import html as html_lib
 import re
+import stat
 import threading
 import urllib.parse
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
@@ -270,6 +273,8 @@ def download_images(
     *,
     check_cancel=None,
     workers: int = IMAGE_WORKERS,
+    batch_size: int | None = None,
+    after_batch=None,
 ) -> None:
     """并发下载一批图片，附带进度与取消检查。
 
@@ -306,8 +311,13 @@ def download_images(
         if finished % step == 0 or finished == total:
             notify(f"正在下载图片：{finished}/{total}")
 
+    batch_size = max(1, batch_size or total)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        list(executor.map(load, queue))
+        for start in range(0, total, batch_size):
+            batch = queue[start : start + batch_size]
+            list(executor.map(load, batch))
+            if after_batch is not None:
+                after_batch(batch)
 
 
 def guess_mime(url: str, data: bytes | None = None) -> str:
@@ -347,6 +357,49 @@ def mime_to_ext(mime: str) -> str:
     return _MIME_EXT.get(mime, ".jpg")
 
 
+@dataclass
+class _ImageCandidates:
+    """同词根、格式、长度的图片。只有撞名时才为旧文件分块计算摘要。"""
+
+    pending: list[Path] = field(default_factory=list)
+    indexed: dict[bytes, Path] = field(default_factory=dict)
+
+    def find(self, data: bytes) -> Path | None:
+        if len(self.pending) == 1 and not self.indexed:
+            candidate = self.pending[0]
+        else:
+            # 批量同名 URL 时每个旧文件只建一次索引，避免每张图都重读所有候选。
+            while self.pending:
+                path = self.pending.pop()
+                try:
+                    digest = hashlib.sha256()
+                    with path.open("rb") as handle:
+                        while chunk := handle.read(64 * 1024):
+                            digest.update(chunk)
+                    self.indexed[digest.digest()] = path
+                except OSError:
+                    continue
+            candidate = self.indexed.get(hashlib.sha256(data).digest())
+        # 即使摘要命中也要复核当前文件，不能让离线文档引用被替换的图片。
+        return candidate if candidate and _same_file_bytes(candidate, data) else None
+
+
+def _same_file_bytes(path: Path, data: bytes) -> bool:
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(data):
+            return False
+        with path.open("rb") as handle:
+            offset = 0
+            while chunk := handle.read(64 * 1024):
+                if data[offset : offset + len(chunk)] != chunk:
+                    return False
+                offset += len(chunk)
+        return offset == len(data)
+    except OSError:
+        return False
+
+
 class ImageFolderWriter:
     """把图片写进成品旁边的同名目录（「存到同名目录」模式）。
 
@@ -363,6 +416,7 @@ class ImageFolderWriter:
         self.directory: Path | None = None
         self.relative = ""
         self._names: set[str] = set()
+        self._files_by_stem: dict[tuple[str, str, int], _ImageCandidates] = {}
         self._serial = 0
         #: url -> 图片字节；``None`` 表示下不到（预取试过一次就不再重试）。
         self._data: dict[str, bytes | None] = {}
@@ -376,6 +430,36 @@ class ImageFolderWriter:
         folder = path.with_name(path.stem + ".files")
         self.directory = folder
         self.relative = folder.name
+        self._names.clear()
+        self._files_by_stem.clear()
+        self._serial = 0
+        self._data.clear()
+        self._paths.clear()
+        self.missing.clear()
+        try:
+            for item in folder.iterdir():
+                self._names.add(item.name.casefold())
+                try:
+                    info = item.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    self._index_file(item, info.st_size)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # exclusive create in write() remains the final guard if listing fails.
+            pass
+
+    def finish(self) -> None:
+        """释放当前文档的临时图片数据与映射。"""
+        self.directory = None
+        self.relative = ""
+        self._names.clear()
+        self._files_by_stem.clear()
+        self._serial = 0
+        self._data.clear()
+        self._paths.clear()
 
     def prefetch(
         self,
@@ -385,26 +469,35 @@ class ImageFolderWriter:
         check_cancel=None,
         workers: int = 6,
     ) -> None:
-        """并发预取一批图片（带进度与取消检查），供 :meth:`write` 直接取用。
+        """按有界批次并发下载并落盘，带进度与取消检查。
 
         HTML 与 EPUB 早就这么下了；Markdown 的「存到同名目录」原先在渲染正文时
         一张一张串行下，图多的串看起来像卡住，中途点取消也要等当前那张下完。
-        落盘文件名仍按渲染顺序分配，所以成品与串行下载时逐字节一致。
+        每批下载完成后按正文顺序落盘并释放字节，限制峰值内存且保持文件名顺序。
         """
         wanted: list[str] = []
         seen: set[str] = set()
         for url in urls:
-            if url and url not in seen and url not in self._data:
+            if url and url not in seen and url not in self._data and url not in self._paths:
                 seen.add(url)
                 wanted.append(url)
         if not wanted:
             return
+
+        def flush(batch: list[str]) -> None:
+            for url in batch:
+                if check_cancel is not None:
+                    check_cancel()
+                self.write(client, url)
+
         download_images(
             wanted,
             lambda url: self._data.__setitem__(url, fetch_image(client, url)),
             self._notify,
             check_cancel=check_cancel,
             workers=workers,
+            batch_size=workers,
+            after_batch=flush,
         )
 
     @property
@@ -412,8 +505,7 @@ class ImageFolderWriter:
         """有没有落盘位置（PDF 内存渲染、纯文本导出时是 False）。"""
         return self.directory is not None
 
-    def file_name(self, url: str, data: bytes) -> str:
-        """给要落盘的图起个不重名的文件名（保留原名词根，便于翻找）。"""
+    def _image_stem_suffix(self, url: str, data: bytes) -> tuple[str, str]:
         suffix = _MIME_EXT.get(guess_mime(url, data), ".img")
         stem = ""
         try:
@@ -422,12 +514,26 @@ class ImageFolderWriter:
             stem = ""
         stem = sanitize_filename(stem, fallback="") if stem else ""
         if not stem:
-            stem = f"img{len(self._names) + 1:03d}"
+            # 无文件名的地址按内容命名，监控刷新不受目录大小、帖子顺序影响。
+            stem = "img-" + hashlib.sha256(data).hexdigest()[:16]
+        return stem, suffix
+
+    def _index_file(self, path: Path, size: int) -> None:
+        stem, suffix = path.stem.casefold(), path.suffix.casefold()
+        # pic-7 可能是原名，也可能是 pic 撞名后的副本。只回溯最后一层，
+        # 兼容旧版跳号和原图自带编号的情况，如 pic-7-9。
+        base, _, serial = stem.rpartition("-")
+        numbered = base and serial.isascii() and serial.isdecimal() and not serial.startswith("0")
+        for key in (stem, base) if numbered else (stem,):
+            self._files_by_stem.setdefault((key, suffix, size), _ImageCandidates()).pending.append(path)
+
+    def _next_name(self, stem: str, suffix: str) -> str:
+        """保留原名词根，按出现顺序分配不重名的文件名。"""
         name = f"{stem}{suffix}"
-        while name in self._names:
+        while name.casefold() in self._names:
             self._serial += 1
             name = f"{stem}-{self._serial}{suffix}"
-        self._names.add(name)
+        self._names.add(name.casefold())
         return name
 
     def write(self, client: XdaoClient, url: str) -> str:
@@ -436,24 +542,56 @@ class ImageFolderWriter:
             return ""
         # 同一张图在多个楼层出现时只写一个文件、返回同一个相对路径：
         # HTML 的图片缓存本来就是这么做的，Markdown 以前会写出「同名-1.jpg」这种副本。
-        cached = self._paths.get(url)
-        if cached is not None:
-            return cached
+        if url in self._paths:
+            return self._paths[url]
         data = self.fetch(client, url)
         if not data:
+            self._paths[url] = ""
+            self._data.pop(url, None)
             self._remember(url, "图片下载失败")
             return ""
+        stem, suffix = self._image_stem_suffix(url, data)
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            name = self.file_name(url, data)
-            (self.directory / name).write_bytes(data)
+            target = self._store(stem, suffix, data)
         except OSError:
+            self._paths[url] = ""
             self._remember(url, "图片存不进目录")
             return ""
+        finally:
+            self._data.pop(url, None)
         # 相对地址一律用正斜杠；空格/中文按 URL 规则转义（Markdown 与浏览器都认）。
-        value = urllib.parse.quote(f"{self.relative}/{name}", safe="/")
+        value = urllib.parse.quote(f"{self.relative}/{target.name}", safe="/")
         self._paths[url] = value
         return value
+
+    def _store(self, stem: str, suffix: str, data: bytes) -> Path:
+        assert self.directory is not None
+        candidates = self._files_by_stem.get((stem.casefold(), suffix.casefold(), len(data)))
+        if candidates:
+            identical = candidates.find(data)
+            if identical is not None:
+                return identical
+        self.directory.mkdir(parents=True, exist_ok=True)
+        while True:
+            target = self.directory / self._next_name(stem, suffix)
+            try:
+                handle = target.open("xb")
+            except FileExistsError:
+                # prepare() 之后别的导出任务可能刚好写了同名文件。
+                if _same_file_bytes(target, data):
+                    self._index_file(target, len(data))
+                    return target
+                continue
+            try:
+                with handle:
+                    handle.write(data)
+            except OSError:
+                # 仅清理本次独占创建、未完整写入的文件，不能删掉撞名的旧文件。
+                with suppress(OSError):
+                    target.unlink()
+                raise
+            self._index_file(target, len(data))
+            return target
 
     def fetch(self, client: XdaoClient, url: str) -> bytes | None:
         """取图片字节：预取过的直接用缓存，没预取过的现下（失败也记下来不重试）。"""
