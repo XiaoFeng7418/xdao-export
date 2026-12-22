@@ -2,6 +2,12 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.5](docs/releases/RELEASE_NOTES_v0.25.5.md) · 修正合并导出的缺图清单与失败重试
+
+- CLI 和经典界面在写完合并文件后汇总缺图。三个入口均按串列缺页、按文件列缺图，不再多算一个串。
+- 合并保存失败不再误报成功，重试保留原输入。经典界面取消抓取不再写出半份合并文件。
+- 同一秒生成多份清单时自动编号；EPUB 清单说明未收录的图片，不再提示正文保留原链接。
+
 ## [v0.25.4](docs/releases/RELEASE_NOTES_v0.25.4.md) · 降低多图导出内存占用，保护已有成品
 
 - HTML、EPUB 写盘和 PDF 源文档分批内嵌图片。上一份成品缺图，不再影响下一份下载和统计。
