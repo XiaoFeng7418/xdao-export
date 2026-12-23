@@ -4191,7 +4191,7 @@ def test_fetch_leaf_cookie_gives_up_on_a_countdown_page_that_never_lands(monkeyp
     result = bl.fetch_leaf_cookie(session)  # type: ignore[arg-type]
     assert result.value is None
     assert time.monotonic() - started < 5.0, "等那一页等太久了"
-    assert "userhash" in result.detail
+    assert result.detail == "应用饼干后仍未读取到登录信息。请在当前窗口重新登录。"
 
 
 class _LateJarSession(_ScriptedSession):
@@ -4223,12 +4223,7 @@ def test_fetch_leaf_cookie_keeps_looking_for_the_cookie_to_land(monkeypatch) -> 
 
 
 def test_fetch_leaf_cookie_keeps_trying_after_the_page_was_bounced_to_login() -> None:
-    """被弹回登录页之后（``waiting_for_login=False``）要接着去领饼干，不能就此停手。
-
-    0.13.20 卡死的正是这一支：程序自己那一趟导出页导航把还没种上 userhash 的标签页弹到
-    了登录页，下一次读到的就是「登录页」，早退分支一进来就再也领不到饼干 —— 界面上每 5 秒
-    重复一句「这个窗口里还没登录（页面停在登录页）」，看着跟卡死没两样。
-    """
+    """站点自动返回登录页后，waiting_for_login=False 允许继续检查列表。"""
     session = _ScriptedSession(
         {bl.LOGIN_URL: _login_page_state(), COOKIE_LIST_URL: _login_page_state()},
         [],
@@ -4256,15 +4251,15 @@ def test_fetch_leaf_cookie_with_navigate_false_only_relooks_at_the_jar() -> None
     assert result.navigated is False
     assert on_login.navigations == []
     assert on_login.cookie_reads, "没读饼干罐"
-    # 页面停在登录页时照旧如实说「还没登录」：不导航不等于不看页面。
-    assert "还没登录" in result.detail
+    # 只读模式仍需区分等待用户登录与登录信息缺失。
+    assert result.detail == "请在当前浏览器窗口完成 X 岛登录。"
 
     elsewhere = "https://www.nmbxd1.com/Member/User/Index/index.html"
     on_home = _ScriptedSession(
         {elsewhere: {"url": elsewhere, "kind": "other", "ids": []}}, url=elsewhere
     )
     detail = bl.fetch_leaf_cookie(on_home, navigate=False).detail  # type: ignore[arg-type]
-    assert "userhash" in detail
+    assert detail == "尚未读取到登录信息。若页面显示已登录，请刷新后重试。"
     assert on_home.navigations == []
 
     ready = _ScriptedSession(cookies=[{"name": "userhash", "value": "ABC12345"}], url=bl.LOGIN_URL)
@@ -4273,7 +4268,7 @@ def test_fetch_leaf_cookie_with_navigate_false_only_relooks_at_the_jar() -> None
 
 
 def test_fetch_leaf_cookie_will_not_work_on_a_page_outside_the_site() -> None:
-    """用户自己把那个窗口导到别处去了：说清楚，别在别人的站点上做动作。"""
+    """离开站点时不要导航或在提示中显示用户正在访问的地址。"""
     outside = "https://example.com/"
     session = _ScriptedSession(
         {outside: {"url": outside, "kind": "other", "ids": []}}, url=outside
@@ -4282,11 +4277,11 @@ def test_fetch_leaf_cookie_will_not_work_on_a_page_outside_the_site() -> None:
     assert result.value is None
     assert result.navigated is False
     assert session.navigations == []
-    assert "example.com" in result.detail
+    assert result.detail == "请在当前浏览器窗口返回 X 岛登录页。"
 
 
 def test_fetch_leaf_cookie_reports_a_broken_session_instead_of_raising() -> None:
-    """会话断了：给一句人话（界面把它挂到窗口上），不要往上抛。"""
+    """浏览器通信失败时返回固定说明，不暴露底层异常内容。"""
 
     class Broken:
         def current_url(self) -> str:
@@ -4303,7 +4298,7 @@ def test_fetch_leaf_cookie_reports_a_broken_session_instead_of_raising() -> None
 
     result = bl.fetch_leaf_cookie(Broken())  # type: ignore[arg-type]
     assert result.value is None
-    assert "连接断了" in result.detail
+    assert result.detail == "无法与登录窗口通信。请确认窗口仍然打开。"
     # 只要值的老签名照样只回 None。
     assert bl.apply_leaf_cookie(Broken()) is None  # type: ignore[arg-type]
 
@@ -4777,23 +4772,22 @@ def test_apply_leaf_cookie_over_http_pours_the_jar_in_and_asks_for_a_cookie() ->
     assert client.applied == 1
 
 
-def test_apply_leaf_cookie_over_http_quotes_the_server_instead_of_raising() -> None:
-    """服务端那句人话要原样带出来 —— 界面会把它写进「程序试过的几步」，是唯一的书面线索。"""
+def test_apply_leaf_cookie_over_http_hides_server_error_text() -> None:
+    """站点返回的错误可能包含用户信息，不能显示原始内容。"""
     from xdao.client import XdaoError
 
-    client = _HttpClient(error=XdaoError("导出页里没有 userhash（这一块还没领过）"))
+    client = _HttpClient(error=XdaoError("fake-detail https://sample.invalid/private"))
     result = bl.apply_leaf_cookie_over_http([{"name": "a", "value": "b"}], client=client)
     assert result.value is None
-    assert result.detail == "导出页里没有 userhash（这一块还没领过）"
+    assert result.detail == "未能通过 HTTP 请求应用饼干。请在 X 岛确认登录状态和可用饼干。"
 
 
 def test_apply_leaf_cookie_over_http_reports_unexpected_errors_as_a_line() -> None:
-    """网络层的意外（不是 ``XdaoError``）也要变成一句人话，不能往上抛。"""
+    """网络异常应给出下一步建议，不显示异常原文。"""
     client = _HttpClient(error=RuntimeError("连接被重置"))
     result = bl.apply_leaf_cookie_over_http([{"name": "a", "value": "b"}], client=client)
     assert result.value is None
-    assert "走 HTTP 领饼干时出错" in result.detail
-    assert "连接被重置" in result.detail
+    assert result.detail == "登录请求失败。请检查网络连接后重试。"
 
 
 # ------------------------------------------------- 页面内 fetch 领饼干（v0.13.30）
@@ -4948,12 +4942,12 @@ def test_apply_leaf_cookie_in_browser_says_when_the_session_bounces_to_login() -
     }
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "弹回了登录页" in result.detail, result.detail
+    assert "返回了登录页" in result.detail, result.detail
     assert "重新登录" in result.detail, result.detail
 
 
-def test_apply_leaf_cookie_in_browser_quotes_a_jump_page_without_login() -> None:
-    """跳转提示页上有站点原话（「没有权限访问」之类）：原话要进诊断行。"""
+def test_apply_leaf_cookie_in_browser_hides_jump_page_message() -> None:
+    """提示用户在站内查看错误，避免将站点原文写入诊断信息。"""
     base = bl._cookie_action_base()
     session = _ScriptedSession(url=COOKIE_LIST_URL)
     session.fetch_pages = {
@@ -4965,11 +4959,11 @@ def test_apply_leaf_cookie_in_browser_quotes_a_jump_page_without_login() -> None
     }
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "没有权限访问" in result.detail, result.detail
+    assert result.detail == "站点未返回饼干列表。请在登录窗口查看站点提示。"
 
 
 def test_apply_leaf_cookie_in_browser_says_the_account_has_no_cookie() -> None:
-    """会话活着、列表就是空的：说「没认出可应用的饼干」，别冤枉登录。"""
+    """列表为空时提示检查可用饼干，不推断登录状态。"""
     base = bl._cookie_action_base()
     session = _ScriptedSession(url=COOKIE_LIST_URL)
     session.fetch_pages = {
@@ -4981,39 +4975,37 @@ def test_apply_leaf_cookie_in_browser_says_the_account_has_no_cookie() -> None:
     }
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "没认出可应用的饼干" in result.detail, result.detail
+    assert result.detail == "未找到可用饼干。请在 X 岛的「我的饼干」中确认。"
 
 
 def test_apply_leaf_cookie_in_browser_refuses_pages_it_cannot_use() -> None:
-    """窗口里没有可读页面、或者根本不在 X 岛：一句话，一个请求都不发。"""
+    """页面不可用时不发起请求，也不报告地址。"""
     session = _ScriptedSession()  # url="" —— 页面还没加载出来
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "没有可读的页面" in result.detail, result.detail
+    assert result.detail == "暂时无法读取当前页面。请等待页面加载完成。"
     assert session.evaluations == []
 
     session.url = "https://example.com/some/page"
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "不在 X 岛页面" in result.detail and "example.com" in result.detail
-    assert session.evaluations == [], "不该往别人家的页面里发 fetch"
+    assert result.detail == "请在当前浏览器窗口返回 X 岛登录页。"
+    assert session.evaluations == [], "站外页面不能发起站内请求"
 
-    # v0.13.33：地址读得到、host 却是空的（about:blank 这类）以前会直通 ——
-    # fetch 落在非站内文档里一块饼干也不发，站点必然弹回登录页，界面反过来
-    # 谎报「这个窗口里的登录没成」。这一支现在也当场拦下、如实说是标签不对。
+    # 空白页没有站内上下文，应与登录失效区分。
     session.url = "about:blank"
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "不在 X 岛页面" in result.detail and "about:blank" in result.detail
-    assert session.evaluations == [], "不该往空白页里发 fetch，更不该反咬「登录没成」"
+    assert result.detail == "请在当前浏览器窗口返回 X 岛登录页。"
+    assert session.evaluations == [], "空白页面不能发起站内请求"
 
 
 def test_apply_leaf_cookie_in_browser_reports_a_fetch_it_could_not_even_send() -> None:
-    """fetch 压根没送出去（CSP 拦脚本、页面正在换文档）：一句「没问动」，界面无感。"""
+    """脚本受限或文档切换时提示等待页面加载。"""
     session = _ScriptedSession(url=COOKIE_LIST_URL)
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "没问动" in result.detail, result.detail
+    assert result.detail == "暂时无法加载饼干列表。请等待页面加载完成后重试。"
     assert session.navigations == []
 
 
@@ -6232,16 +6224,16 @@ class _BlindSession(_ScriptedSession):
 
 
 def test_apply_leaf_cookie_in_browser_treats_an_unreadable_address_as_nothing() -> None:
-    """连当前地址都读不到：按「没有可读的页面」处理，一个请求都不发。"""
+    """当前地址不可读时不发起请求。"""
     session = _BlindSession()
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "没有可读的页面" in result.detail, result.detail
+    assert result.detail == "暂时无法读取当前页面。请等待页面加载完成。"
     assert session.evaluations == []
 
 
 def test_apply_leaf_cookie_in_browser_says_when_a_jump_page_could_not_be_fetched() -> None:
-    """列表页是「跳转提示」、跳过去那一趟 fetch 却没送出去：如实说没问动。"""
+    """识别到站点跳转后，报告目标页面加载失败。"""
     base = bl._cookie_action_base()
     session = _ScriptedSession(url=bl.COOKIE_SITE + bl.COOKIE_LIST_PATH)
     session.fetch_pages = {
@@ -6257,7 +6249,7 @@ def test_apply_leaf_cookie_in_browser_says_when_a_jump_page_could_not_be_fetched
     }
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "跳转提示" in result.detail and "没问动" in result.detail, result.detail
+    assert result.detail == "无法加载跳转后的页面。请刷新登录窗口后重试。"
 
 
 def test_apply_leaf_cookie_in_browser_accepts_a_table_without_links() -> None:
@@ -6291,7 +6283,7 @@ def test_apply_leaf_cookie_in_browser_accepts_a_table_without_links() -> None:
 
 
 def test_apply_leaf_cookie_in_browser_says_when_nothing_holds_a_value() -> None:
-    """switchTo 与 export 都问了、正文与罐里都没有 userhash：最后那句人话。"""
+    """应用后仍无登录信息时给出重新登录建议。"""
     base = bl._cookie_action_base()
     session = _ScriptedSession(url=bl.COOKIE_SITE + bl.COOKIE_LIST_PATH)
     session.fetch_pages = {
@@ -6313,7 +6305,7 @@ def test_apply_leaf_cookie_in_browser_says_when_nothing_holds_a_value() -> None:
     }
     result = bl.apply_leaf_cookie_in_browser(session)  # type: ignore[arg-type]
     assert result.value is None
-    assert "都没看到 userhash" in result.detail, result.detail
+    assert result.detail == "应用饼干后仍未读取到登录信息。请在当前窗口重新登录。"
 
 
 # ---------------------------------------------------------------- v0.22.5b
@@ -6650,13 +6642,13 @@ def test_fetch_leaf_cookie_survives_a_page_state_it_cannot_read(
     monkeypatch.setattr(bl, "_page_state", boom)
     result = bl.fetch_leaf_cookie(_ScriptedSession(cookies=[]), navigate=False)  # type: ignore[arg-type]
     assert result.value is None
-    assert "还是没有 userhash" in result.detail, result.detail
+    assert result.detail == "尚未读取到登录信息。若页面显示已登录，请刷新后重试。"
 
 
 def test_fetch_leaf_cookie_says_so_when_the_tab_is_on_another_site(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``navigate=False`` 时页面停在别的网站：点名那个站，让用户先回站内。"""
+    """只读模式遇到站外页面时提醒用户返回站内，不回显地址。"""
     monkeypatch.setattr(
         bl,
         "_page_state",
@@ -6664,7 +6656,7 @@ def test_fetch_leaf_cookie_says_so_when_the_tab_is_on_another_site(
     )
     result = bl.fetch_leaf_cookie(_ScriptedSession(cookies=[]), navigate=False)  # type: ignore[arg-type]
     assert result.value is None
-    assert "example.com" in result.detail, result.detail
+    assert result.detail == "请在当前浏览器窗口返回 X 岛登录页。"
 
 
 def test_cleanup_temp_profile_retries_before_giving_up(

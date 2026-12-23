@@ -993,32 +993,28 @@ def fetch_leaf_cookie(
             except CdpError:
                 state = {}
             if (state.get("kind") == "login" or state.get("login")) and waiting_for_login:
-                return LeafCookie(None, "这个窗口里还没登录（页面停在登录页）：先在里面登录 X 岛。")
+                return LeafCookie(None, "请在当前浏览器窗口完成 X 岛登录。")
             page_url = str(state.get("url") or "")
             host = urllib.parse.urlsplit(page_url).hostname or ""
             if host and "nmbxd1" not in host:
-                return LeafCookie(
-                    None, f"浏览器窗口里现在打开的不是 X 岛（{host}），先在里面对 X 岛登录。"
-                )
+                return LeafCookie(None, "请在当前浏览器窗口返回 X 岛登录页。")
             return LeafCookie(
                 None,
                 # 缓存页面可能仍显示上次登录的列表。
-                "自动取饼干这条路试过了：浏览器里还是没有 userhash。"
-                "你现在看到的页面可能是上次登录留下的缓存——请在这个窗口里回登录页，"
-                "重新提交账号密码验证码。",
+                "尚未读取到登录信息。若页面显示已登录，请刷新后重试。",
             )
         state = _page_state(session)
         if (state.get("kind") == "login" or state.get("login")) and waiting_for_login:
-            return LeafCookie(None, "这个窗口里还没登录（页面停在登录页）：先在里面登录 X 岛。")
+            return LeafCookie(None, "请在当前浏览器窗口完成 X 岛登录。")
         page_url = str(state.get("url") or "")
         host = urllib.parse.urlsplit(page_url).hostname or ""
         if host and "nmbxd1" not in host:
-            return LeafCookie(None, f"浏览器窗口里现在打开的不是 X 岛（{host}），先在里面对 X 岛登录。")
+            return LeafCookie(None, "请在当前浏览器窗口返回 X 岛登录页。")
         state, hops = _follow_jumps(session, state, 0)
         if state.get("login") and waiting_for_login:
             # 返回实际导航状态，供界面控制重试间隔。
             return LeafCookie(
-                None, "跟着站点的跳转回到了登录页 —— 这个窗口里的登录没成。", hops > 0
+                None, "站点已返回登录页。请在当前窗口完成登录。", hops > 0
             )
         if not state.get("ids") and COOKIE_LIST_PATH not in str(state.get("url") or ""):
             # 论坛和用户首页通常不含列表，需导航到列表页。
@@ -1026,7 +1022,7 @@ def fetch_leaf_cookie(
             state, hops = _follow_jumps(session, _page_state(session), hops)
             if state.get("login"):
                 return LeafCookie(
-                    None, "打开「饼干」页被弹回了登录页 —— 这个窗口里的登录没成。", True
+                    None, "查看饼干列表时返回了登录页。请在当前窗口重新登录。", True
                 )
         ids = [str(item) for item in (state.get("ids") or []) if str(item).strip()]
         if not ids:
@@ -1034,10 +1030,10 @@ def fetch_leaf_cookie(
             links = int(state.get("links") or 0)
             if state.get("kind") == "empty" or (rows == 0 and links == 0):
                 return LeafCookie(
-                    None, "「饼干」页里没有可以应用的饼干（这个账号可能还没领过一块）。", True
+                    None, "未找到可用饼干。请在 X 岛的「我的饼干」中确认。", True
                 )
             return LeafCookie(
-                None, f"「饼干」页的写法没认出来（{rows} 行 / {links} 个链接）。", True
+                None, f"无法识别饼干列表（{rows} 行，{links} 个链接）。请刷新页面后重试。", True
             )
         last = ids[-1]
         href = str(state.get("href") or "") or (
@@ -1056,9 +1052,9 @@ def fetch_leaf_cookie(
         value = userhash_from_export_text(_page_text(session))
         if value:
             return LeafCookie(value, "", True)
-        return LeafCookie(None, "应用了饼干，但浏览器里始终没出现 userhash。", True)
-    except CdpError as exc:
-        return LeafCookie(None, f"跟浏览器打交道时出错：{exc}", True)
+        return LeafCookie(None, "应用饼干后仍未读取到登录信息。请在当前窗口重新登录。", True)
+    except CdpError:
+        return LeafCookie(None, "无法与登录窗口通信。请确认窗口仍然打开。", True)
 
 
 def apply_leaf_cookie(session: "CDPSession") -> str | None:
@@ -1350,10 +1346,10 @@ def apply_leaf_cookie_over_http(
     try:
         session_client.import_cookies(cookies)
         value = session_client.apply_cookie()
-    except XdaoError as exc:
-        return LeafCookie(None, str(exc))
-    except Exception as exc:  # noqa: BLE001  将网络异常转换为界面提示
-        return LeafCookie(None, f"走 HTTP 领饼干时出错：{exc}")
+    except XdaoError:
+        return LeafCookie(None, "未能通过 HTTP 请求应用饼干。请在 X 岛确认登录状态和可用饼干。")
+    except Exception:  # noqa: BLE001  避免在界面和日志中显示异常原文
+        return LeafCookie(None, "登录请求失败。请检查网络连接后重试。")
     return LeafCookie(value, "")
 
 
@@ -1499,19 +1495,16 @@ def apply_leaf_cookie_in_browser(
     except Exception:  # noqa: BLE001  当前地址不可用
         current = ""
     if not current:
-        return LeafCookie(None, "浏览器窗口里现在没有可读的页面，页面内领饼干这条路走不了。")
+        return LeafCookie(None, "暂时无法读取当前页面。请等待页面加载完成。")
     host = urllib.parse.urlsplit(current).hostname or ""
     if "nmbxd1" not in host:
         # 空白页和无主机名的文档缺少站内同源上下文，应与登录失效区分。
-        return LeafCookie(
-            None,
-            f"程序挂的这个标签现在不在 X 岛页面（{current[:120]}），先等它回到站内再领。",
-        )
+        return LeafCookie(None, "请在当前浏览器窗口返回 X 岛登录页。")
 
     index_url = f"{_cookie_action_base()}index.html"
     page = _fetch_in_page(session, index_url)
     if page is None:
-        return LeafCookie(None, "在浏览器页面里问「饼干」列表没问动（页面可能正在换地址）。")
+        return LeafCookie(None, "暂时无法加载饼干列表。请等待页面加载完成后重试。")
     final_url = str(page.get("url") or index_url)
     text = str(page.get("text") or "")
     hops = 0
@@ -1521,7 +1514,7 @@ def apply_leaf_cookie_in_browser(
             break
         nxt = _fetch_in_page(session, urllib.parse.urljoin(final_url, target))
         if nxt is None:
-            return LeafCookie(None, "跟着站点的「跳转提示」页走时，页面内 fetch 没问动。")
+            return LeafCookie(None, "无法加载跳转后的页面。请刷新登录窗口后重试。")
         page = nxt
         final_url = str(page.get("url") or final_url)
         text = str(page.get("text") or "")
@@ -1539,18 +1532,13 @@ def apply_leaf_cookie_in_browser(
     if not ids:
         if "login" in final_url:
             message = XdaoClient.jump_page_message(text)
-            detail = f"X 岛回话：{message}。" if message else "X 岛把页面弹回了登录页。"
-            return LeafCookie(
-                None,
-                f"在浏览器页面里问「饼干」列表也被弹回了登录页（{detail}）—— "
-                "这个窗口里的登录没成。请重新登录。",
-            )
+            # 站点提示可能包含个人信息，仅在浏览器中查看原文。
+            detail = "请查看站点提示并重新登录。" if message else "请在当前窗口重新登录。"
+            return LeafCookie(None, f"查看饼干列表时返回了登录页。{detail}")
         message = XdaoClient.jump_page_message(text)
         if message:
-            return LeafCookie(None, f"浏览器页面里没能读到「饼干」列表（X 岛回话：{message}）。")
-        return LeafCookie(
-            None, "浏览器页面里的「饼干」列表没认出可应用的饼干（这个账号可能还没领过一块）。"
-        )
+            return LeafCookie(None, "站点未返回饼干列表。请在登录窗口查看站点提示。")
+        return LeafCookie(None, "未找到可用饼干。请在 X 岛的「我的饼干」中确认。")
 
     cookie_id = re.sub(r"\.html?$", "", ids[0], flags=re.IGNORECASE)
     # 请求失败时站点可能已经完成更新，继续检查最终结果。
@@ -1561,4 +1549,4 @@ def apply_leaf_cookie_in_browser(
         value = read_userhash_cookie(session, urls)
     if value:
         return LeafCookie(value, "")
-    return LeafCookie(None, "浏览器里应用了饼干，可导出页正文和罐里都没看到 userhash。")
+    return LeafCookie(None, "应用饼干后仍未读取到登录信息。请在当前窗口重新登录。")
