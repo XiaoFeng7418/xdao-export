@@ -116,7 +116,7 @@ _open_utf8_console()
 
 
 def selftest(json_output: bool = False, offline: bool = False, browser: bool = False) -> int:
-    """检查本机环境，在线模式下另测接口连接。
+    """检查本机环境，在线模式下另测接口连接和示例串读取。
 
     默认只查找浏览器可执行文件。指定 browser=True 时还会启动浏览器。
     """
@@ -127,12 +127,15 @@ def selftest(json_output: bool = False, offline: bool = False, browser: bool = F
         for line in preflight.environment_lines():
             print(line)
         print("")
+        print("正在检查本机环境…")
     report.extend(preflight.run_local_checks().checks)
     if browser:
         if not json_output:
-            print("正在检查浏览器能否启动，检查结束后将自动关闭…")
+            print("正在测试浏览器启动和响应，测试结束后将自动关闭本次启动的浏览器。")
         report.extend(preflight.browser_start_checks().checks)
     if not offline:
+        if not json_output:
+            print("正在检查接口连接并读取示例串…")
         report.extend(preflight.run_network_checks())
     if json_output:
         print(report.to_json())
@@ -157,10 +160,9 @@ def check_browser(json_output: bool = False) -> int:
     if not json_output:
         print(f"程序版本：{xdao_version}")
         if explicit:
-            print(f"优先检查设置中指定的浏览器：{explicit}")
-        else:
-            print("依次检查系统默认浏览器、Edge 和 Chrome。")
-        print("检查时会短暂启动浏览器，完成后自动关闭。")
+            print(f"优先测试「PDF 浏览器」中指定的路径：{explicit}")
+        print("依次测试浏览器启动和响应，首个通过后停止。")
+        print("测试结束后将自动关闭本次启动的浏览器。")
         print("")
     report = browser_check.check_all(explicit, progress=progress)
     print(report.to_json() if json_output else report.render())
@@ -445,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--selftest",
         action="store_true",
-        help="检查配置目录、缓存目录、导出目录、浏览器和导出格式，再测试接口连接",
+        help="检查本机环境、接口连接和示例串读取。默认只查找浏览器路径。",
     )
     parser.add_argument(
         "--selftest-json",
@@ -455,17 +457,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="与 --selftest 一起使用，仅检查本机环境",
+        help="与 --selftest 或 --selftest-json 一起使用，跳过联网检查",
     )
     parser.add_argument(
         "--check-browser",
         action="store_true",
-        help="短暂启动浏览器，检查能否正常运行。与 --selftest 一起使用时，将启动检查加入自检。",
+        help="短暂启动浏览器并测试调试端口响应。可与 --selftest 或 --selftest-json 一起使用。",
     )
     parser.add_argument(
         "--check-browser-json",
         action="store_true",
-        help="以 JSON 格式输出浏览器启动检查结果",
+        help="以 JSON 格式输出浏览器启动和响应测试结果",
     )
     parser.add_argument(
         "--check-update",

@@ -982,7 +982,8 @@ def test_selftest_offline_never_touches_the_network(monkeypatch, capsys):
     assert called == [], "--offline 时不该跑联网那两条"
     printed = capsys.readouterr().out
     assert "程序版本：" in printed
-    assert "配置目录" in printed
+    assert "[通过] 配置目录" in printed
+    assert "正在检查接口连接" not in printed
 
 
 def test_selftest_runs_the_network_checks_by_default(monkeypatch, capsys):
@@ -992,7 +993,9 @@ def test_selftest_runs_the_network_checks_by_default(monkeypatch, capsys):
 
     assert code == 0
     assert called == ["network"]
-    assert "联网·接口连接" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "正在检查接口连接" in printed
+    assert "联网·接口连接" in printed
 
 
 def test_selftest_returns_one_when_something_is_broken(monkeypatch, capsys):
@@ -1001,7 +1004,7 @@ def test_selftest_returns_one_when_something_is_broken(monkeypatch, capsys):
     code = main(["--selftest", "--offline"])
 
     assert code == 1
-    assert "[不行]" in capsys.readouterr().out
+    assert "[失败] 配置目录" in capsys.readouterr().out
 
 
 def test_selftest_json_is_valid_json_without_the_header(monkeypatch, capsys):
@@ -1021,6 +1024,28 @@ def test_offline_alone_is_refused_instead_of_opening_the_gui(monkeypatch, capsys
     code = main(["--offline"])
     assert code == 2
     assert "必须与 --selftest 或 --selftest-json 一起使用" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_check_browser_progress_is_text_only(ok, monkeypatch, capsys):
+    from xdao import browser_check
+
+    patch_offline(monkeypatch)
+
+    def fake_check(explicit, *, progress):
+        progress("正在测试示例浏览器…")
+        check = browser_check.BrowserCheck("示例浏览器", "example.exe", ok, "测试结果")
+        return browser_check.BrowserReport([check])
+
+    monkeypatch.setattr(browser_check, "check_all", fake_check)
+    expected_code = 0 if ok else 1
+    assert main(["--check-browser"]) == expected_code
+    printed = capsys.readouterr().out
+    assert "正在测试示例浏览器" in printed
+    assert ("[通过]" if ok else "[失败]") in printed
+
+    assert main(["--check-browser-json"]) == expected_code
+    assert json.loads(capsys.readouterr().out)["ok"] is ok
 
 
 # ---------- 新版本检查（--check-update 这条路） ----------
