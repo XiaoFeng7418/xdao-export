@@ -89,11 +89,6 @@ class ExportForm:
         gui.wrap_to_width(hint, minimum=80)
         urls_field = FlatText(input_card.body, height=4, font=gui.BODY_FONT)
         urls_field.pack(fill="x", pady=(theme.gap(1.5), 0))
-        # 只参考视口高度，避免展开筛选、出现滚动条时输入区反复伸缩。
-        inner.master.bind(
-            "<Configure>", lambda event: urls_field.fit_height(round(event.height * 0.30), max_lines=12),
-            add="+",
-        )
         self.urls_text = urls_field.text
         self.urls_text.bind("<<Modified>>", self._update_input_hint)
         bind_form_text(self.urls_text, self._start_from_input)
@@ -275,6 +270,20 @@ class ExportForm:
         )
         self.cache_label.pack(side="left", fill="x", expand=True)
         gui.wrap_to_width(self.cache_label, minimum=80)
+
+        def fit_input(_event: tk.Event) -> None:
+            # 卡片和内嵌画布依次更新尺寸，避免拿新输入框与旧表单的高度相减。
+            if urls_field.winfo_height() != urls_field.winfo_reqheight():
+                return
+            # 按收起筛选时的其余控件高度计算，展开仅增加滚动范围，不推移开关。
+            # grid_bbox 包括筛选行的外边距，收起时该行高度自动变为零。
+            extra = fields.grid_bbox(0, 4, 1, 4)[3]
+            rest = inner.winfo_reqheight() - urls_field.winfo_reqheight() - extra
+            available = inner.master.winfo_height() - rest - theme.gap(2)
+            urls_field.fit_height(available, max_lines=12)
+
+        inner.bind("<Configure>", fit_input, add="+")
+        inner.master.bind("<Configure>", fit_input, add="+")
         bind_scroll_area(inner.master)
 
         # 固定操作栏独立于滚动区。
@@ -331,8 +340,12 @@ class ExportForm:
             width=theme.settings_column_width(),
             height=theme.SETTINGS_VIEWPORT_HEIGHT,
         )
-        canvas.pack(side="left", fill="both", expand=True)
         scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        # 留出滚动条位置，避免显示滚动条时字段换行、输入框变矮又触发滚动条消失。
+        holder.rowconfigure(0, weight=1)
+        holder.columnconfigure(0, weight=1)
+        holder.columnconfigure(1, minsize=scroll.winfo_reqwidth() + theme.gap(1))
+        canvas.grid(row=0, column=0, sticky="nsew")
         inner = ttk.Frame(canvas)
         window = canvas.create_window(0, 0, anchor="nw", window=inner)
         canvas.configure(yscrollcommand=scroll.set)
@@ -351,9 +364,9 @@ class ExportForm:
             if needed != self._scroll_needed:
                 self._scroll_needed = needed
                 if needed:
-                    scroll.pack(side="right", fill="y", before=canvas, padx=(theme.gap(1), 0))
+                    scroll.grid(row=0, column=1, sticky="nse")
                 else:
-                    scroll.pack_forget()
+                    scroll.grid_remove()
 
         inner.bind("<Configure>", sync)
         canvas.bind("<Configure>", sync)

@@ -345,6 +345,51 @@ def test_thread_input_uses_spare_height_without_scrolling_the_form(app: gui.App)
     assert not app._scroll_needed
 
 
+@pytest.mark.parametrize("font_scale", [1.0, 1.3])
+def test_thread_input_fits_remaining_space_without_moving_the_filter_toggle(app: gui.App, font_scale: float) -> None:
+    scale = theme.font_scale()
+    try:
+        app.switch_font_scale(font_scale, persist=False)
+        app.cache_info_var.set("缓存：3 个串 · 42 张图片 · 8.6 MB\n演示目录")
+        app.root.minsize(940, 680)
+        for size in ("940x680", "1320x900", "940x680"):
+            app.root.geometry(size)
+            _settle(app)
+            canvas = scroll_canvas(app)
+            field = app.urls_text.master.master
+            lines = int(app.urls_text.cget("height"))
+            assert 4 <= lines <= 12
+            spare = canvas.winfo_height() - canvas.winfo_children()[0].winfo_reqheight()
+            if lines > 4:
+                assert not app._scroll_needed
+            if lines < 12:
+                assert spare < field.winfo_reqheight() / lines + theme.gap(2)
+            toggle_y = app._advanced_toggle.winfo_rooty()
+            for _ in range(2):
+                app.toggle_advanced_options()
+                _settle(app)
+                assert app._advanced_toggle.winfo_rooty() == toggle_y
+                assert int(app.urls_text.cget("height")) == lines
+    finally:
+        theme.set_font_scale(scale)
+
+
+def test_opening_filters_does_not_shrink_input_when_scrollbar_wraps_fields(app: gui.App) -> None:
+    scale = theme.font_scale()
+    try:
+        app.switch_font_scale(1.5, persist=False)
+        app.cache_info_var.set("缓存：3 个串 · 42 张图片 · 8.6 MB\n演示目录")
+        app.root.minsize(940, 680)
+        app.root.geometry("965x830")
+        _settle(app)
+        before = app.urls_text.winfo_height()
+        app.toggle_advanced_options()
+        _settle(app)
+        assert app.urls_text.winfo_height() == before
+    finally:
+        theme.set_font_scale(scale)
+
+
 @pytest.mark.parametrize(
     ("sequence", "event_kwargs", "direction"),
     [
