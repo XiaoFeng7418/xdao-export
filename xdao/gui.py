@@ -29,6 +29,7 @@ from . import pdf_opts as pdf_opts, theme, watch_list as watch_list
 from .appinfo import WINDOW_TITLE
 from .cache import (
     PAGE_WORKERS_MAX as PAGE_WORKERS_MAX,
+    SAFETY_MAX_PAGES,
     CachedThreadFetcher as CachedThreadFetcher,
     filter_until_thread_id as filter_until_thread_id,
     parse_thread_id,
@@ -110,10 +111,7 @@ from .widgets import (
     StatusPill as StatusPill,
 )
 
-# 当前配色（切换主题时由 refresh_colors 重新绑定）。**代码里一律用 _PAL，
-# 不要再从 theme 直接 import PALETTE** —— 那样拿到的是导入期的旧对象，
-# 换肤后新画出来的控件会继续用旧色（这是测试中曾出现的坑：切到深色后日志框
-# 还是浅色 #f7f9fc）。
+# 切换主题时重新绑定 _PAL，避免自绘控件继续使用旧调色板。
 _PAL = theme.PALETTE
 
 # 旧版扩展通过 gui.CARD 等名称读色。只在访问时解析，不再维护第二组可变状态。
@@ -137,19 +135,11 @@ def __getattr__(name: str) -> str:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# 「①输入串网址」里那两个导出范围输入的说明文字。写成模块级常量是为了让用例能
-# 直接核对文案（尤其是截止那个必须写明**含它**：写含糊了用户会以为是不含）。
-# 「含它」这三个字不是啰嗦：抓到某个串号为止时，差一个号就把整整一段丢掉，
-# 是这类功能最容易让人误判的地方。
-# 这段说明刻意压得很短：左栏在最小窗口（940x680）下只剩几十像素余量，
-# 多一层换行就会把「开始导出」挤出可视区、逼出滚动条。两段拼成一行显示。
-# 截止按串号大小判断，不按清单行号。
-MAX_PAGES_HINT = "留空或 0 = 不限；"
-UNTIL_THREAD_ID_HINT = "串号上限（含它），更大的跳过。"
-#: 页数上限输入框旁边的单位。
+# 截止按串号大小判断，与清单行号无关。
+MAX_PAGES_HINT = f"留空或填 0，最多 {SAFETY_MAX_PAGES} 页。"
+UNTIL_THREAD_ID_HINT = "含截止串号，跳过更大的串号。"
 MAX_PAGES_UNIT = "页"
-#: 串号截止输入框旁边的提示：那三个字必须出现（见上）。
-UNTIL_THREAD_ID_UNIT = "（含它）"
+UNTIL_THREAD_ID_UNIT = "（含该串）"
 #: 支持选择图片处理方式的格式。TXT 不提供此选项。
 IMAGE_MODE_FORMATS = ("html", "pdf", "epub", "markdown")
 #: 只有 HTML 和 Markdown 能将图片保存到独立目录。
@@ -176,14 +166,14 @@ def _describe_export_range(
     max_pages: int, until_thread_id: int | None, skipped: list[str]
 ) -> str:
     """记录页数上限和截止串号，便于核对导出是否完整。"""
-    range_text = "全部页" if max_pages <= 0 else f"最多 {max_pages} 页"
+    range_text = f"默认最多 {SAFETY_MAX_PAGES} 页" if max_pages <= 0 else f"最多 {max_pages} 页"
     if until_thread_id is None:
-        until_text = "不按串号截止"
+        until_text = "串号不限"
     else:
-        until_text = f"导到串号 {until_thread_id} 为止（含它）"
+        until_text = f"串号上限 {until_thread_id}（含上限）"
         if skipped:
-            until_text += f"，跳过它之后的 {len(skipped)} 个串"
-    return f"导出范围：{range_text}；{until_text}。"
+            until_text += f"，跳过 {len(skipped)} 个超出上限的串"
+    return f"导出范围：{range_text}，{until_text}。"
 
 
 def refresh_colors() -> None:
@@ -1411,7 +1401,7 @@ class App(
         return self.settings.parse_hashes(self.hashes_var.get())
 
     def max_pages_limit(self) -> int:
-        """界面上填的页数上限；留空或 0 表示不限（0 就是抓取层的"不限"）。"""
+        """留空或填 0 时使用抓取器的默认安全上限。"""
         return _max_pages_text(self.max_pages_var.get())
 
     def until_thread_id(self) -> int | None:

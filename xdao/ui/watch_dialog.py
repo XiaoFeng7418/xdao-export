@@ -8,7 +8,7 @@ from tkinter import filedialog, font, messagebox, ttk
 from typing import TYPE_CHECKING
 
 from .. import theme, watch_list
-from ..cache import parse_thread_id
+from ..cache import SAFETY_MAX_PAGES, parse_thread_id
 from ..exporters import EXPORTERS
 from ..watcher import WatchTarget
 from ..widgets import Card, Divider
@@ -122,7 +122,7 @@ class WatchDialog(tk.Toplevel):
         self.verify_var = tk.BooleanVar(master=self, value=self.app.settings.verify_cached)
         ttk.Checkbutton(
             schedule,
-            text="校验旧楼层（每轮多一次请求）",
+            text="校验缓存末页（可能多一次请求）",
             variable=self.verify_var,
         ).pack(side="left", padx=(theme.gap(2.5), 0))
 
@@ -491,7 +491,7 @@ class WatchEditDialog(tk.Toplevel):
         pages_row.grid(row=3, column=1, sticky="ew")
         ttk.Entry(pages_row, textvariable=self.pages_var, width=8, font=gui.BODY_FONT).pack(side="left")
         ttk.Label(
-            pages_row, text="留空或填 0 表示不限", style="CardMuted.TLabel"
+            pages_row, text=f"留空或填 0，最多 {SAFETY_MAX_PAGES} 页", style="CardMuted.TLabel"
         ).pack(side="left", padx=(theme.gap(1.5), 0))
 
         note = ttk.Label(
@@ -540,11 +540,11 @@ class WatchEditDialog(tk.Toplevel):
             max_pages = int(raw_pages) if raw_pages else 0
         except ValueError:
             messagebox.showwarning(
-                "提示", f"页数上限无效：{raw_pages}。请输入正整数或 0（不限）。", parent=self
+                "提示", f"页数上限无效：{raw_pages}。请输入非负整数。", parent=self
             )
             return
         if max_pages < 0:
-            messagebox.showwarning("提示", "页数上限不能为负数（0 表示不限）。", parent=self)
+            messagebox.showwarning("提示", f"页数上限不能为负数。填 0 时最多 {SAFETY_MAX_PAGES} 页。", parent=self)
             return
 
         target = self.target

@@ -267,14 +267,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "xdao", "bog"],
         help="默认自动识别站点，也可指定 xdao 或 bog",
     )
+    from xdao.cache import PAGE_WORKERS_MAX, SAFETY_MAX_PAGES
+
     parser.add_argument(
         "--max-pages",
         type=_page_limit,
         default=None,
         metavar="N",
-        help="每个串最多抓取 N 页（含首页），0 表示使用默认安全上限",
+        help=f"每串最多抓取 N 页（含首页），填 0 时默认最多 {SAFETY_MAX_PAGES} 页",
     )
-    from xdao.cache import PAGE_WORKERS_MAX
 
     parser.add_argument(
         "--page-workers",
@@ -673,7 +674,7 @@ def _merge_thread_sources(args: argparse.Namespace) -> tuple[list[str], list[str
 
 def run_cli(args: argparse.Namespace) -> int:
     """执行命令行导出或监控并返回进程退出码。"""
-    from xdao.cache import CachedThreadFetcher, filter_until_thread_id
+    from xdao.cache import SAFETY_MAX_PAGES, CachedThreadFetcher, filter_until_thread_id
     from xdao.client import XdaoClient, XdaoError
     from xdao.export_report import (
         ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
@@ -804,7 +805,7 @@ def run_cli(args: argparse.Namespace) -> int:
     if hashes:
         print(f"只看饼干：{'、'.join(hashes)}")
     # 输出配置和命令行合并后实际生效的范围，避免误将限页结果视为全串。
-    range_text = "全部页" if max_pages <= 0 else f"最多 {max_pages} 页"
+    range_text = f"默认最多 {SAFETY_MAX_PAGES} 页" if max_pages <= 0 else f"最多 {max_pages} 页"
     if until_thread_id is None:
         until_text = "串号不限"
     else:

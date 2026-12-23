@@ -50,8 +50,7 @@ DEFAULT_PDF_BACKGROUND = True
 DEFAULT_PDF_PAGE_RANGES = ""
 
 # ---------- 导出范围的默认值 ----------
-# 页数上限：0 表示不限。它与 xdao/cache.py 里那道安全阀（SAFETY_MAX_PAGES）
-# 是两件事 —— 用户没填时仍然保留安全阀，填了更小的值就以用户填的为准。
+# 0 表示使用 cache.SAFETY_MAX_PAGES，正整数可指定更小或更大的上限。
 DEFAULT_MAX_PAGES = 0
 # 串号截止：空串表示不截止；「含它」的语义见 cache.filter_until_thread_id。
 DEFAULT_UNTIL_THREAD_ID = ""
@@ -192,7 +191,6 @@ class AppSettings:
     pdf_browser: str = ""
 
     # ---------- 导出范围 ----------
-    # 每个串最多抓几页：0＝不限（仍受 cache.SAFETY_MAX_PAGES 那道安全阀约束）
     max_pages: int = DEFAULT_MAX_PAGES
     # 抓到该串号为止（**含它**）；空串＝不截止。串号从网址里解析。
     until_thread_id: str = DEFAULT_UNTIL_THREAD_ID
@@ -291,7 +289,6 @@ class AppSettings:
             image_mode if image_mode in ("embed", "url", "drop", "folder") else "embed"
         )
         self.pdf_browser = str(data.get("pdf_browser") or "")
-        # 页数上限：0 是合法值（＝不限），所以不能走 _as_int 的"非正数回落默认"。
         self.max_pages = _max_pages(data.get("max_pages"), DEFAULT_MAX_PAGES)
         self.until_thread_id = _until_thread_id(
             data.get("until_thread_id"), DEFAULT_UNTIL_THREAD_ID
@@ -441,11 +438,7 @@ def _as_int(value, fallback: int) -> int:
 
 
 def _max_pages(value, fallback: int) -> int:
-    """页数上限：认不出来的值回落默认；负数当坏值。
-
-    0 是**合法值**（＝不限页数），所以不能借用 ``_as_int`` 那套"非正数回落"的
-    写法 —— 借了就会把用户特意填的 0 悄悄换成默认值。
-    """
+    """保留 0 和正整数。无效值使用 fallback。"""
     try:
         result = int(value)
     except (TypeError, ValueError):

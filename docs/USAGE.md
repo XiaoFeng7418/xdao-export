@@ -132,7 +132,7 @@ python main.py 50000001 -f pdf --pdf-margin-mm 10 --pdf-scale 1.2 --pdf-pages "1
 python main.py 50000001 --watch --interval 600 -f html
 python main.py https://bog.ac/t/7001234 --site bog --watch --interval 600 -f html
 
-# 关闭通知；校验旧楼层编辑会额外请求
+# 关闭通知，并在复用缓存时校验末页
 python main.py 50000001 --watch --no-notify --verify
 
 # 导出、合并导入、替换导入监控列表
@@ -167,7 +167,7 @@ python main.py --watch-import watch-list.json --watch-import-replace
 | `--site` | `auto` / `xdao` / `bog`，默认按输入自动识别站点 |
 | `--scope` / `--hashes` | `all` 或 `po` / 指定发言饼干筛选 |
 | `--max-pages` | 每串最多页数。填 0 表示不另设上限，程序默认保护上限为 5000 页 |
-| `--until` | 串号上限（含它）；跳过串号更大的串，保持清单顺序 |
+| `--until` | 保留串号小于或等于上限的串，保持清单顺序 |
 | `--page-workers` | 同时抓页数 1–6，默认 2；限流时自动退回顺序抓取 |
 | `--font-size` | HTML / PDF / EPUB 正文字号 10–28（CSS 像素），默认 14 |
 | `--template` | 文件名模板 |

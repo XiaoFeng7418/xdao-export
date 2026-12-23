@@ -924,7 +924,7 @@ def test_watch_import_reports_skipped_entries(watch_settings, tmp_path, capsys):
     assert code == 0
     printed = capsys.readouterr().out
     assert "跳过" in printed
-    assert "格式认不出：docx" in printed
+    assert "导出格式无效：docx" in printed
 
 
 def test_watch_import_bad_file_exits_with_two(watch_settings, tmp_path, capsys):
@@ -1147,7 +1147,7 @@ def test_offline_with_check_update_is_refused(monkeypatch, capsys):
 
 
 def test_parser_max_pages_accepts_zero_and_rejects_junk():
-    """``--max-pages`` 认非负整数；0 表示不限，写错当场报错而不是静默忽略。"""
+    """``--max-pages`` 认非负整数；0 表示默认安全上限，无效值报错。"""
     assert build_parser().parse_args(["50000001", "--max-pages", "0"]).max_pages == 0
     assert build_parser().parse_args(["50000001", "--max-pages", "3"]).max_pages == 3
     assert build_parser().parse_args(["50000001"]).max_pages is None  # 没给就用配置
@@ -1312,8 +1312,8 @@ def test_max_pages_reaches_the_fetcher(out_dir, monkeypatch):
     assert [kwargs["max_pages"] for _, kwargs in calls] == [2]
 
 
-def test_max_pages_defaults_to_unlimited(out_dir, monkeypatch):
-    """没给 ``--max-pages`` 时传 0（不限）：那道 5000 页的安全阀留给抓取层。"""
+def test_max_pages_defaults_to_safety_limit(out_dir, monkeypatch, capsys):
+    """不指定页数时显示默认安全上限。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1323,6 +1323,7 @@ def test_max_pages_defaults_to_unlimited(out_dir, monkeypatch):
 
     assert code == 0
     assert [kwargs["max_pages"] for _, kwargs in calls] == [0]
+    assert f"默认最多 {cache_module.SAFETY_MAX_PAGES} 页" in capsys.readouterr().out
 
 
 def test_max_pages_falls_back_to_the_saved_setting(out_dir, monkeypatch):

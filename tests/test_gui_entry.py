@@ -925,7 +925,7 @@ class _FakeApp:
         return False
 
     def max_pages_limit(self) -> int:
-        """导出范围：0＝不限页数（与真 App 上那条路径同一个语义）。"""
+        """使用默认页数上限。"""
         return 0
 
     def until_thread_id(self):
@@ -1110,20 +1110,16 @@ def _patch_gui_export(monkeypatch) -> list[tuple[str, dict]]:
 
 
 def test_untils_hint_says_the_cutoff_thread_is_included():
-    """界面文案必须写明「含它」—— 这是这个功能最容易误解的地方。
-
-    界面上那行说明是 ``MAX_PAGES_HINT + UNTIL_THREAD_ID_HINT``（左栏高度紧，
-    两段拼一行），所以这里按拼好的原文检查。
-    """
+    """范围提示说明默认页数和截止串号的边界。"""
     hint = gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT
-    assert "含它" in hint
-    assert "含它" in gui.UNTIL_THREAD_ID_UNIT
-    assert "不限" in hint  # 页数上限留空/0 = 不限
-    assert "跳过" in hint  # 截止后面的串会被跳过
+    assert "含截止串号" in hint
+    assert "含" in gui.UNTIL_THREAD_ID_UNIT
+    assert f"留空或填 0，最多 {gui.SAFETY_MAX_PAGES} 页" in hint and "不限" not in hint
+    assert "跳过更大的串号" in hint
 
 
 def test_max_pages_text_parses_user_input():
-    """页数上限框：留空/0/坏值都当"不限"（0），正数原样。"""
+    """留空或无效输入返回 0，正数原样保留。"""
     assert gui._max_pages_text("") == 0
     assert gui._max_pages_text("  ") == 0
     assert gui._max_pages_text("0") == 0
@@ -1162,7 +1158,7 @@ def test_app_reads_the_range_inputs_from_its_own_variables():
 
 
 def test_gui_export_passes_max_pages_to_the_fetcher(artifacts_dir, monkeypatch):
-    """界面上的页数上限要交给抓取层；没填时传 0（不限，安全阀仍在抓取层）。"""
+    """将界面中填写的页数上限传给抓取器。"""
     calls = _patch_gui_export(monkeypatch)
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
@@ -1174,8 +1170,8 @@ def test_gui_export_passes_max_pages_to_the_fetcher(artifacts_dir, monkeypatch):
     assert any("最多 3 页" in line for line in app.logs)
 
 
-def test_gui_export_leaves_the_limit_unlimited_by_default(artifacts_dir, monkeypatch):
-    """没填页数上限：传 0 下去，日志里写"全部页"。"""
+def test_gui_export_reports_default_safety_limit(artifacts_dir, monkeypatch):
+    """未指定页数时，日志显示抓取器使用的默认上限。"""
     calls = _patch_gui_export(monkeypatch)
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
@@ -1184,7 +1180,7 @@ def test_gui_export_leaves_the_limit_unlimited_by_default(artifacts_dir, monkeyp
     gui.App.start(app, ["https://www.nmbxd1.com/t/50000001"])
 
     assert [kwargs["max_pages"] for _, kwargs in calls] == [0]
-    assert any("全部页" in line for line in app.logs)
+    assert any(f"默认最多 {gui.SAFETY_MAX_PAGES} 页" in line for line in app.logs)
 
 
 def test_gui_export_skips_threads_after_the_cutoff(artifacts_dir, monkeypatch):
@@ -1207,8 +1203,8 @@ def test_gui_export_skips_threads_after_the_cutoff(artifacts_dir, monkeypatch):
         "https://www.nmbxd1.com/t/7001",
         "https://www.nmbxd1.com/t/7003",
     ]
-    assert any("含它" in line for line in app.logs)
-    assert any("跳过它之后的 1 个串" in line for line in app.logs)
+    assert any("含上限" in line for line in app.logs)
+    assert any("跳过 1 个超出上限的串" in line for line in app.logs)
 
 
 def test_gui_export_warns_when_the_cutoff_blocks_every_thread(
@@ -1485,7 +1481,7 @@ def test_watch_dialog_import_shows_why_entries_were_skipped(dialog_root, artifac
     finally:
         _close(dialog)
 
-    assert shown and "格式认不出：docx" in shown[0]
+    assert shown and "导出格式无效：docx" in shown[0]
     assert app.watch_targets == []
 
 
@@ -4226,7 +4222,7 @@ def test_watch_import_lists_at_most_ten_skipped_entries(dialog_root, artifacts_d
         _close(dialog)
 
     assert shown and "…另有 2 条。" in shown[0]
-    assert shown[0].count("格式认不出：docx") == 10
+    assert shown[0].count("导出格式无效：docx") == 10
 
 
 def test_watch_import_of_an_empty_file_says_so(dialog_root, artifacts_dir, monkeypatch):
@@ -4275,7 +4271,7 @@ def test_watch_edit_refuses_a_negative_page_cap(dialog_root, artifacts_dir, monk
         edit.pages_var.set("-3")
         edit._save()
 
-        assert ("showwarning", "提示", "页数上限不能为负数（0 表示不限）。") in calls
+        assert ("showwarning", "提示", f"页数上限不能为负数。填 0 时最多 {gui.SAFETY_MAX_PAGES} 页。") in calls
         assert app.persisted == 0
     finally:
         _close(edit)

@@ -1,19 +1,6 @@
-"""监控列表的导入 / 导出（纯文本 JSON，界面与命令行共用）。
+"""监控列表的 JSON 导入与导出，供命令行和图形界面共用。
 
-监控列表平时存在配置文件的 ``watch_targets`` 里，跟着配置一起走。这一层是
-**另一条可搬移的通道**：导出一个 ``.json`` 文件，换台机器、或者重装之后
-导进来，不必一条条重新填网址。
-
-设计上刻意做成「与界面无关」的一层，和 :mod:`xdao.watcher` 同样的理由：
-导入要能单独测，也要能在命令行里用。
-
-两条硬规矩（用于保持数据兼容与容错）：
-
-- **导入必须容错**：文件是用户手改得动的文本，坏一处不能带走整份列表，
-  也不能报个 ``KeyError`` 上去。逐条校验，坏的跳过并报出原因。
-- **导入默认合并、不覆盖**：用户手上那份列表是他自己攒的，一次导入把它
-  抹掉是不可接受的。重复的（同一个串、同样的范围/格式/图片模式/饼干筛选）
-  直接跳过 —— 判据用 :func:`~xdao.watcher.target_key`，和监控本身认键的方式一致。
+逐条校验并记录跳过原因。导入按 watcher.target_key 去重，保留现有条目。
 """
 
 from __future__ import annotations
@@ -28,7 +15,7 @@ from .exporters import EXPORTERS
 from .sites import get_site_adapter, resolve_thread_ref
 from .watcher import WatchTarget, target_key
 
-#: 导出文件的格式版本。以后字段变了靠它认，不认识就明确拒绝而不是猜着读。
+#: 仅导入版本匹配的列表。
 SCHEMA_VERSION = 1
 
 #: 文件后缀（界面文件对话框与命令行提示共用）。
@@ -90,16 +77,7 @@ def _normalize_text(value: object) -> str:
 
 
 def _clean_url(raw: object, thread_id: int, site: str = "auto") -> str:
-    """把条目里的网址收拾成 :class:`WatchTarget` 认的样子。
-
-    抓取按已识别的站点与串号定位，网址写得不规范时可由条目里的串号修复。
-    这里只在两种情况下去动手改它：
-
-    - **压根没写网址**（手写文件时最常见的就是只写一个号）：补一个裸串号，
-      不去编一个网址 —— 用户看到的就是自己写的东西；
-    - **写了但认不出串号**（比如网址被截断了）：补成站点标准网址，
-      这样这一条还能用，也会在界面上显示成正常的样子。
-    """
+    """保留可解析的网址。缺省时显示串号，网址损坏时按站点和串号重建。"""
     text = _normalize_text(raw)
     if not text:
         return str(thread_id)
@@ -110,7 +88,7 @@ def _clean_url(raw: object, thread_id: int, site: str = "auto") -> str:
 
 
 def _clean_hashes(raw: object) -> list[str] | None:
-    """饼干筛选：认「字符串列表」；不是列表就当条目有问题（返回 None）。"""
+    """解析饼干筛选列表。无效时返回 None。"""
     if raw is None:
         return []
     if isinstance(raw, str):
@@ -124,7 +102,7 @@ def _clean_hashes(raw: object) -> list[str] | None:
 
 
 def _clean_max_pages(raw: object) -> int | None:
-    """页数上限：缺省＝不限（0）；写了但不是 0/正整数就返回 None（判为坏条目）。"""
+    """缺省为 0，使用默认安全上限。无效值返回 None。"""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return 0
     try:
@@ -146,28 +124,28 @@ def target_from_entry(entry: dict) -> WatchTarget:
 
     site = _normalize_text(entry.get("site")).lower() or "auto"
     if site not in ("auto", "xdao", "bog"):
-        raise WatchListError(f"站点认不出：{site}（只能是 auto、xdao 或 bog）")
+        raise WatchListError(f"站点无效：{site}（只能是 auto、xdao 或 bog）")
 
     ref = resolve_thread_ref(entry.get("url_or_id"), site=site)
     thread_id = ref.thread_id if ref is not None else None
     if thread_id is None:
         thread_id = parse_thread_id(entry.get("thread_id"))
     if thread_id is None:
-        raise WatchListError(f"认不出串号：{_normalize_text(entry.get('url_or_id')) or '(空)'}")
+        raise WatchListError(f"无法解析串号：{_normalize_text(entry.get('url_or_id')) or '(空)'}")
 
     scope = _normalize_text(entry.get("scope")).lower() or "all"
     if scope not in _SCOPES:
-        raise WatchListError(f"范围认不出：{scope}（只能是 all 或 po）")
+        raise WatchListError(f"导出范围无效：{scope}（只能是 all 或 po）")
 
     format_key = _normalize_text(entry.get("format_key")).lower() or "html"
     if format_key not in EXPORTERS:
         allowed = "、".join(sorted(EXPORTERS))
-        raise WatchListError(f"格式认不出：{format_key}（只能是 {allowed}）")
+        raise WatchListError(f"导出格式无效：{format_key}（只能是 {allowed}）")
 
     image_mode = _normalize_text(entry.get("image_mode")).lower() or "embed"
     if image_mode not in _IMAGE_MODES:
         raise WatchListError(
-            f"图片处理认不出：{image_mode}（只能是 {'、'.join(_IMAGE_MODES)}）"
+            f"图片处理方式无效：{image_mode}（只能是 {'、'.join(_IMAGE_MODES)}）"
         )
 
     hashes = _clean_hashes(entry.get("hashes", entry.get("include_hashes")))
@@ -177,8 +155,8 @@ def target_from_entry(entry: dict) -> WatchTarget:
     max_pages = _clean_max_pages(entry.get("max_pages"))
     if max_pages is None:
         raise WatchListError(
-            f"页数上限认不出：{_normalize_text(entry.get('max_pages'))}"
-            "（只能是 0 或正整数；0 表示不限）"
+            f"页数上限无效：{_normalize_text(entry.get('max_pages'))}"
+            "。请输入正整数或 0，填 0 使用默认上限。"
         )
 
     return WatchTarget(
@@ -262,7 +240,7 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
     except OSError as exc:
         raise WatchListError(f"读不了这个文件：{exc}") from exc
     except UnicodeDecodeError as exc:
-        raise WatchListError("这个文件不是 UTF-8 文本，认不出里面的内容。") from exc
+        raise WatchListError("无法读取监控列表。请使用 UTF-8 编码保存文件。") from exc
 
     try:
         payload = json.loads(text)
@@ -277,7 +255,7 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
     schema = payload.get("schema")
     if schema is not None and schema != SCHEMA_VERSION:
         raise WatchListError(
-            f"这份列表的格式版本是 {schema}，本版只认 {SCHEMA_VERSION}。"
+            f"监控列表的格式版本为 {schema}，当前仅支持版本 {SCHEMA_VERSION}。"
             "请用导出它的那个版本导入，或升级到更新的版本。"
         )
 
@@ -300,7 +278,7 @@ def _describe_target_entry(entry: object) -> str:
             value = _normalize_text(entry.get(key))
             if value:
                 return value
-    return "(认不出的一条)"
+    return "(无效条目)"
 
 
 def import_targets(

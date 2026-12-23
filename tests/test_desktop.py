@@ -161,6 +161,16 @@ def test_document_only_loads_packaged_styles_and_scripts():
     assert not any(key in doc.lower() for key in ('password', 'userhash', 'cookie', 'proxy'))
 
 
+def test_export_range_matches_fetcher_default(monkeypatch):
+    from xdao import cache
+
+    monkeypatch.setattr(cache, "SAFETY_MAX_PAGES", 1234)
+    doc = launcher.document()
+    assert "{{max_pages}}" not in doc
+    assert "每串最多抓取 1234 页，含首页" in doc
+    assert "含该串，跳过更大串号" in doc
+
+
 def test_preview_is_opaque_and_uses_text_nodes():
     doc = launcher.document()
     assert 'sandbox=""' in doc and 'referrerpolicy="no-referrer"' in doc

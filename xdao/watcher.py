@@ -28,7 +28,7 @@ from .sites import resolve_thread_ref
 
 
 def _target_max_pages(value) -> int:
-    """监控条目的页数上限：非数字、负数一律当「不限」（0）。"""
+    """无效的页数上限回退到 0，使用默认安全上限。"""
     try:
         pages = int(value)
     except (TypeError, ValueError):
@@ -45,7 +45,7 @@ class WatchTarget:
     format_key: str = "html"
     include_hashes: list[str] = field(default_factory=list)
     image_mode: str = "embed"
-    #: 每轮只抓前 N 页（0 ＝ 不限）。跟设置里「最多页数」同一套语义。
+    #: 每轮最多抓取的页数。0 使用默认安全上限。
     max_pages: int = 0
     state: str = "unknown"
     last_check: float = 0.0
@@ -207,17 +207,9 @@ def check_once(
 ) -> WatchResult:
     """检查一个串并按需导出（有更新才写文件）。
 
-    verify_cached=True 时会额外校验老楼层是否被编辑过（多花一次请求）。
-    传入 stop_event 时，在抓页和保存的取消点抛出 ExportCancelled，不记为监控错误。
-
-    ``browser_path`` / ``pdf_options`` / ``font_size`` 是给导出器用的：不传时就是
-    浏览器的默认纸张与页边距、以及默认正文字号。**必须由调用方显式带进来** ——
-    监控是长期后台跑的功能，用户改了设置却只在手动导出生效，会看起来像「设置没保存」。
-
-    ``page_workers`` 是抓页并发数（1＝一页一页抓）。监控同样受这个设置影响：
-    长串每轮都要把所有页走一遍缓存校验，串行时一轮能拖很久。
-
-    每轮抓多少页由 ``target.max_pages`` 决定（0 ＝ 不限，与设置里的「最多页数」同一套语义）。
+    复用完整缓存且导出范围包含末页时，verify_cached 会额外检查末页是否有编辑。
+    target.max_pages 为 0 时使用默认安全上限。抓页并发数和排版选项沿用导出设置。
+    取消操作抛出 ExportCancelled，不计入监控错误。
     """
     cancel.check(stop_event)
     result = WatchResult(target=target)

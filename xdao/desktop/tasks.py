@@ -108,7 +108,7 @@ def _page_warning(last: int, missing: list[int] | None, limit: int) -> str:
 def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
     entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
-        task.log("未登录时，X 岛长串可能只能读取前 100 页。如遇重复页面，请在程序内登录后重试。", "warn")
+        task.log("未登录时，X 岛长串的后续页面可能受限。如遇重复或缺页，请在程序内登录后重试。", "warn")
     output, cache = destinations(settings, output, pinned, task)
     client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None

@@ -214,9 +214,9 @@ def test_bad_entries_are_skipped_and_good_ones_kept(list_file):
     assert len(result.skipped) == 6
     reasons = " ".join(reason for reason, _ in result.skipped)
     assert "串号" in reasons
-    assert "格式认不出：docx" in reasons
-    assert "范围认不出" in reasons
-    assert "图片处理认不出" in reasons
+    assert "导出格式无效：docx" in reasons
+    assert "导出范围无效" in reasons
+    assert "图片处理方式无效" in reasons
     assert "hashes" in reasons
 
 
@@ -274,7 +274,7 @@ def test_bad_max_pages_is_skipped_with_a_reason(list_file, bad):
     write_payload(list_file, {"targets": [{"url_or_id": "7001234", "max_pages": bad}]})
     result = watch_list.import_targets([], list_file)
     assert not result.added
-    assert "页数上限认不出" in result.skipped[0][0]
+    assert "页数上限无效" in result.skipped[0][0]
 
 
 def test_bare_number_as_url_is_kept_as_is(list_file):

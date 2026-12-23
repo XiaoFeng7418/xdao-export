@@ -28,7 +28,10 @@ PALETTES = {
 
 def document() -> str:
     """只内联随程序分发的资源，使用 NavigateToString 加载，无需监听端口。"""
+    from ..cache import SAFETY_MAX_PAGES
+
     html = (ASSETS / "index.html").read_text(encoding="utf-8")
+    html = html.replace("{{max_pages}}", str(SAFETY_MAX_PAGES))
 
     def hashed(content: str) -> str:
         return base64.b64encode(hashlib.sha256(content.encode()).digest()).decode("ascii")

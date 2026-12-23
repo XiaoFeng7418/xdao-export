@@ -76,6 +76,8 @@ def test_partial_count_does_not_include_recovered_retries(tmp_path, monkeypatch,
     text = report.read_text(encoding='utf-8')
     assert '第 101 页重复' in text and '补抓成功' not in text
     assert any(e[2:] == ('info', '补抓成功。') for e in state['events'])
+    warning, = [e[3] for e in state['events'] if '未登录' in e[3]]
+    assert '可能受限' in warning and '前 100 页' not in warning
 
 
 @pytest.mark.parametrize('suggest', [True, False])
