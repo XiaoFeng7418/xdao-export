@@ -7,7 +7,7 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
-from ..export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
+from ..export_report import ReportEntry, finish_merged_report, incomplete_note, take_missing_images, write_report
 from ..exporters import ThreadData, create_exporter
 from ..exporters._shared import plain_text
 from ..notifications import Notifier
@@ -25,13 +25,21 @@ def make_client(settings: AppSettings) -> XdaoClient:
     return client
 
 
-def preview(settings: AppSettings, entry: str) -> dict:
+def _task_client(settings: AppSettings, client: XdaoClient | None) -> XdaoClient:
+    """Keep the native login client for this window, including after preference changes."""
+    if client is None:
+        return make_client(settings)
+    client.apply_config(settings)
+    return client
+
+
+def preview(settings: AppSettings, entry: str, *, client: XdaoClient | None = None) -> dict:
     """Read page one only. Never request attachments or return HTML or image URLs."""
     ref = resolve_thread_ref(entry)
     if not ref:
         raise ValueError("无法识别串号。")
     adapter = get_site_adapter(ref.site)
-    client = make_client(settings)
+    client = _task_client(settings, client)
     payload = adapter.fetch_page(client, ref.thread_id, 1)
     adapter.raise_for_error(payload, ref.thread_id)
     page = normalized_page(payload)
@@ -80,7 +88,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
         task.log("未登录，X 岛每串只能读取前 100 页。", "warn")
     output, cache = destinations(settings, output, pinned, task)
-    client = make_client(settings)
+    client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
     fetcher = CachedThreadFetcher(client, cache_dir=cache, progress=task.log, use_cache=settings.use_cache,
                                  page_workers=settings.page_workers, stop=task.stop)
@@ -100,6 +108,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     errors = 0
     reused = 0
     total = len(entries)
+    last_page = 0
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
         for index, entry in enumerate(entries, 1):
@@ -110,11 +119,16 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 meta = result.meta
                 thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site)
                 task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
-                for note in (result.retry_note, result.cache_warning):
-                    if note:
-                        task.log(note, "warn")
+                note = incomplete_note(result)
+                if note:
+                    last_page = meta.pages
+                    task.log(note, "warn")
+                elif result.retry_note:
+                    task.log(result.retry_note)
+                if result.cache_warning:
+                    task.log(result.cache_warning, "warn")
                 report = ReportEntry(label=f"No.{thread.thread_id}", title=thread.title,
-                                     posts=len(thread.posts), note=result.retry_note or "")
+                                     posts=len(thread.posts), note=note)
                 cancel.check(task.stop)
                 if merge:
                     pending.append(thread)
@@ -125,7 +139,10 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                         continue
                     report.output = path.name
                     report.missing_images = take_missing_images(exporter)
-                    task.log(f"已保存 · {path.name}", "ok")
+                    if report.has_problem:
+                        task.log(f"已保存，不完整 · {path.name}", "warn")
+                    else:
+                        task.log(f"已保存 · {path.name}", "ok")
                 reports.append(report)
             except cancel.ExportCancelled:
                 raise
@@ -140,6 +157,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             finish_merged_report(reports, exporter, path)
             if getattr(exporter, "last_skipped", False):
                 reused = len(pending)
+            elif any(item.has_problem for item in reports):
+                task.log(f"合并文件不完整 · {path.name}", "warn")
             else:
                 task.log(f"合并完成 · {path.name}", "ok")
     finally:
@@ -152,18 +171,26 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(f"缺页或缺图清单 · {report_path.name}", "warn")
             except OSError as exc:
                 task.log(f"报告写入失败 · {exc}", "warn")
-    summary = f"成功 {total - errors - reused} 个串，失败 {errors} 个"
+    partial = sum(item.has_problem and not item.merged_file for item in reports)
+    merged_images = any(item.merged_file and item.missing_images for item in reports)
+    incomplete = bool(partial or merged_images)
+    if total == 1 and partial:
+        summary = f"导出不完整，只保存到第 {last_page} 页" if last_page else "导出不完整，部分图片未下载"
+    elif merged_images:
+        summary = f"合并文件不完整，缺图，缺页 {partial} 个串，失败 {errors} 个"
+    else:
+        summary = f"成功 {total - errors - reused - partial} 个串，失败 {errors} 个"
+        if partial:
+            summary += f"，不完整 {partial} 个"
     if reused:
         summary += f"，跳过已有成品 {reused} 个串"
-    if any(item.has_problem for item in reports):
-        summary += "，部分内容不完整"
-    task.update(done=total, message=summary)
-    task.log(summary, "error" if errors else "warn" if "不完整" in summary else "ok")
+    task.update(done=total, message=summary, incomplete=incomplete, failed=errors == total)
+    task.log(summary, "error" if errors else "warn" if incomplete else "ok")
 
 
 def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) -> None:
     output, cache = destinations(settings, output, pinned, task)
-    client = make_client(settings)
+    client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
     options = dict(cache_dir=cache, verify_cached=settings.verify_cached,
                    browser_path=settings.pdf_browser or None, pdf_options=pdf_opts.from_settings(settings),

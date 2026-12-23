@@ -107,6 +107,7 @@ async function start(kind) {
     tab(kind !== "preview");
     if (kind === "preview") showPreview(null);
     $("#status").hidden = false;
+    delete $("output").dataset.level;
     $("output").textContent = "正在准备…";
     $("#cancel").textContent = kind === "watch" ? "停止监控" : "取消";
     $("progress").removeAttribute("value");
@@ -129,6 +130,7 @@ async function start(kind) {
         $("progress").value = state.done;
       }
       if (!state.running) {
+        if (state.failed || state.incomplete) $("output").dataset.level = state.failed ? "error" : "warn";
         if (state.preview && !state.cancelled && revision === version) showPreview(state.preview);
         if (kind === "preview" && !state.failed) $("#status").hidden = true;
         if (state.failed) tab(true);

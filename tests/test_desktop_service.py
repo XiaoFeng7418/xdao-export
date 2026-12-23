@@ -163,6 +163,7 @@ def test_real_offline_export_and_inclusive_cutoff(desktop, monkeypatch, fmt, ext
 def test_merged_export_report_and_worker_fallback(desktop, monkeypatch):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
+        item.truncated = True
         item.retry_note = '达到页数上限'
         fetcher.page_workers = 1
         assert kwargs['max_pages'] == 2
@@ -180,6 +181,7 @@ def test_merged_export_report_and_worker_fallback(desktop, monkeypatch):
 def test_merged_images_are_not_counted_as_an_extra_thread(desktop, monkeypatch):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
+        item.truncated = True
         item.retry_note = '达到页数上限'
         return item
 
@@ -204,6 +206,7 @@ def test_merged_images_are_not_counted_as_an_extra_thread(desktop, monkeypatch):
 def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypatch, merge):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
+        item.truncated = True
         item.retry_note = '达到页数上限'
         return item
 
@@ -377,6 +380,7 @@ def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
         if entry == '1001':
+            item.truncated = True
             item.retry_note = '达到页数上限'
         return item
 

@@ -22,6 +22,20 @@ REPORT_PREFIX = "导出报告"
 MAX_IMAGES = 20
 
 
+def incomplete_note(result: object) -> str:
+    """补抓成功只记日志。旧调用方没有 truncated 时沿用原来的说明。"""
+    missing = getattr(result, "failed_pages", None)
+    truncated = getattr(result, "truncated", None)
+    if truncated is False and not missing:
+        return ""
+    note = getattr(result, "retry_note", "") or ""
+    if note:
+        return note
+    if missing:
+        return f"第 {min(missing)} 页未抓取成功。"
+    return "未抓取全部页面。" if truncated else ""
+
+
 @dataclass
 class ReportEntry:
     """一个串的导出情况，或整份合并文件的缺图汇总。"""
@@ -145,4 +159,4 @@ def write_report(
         return path
 
 
-__all__ = ["MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "finish_merged_report", "render", "take_missing_images", "write_report"]
+__all__ = ["MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "finish_merged_report", "incomplete_note", "render", "take_missing_images", "write_report"]
