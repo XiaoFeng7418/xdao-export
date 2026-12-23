@@ -2290,7 +2290,8 @@ def _stub_dialog(monkeypatch, name: str, **attrs) -> dict:
 
 def test_open_login_saves_the_new_cookie(app: gui.App, monkeypatch) -> None:
     """登录成功：把读到的 userhash 写进设置，并在日志里说一声。"""
-    record = _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef")
+    record = _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef",
+                          remember_var=tk.BooleanVar(app.root, True))
     monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
     saved: list[bool] = []
     monkeypatch.setattr(app, "save_settings", lambda loud=False: saved.append(loud) or True)
@@ -2304,9 +2305,54 @@ def test_open_login_saves_the_new_cookie(app: gui.App, monkeypatch) -> None:
     assert "登录配置已保存。" in app.log_text.get("1.0", "end-1c")
 
 
+@pytest.mark.parametrize("saved", [None, "previous"])
+def test_temporary_login_survives_preferences_without_replacing_saved_login(app, monkeypatch, saved):
+    import json
+
+    app.settings.userhash = saved
+    old_client = app.client
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="temporary",
+                 remember_var=tk.BooleanVar(app.root, False))
+    monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
+    app.open_login()
+    assert app.client is not old_client
+    assert app.settings.userhash == saved
+    assert app.status_var.get() == "本次登录"
+    app.switch_font_scale(1.25)
+    app.persist_prefs()
+    assert app.status_pill._text == "本次登录"
+    assert json.loads(app.settings.config_path.read_text(encoding="utf-8")).get("userhash") == saved
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a: pytest.fail("不应重复询问登录"))
+    monkeypatch.setattr(app, "prepare_export_dir", lambda: None)
+    app.start(["50000001"])
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="remembered",
+                 remember_var=tk.BooleanVar(app.root, True))
+    app.open_login()
+    assert app.status_var.get() == "已配置登录"
+    assert app.settings.userhash == "remembered"
+
+
+def test_cancelled_login_keeps_the_active_client(app, monkeypatch):
+    app.settings.userhash = "saved"
+    old_client = app.client
+    candidates = []
+
+    def dialog(root, client, settings, **kw):
+        candidates.append((client, settings.userhash))
+        return type("Cancelled", (), {"userhash": None})()
+
+    monkeypatch.setattr(gui, "LoginDialog", dialog)
+    monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
+    app.open_login()
+    assert candidates[0][0] is not old_client and candidates[0][1] is None
+    assert app.client is old_client
+    assert app.settings.userhash == "saved"
+
+
 def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypatch) -> None:
     """饼干能用但写不进配置：要明确警告，不能假装存好了。"""
-    _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef")
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef",
+                 remember_var=tk.BooleanVar(app.root, True))
     monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
     monkeypatch.setattr(app, "save_settings", lambda loud=False: False)
     monkeypatch.setattr(app, "show_login_state", lambda: None)
@@ -2318,7 +2364,7 @@ def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypa
     app.open_login()
 
     assert warned and "没存下来" in warned[0][0]
-    assert "XD" not in warned[0][1] or True
+    assert "abcdef" not in warned[0][1]
 
 
 def test_open_login_reports_a_build_error_with_its_own_title(app: gui.App, monkeypatch) -> None:

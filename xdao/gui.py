@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 import traceback
 from collections.abc import Callable as Callable
+from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog as filedialog, messagebox, ttk
 
@@ -1855,6 +1856,7 @@ class App(
         )
         if self.settings.userhash:
             self.client.set_userhash(self.settings.userhash)
+        self._temporary_login = False
 
         self._export_queue: queue.Queue = queue.Queue()
         self._exporting = False
@@ -2029,8 +2031,8 @@ class App(
         「日志说登录成功、左上角还写未登录」就是这里：``status_var`` 变了、标没变。
         凡是动 ``settings.userhash`` 的地方，都从这一个出口过。
         """
-        configured = bool(self.settings.userhash)
-        text = "已配置登录" if configured else "未登录"
+        configured = self._temporary_login or bool(self.settings.userhash)
+        text = "本次登录" if self._temporary_login else "已配置登录" if configured else "未登录"
         try:
             self.status_var.set(text)
         except tk.TclError:  # pragma: no cover - 窗口已经销毁
@@ -2041,12 +2043,30 @@ class App(
             pass
 
     def open_login(self) -> None:
+        if self.is_busy():
+            messagebox.showinfo("正在忙", f"请等{self._busy_reason()}结束后再切换登录。")
+            return
         try:
-            dialog = LoginDialog(self.root, self.client, self.settings, app=self)
+            # 取消或登录失败时，当前客户端和已保存的登录设置都应原样保留。
+            candidate = XdaoClient()
+            candidate.apply_config(self.settings)
+            dialog = LoginDialog(self.root, candidate, replace(self.settings, userhash=None), app=self)
             self.root.wait_window(dialog)
             if dialog.userhash:
+                remember = dialog.remember_var.get()
+                self.client = candidate
+                # 偏好、监控列表和界面字号都会写配置。临时登录只留在客户端。
+                self._temporary_login = not remember
+                if not remember:
+                    self.show_login_state()
+                    self.log("登录仅在本次窗口有效，已保存的设置未改变。")
+                    return
+                previous = self.settings.userhash
                 self.settings.userhash = dialog.userhash
                 saved = self.save_settings(loud=True)
+                if not saved:
+                    self.settings.userhash = previous
+                    self._temporary_login = True
                 self.show_login_state()
                 if saved:
                     self.log("登录配置已保存。")

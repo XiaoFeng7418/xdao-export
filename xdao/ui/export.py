@@ -95,7 +95,7 @@ class ExportController:
             (ref := resolve_thread_ref(url)) is not None and ref.site == "bog"
             for url in urls
         )
-        if not self.settings.userhash and not public_bog_only:
+        if not self.settings.userhash and not getattr(self, "_temporary_login", False) and not public_bog_only:
             # 公开串允许直接导出，能读取的页数以站点实际返回的内容为准。
             wants_login = messagebox.askyesno(
                 "还没登录",
