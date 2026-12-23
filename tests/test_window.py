@@ -1600,11 +1600,13 @@ def test_clear_cache_does_nothing_when_the_user_says_no(
 
 
 def _wait_cache_cleanup(app: gui.App) -> None:
+    """清理结束后，等待后台统计通过 Tk 轮询更新界面。"""
     deadline = time.monotonic() + 5
-    while app.is_busy() and time.monotonic() < deadline:
+    while (app.is_busy() or app._cache_scan) and time.monotonic() < deadline:
         app.root.update()
         time.sleep(0.01)
     assert not app.is_busy()
+    assert app._cache_scan is None
 
 
 @pytest.mark.parametrize("flag", ["_exporting", "_watching", "_watch_stopping", "_clearing_cache"])
@@ -1641,13 +1643,51 @@ def test_clear_cache_uses_only_the_displayed_fallback(app, artifacts_dir, monkey
     fallback.save()
     app.settings.cache_dir = str(original.cache_dir)
     monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: (fallback.cache_dir, "写入失败"))
+    assert app.current_cache_dir() == fallback.cache_dir
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计或清理时不能重新探测目录"))
     app.refresh_cache_info()
-    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: (original.cache_dir, ""))
+    _wait_cache_cleanup(app)
+    assert str(fallback.cache_dir) in app.cache_info_var.get()
+    assert "已自动切换目录" in app.cache_info_var.get()
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, body: str(fallback.cache_dir) in body)
     app.clear_cache()
     _wait_cache_cleanup(app)
     assert original.path.exists() and not fallback.path.exists()
     assert "0 个串" in app.cache_info_var.get() and str(fallback.cache_dir) in app.cache_info_var.get()
+
+
+def test_export_reports_the_actual_cache_and_clears_only_the_confirmed_path(app, artifacts_dir, monkeypatch):
+    from xdao import cache
+
+    original = ThreadCache(artifacts_dir / "original", 123)
+    fallback = ThreadCache(artifacts_dir / "fallback", 123)
+    original.save()
+    fallback.save()
+    app.settings.cache_dir = str(original.cache_dir)
+    app.settings.userhash = "TESTHASH"
+    app.use_cache_var.set(True)
+    monkeypatch.setattr(cache, "resolve_cache_dir", lambda _: (fallback.cache_dir, "写入失败"))
+    monkeypatch.setattr(gui.CachedThreadFetcher, "fetch", lambda *a, **kw: _FetchResult())
+    monkeypatch.setattr(gui, "create_exporter", lambda *a, **kw: _FakeExporter())
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计或清理时不能重新探测目录"))
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **kw: None)
+    app.start(["12345678"])
+    _wait_cache_cleanup(app)
+    assert app.client.image_cache_dir == fallback.cache_dir / "images"
+    assert str(fallback.cache_dir) in app.cache_info_var.get()
+    assert "已自动切换目录" in app.cache_info_var.get()
+
+    def confirm(title, body):
+        assert str(fallback.cache_dir) in body
+        app.settings.cache_dir = str(artifacts_dir / "other")
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", confirm)
+    app.clear_cache()
+    _wait_cache_cleanup(app)
+    assert original.path.exists() and not fallback.path.exists()
+    assert str(artifacts_dir / "other") in app.cache_info_var.get()
+    assert not (artifacts_dir / "other").exists()
 
 
 def test_clear_cache_preserves_the_directory_and_logs_removed_count(
@@ -1660,6 +1700,7 @@ def test_clear_cache_preserves_the_directory_and_logs_removed_count(
     cache.save()
     app.settings.cache_dir = str(cache_dir)
     app.refresh_cache_info()
+    _wait_cache_cleanup(app)
     assert "1 个串" in app.cache_info_var.get()
     prompts = []
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, body: not prompts.append(body))

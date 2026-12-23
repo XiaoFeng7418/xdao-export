@@ -3750,6 +3750,107 @@ def test_choose_folder_pins_the_new_dir_and_refreshes_the_cache_line(monkeypatch
     assert refreshed == [True]
 
 
+def _poll_cache_results(app) -> None:
+    deadline = time.monotonic() + 5
+    while app.root.after_calls and time.monotonic() < deadline:
+        _, poll, args = app.root.after_calls.pop(0)
+        poll(*args)
+        if app.root.after_calls:
+            time.sleep(0.005)
+    assert not app.root.after_calls
+
+
+def test_cache_refresh_is_read_only_and_keeps_tk_on_the_main_thread(artifacts_dir, monkeypatch):
+    from xdao.ui import files
+
+    cache_dir = artifacts_dir / "missing" / "cache"
+    checks, ui = [], []
+    check = files.check_cache_dir
+
+    def inspect(path):
+        checks.append(threading.current_thread())
+        return check(path)
+
+    def display(text):
+        ui.append((threading.current_thread(), text))
+
+    monkeypatch.setattr(files, "check_cache_dir", inspect)
+    app = _bare_app(
+        root=FakeRoot(), output_var=_Var(), cache_info_var=SimpleNamespace(set=display),
+        settings=SimpleNamespace(resolved_cache_dir=lambda _: cache_dir),
+    )
+    app.refresh_cache_info()
+    _poll_cache_results(app)
+    assert checks and all(t is not threading.main_thread() for t in checks)
+    assert all(t is threading.main_thread() for t, _ in ui)
+    assert "0 个串" in ui[-1][1] and not cache_dir.parent.exists()
+
+
+def test_cache_refresh_discards_old_results_and_coalesces_repeated_requests(artifacts_dir, monkeypatch):
+    pending = []
+
+    def defer(*, target, daemon):
+        return SimpleNamespace(start=lambda: pending.append(target))
+
+    monkeypatch.setattr(gui, "threading", SimpleNamespace(Thread=defer))
+    app = _bare_app(
+        root=FakeRoot(), cache_info_var=_Var(), output_var=_Var("first"),
+        settings=SimpleNamespace(resolved_cache_dir=lambda name: artifacts_dir / name),
+    )
+    app.refresh_cache_info()
+    app.output_var.set("second")
+    for _ in range(5):
+        app.refresh_cache_info()
+    assert len(pending) == 2
+    pending.pop()()
+    _, poll, _ = app.root.after_calls.pop()
+    poll()
+    assert len(pending) == 2  # 同目录连续请求只补扫一次。
+    pending.pop()()
+    _, poll, _ = app.root.after_calls.pop()
+    poll()
+    text = app.cache_info_var.get()
+    assert "0 个串" in text and str(artifacts_dir / "second") in text
+    pending.pop()()
+    _poll_cache_results(app)
+    assert app.cache_info_var.get() == text
+
+
+def test_cache_cleanup_invalidates_scans_and_does_not_poll_after_close(artifacts_dir, monkeypatch):
+    from xdao.ui import files
+
+    pending, cleared = [], []
+
+    def defer(*, target, daemon):
+        return SimpleNamespace(start=lambda: pending.append(target))
+
+    def clear(path, cdn):
+        cleared.append(path)
+        return files.CacheReport(error="占用")
+
+    monkeypatch.setattr(gui, "threading", SimpleNamespace(Thread=defer))
+    monkeypatch.setattr(files, "clear_download_cache", clear)
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *_: True)
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *_: pytest.fail("关闭后不能弹窗"))
+    app = _bare_app(
+        root=FakeRoot(), cache_info_var=_Var(), output_var=_Var(), log=lambda _: None,
+        settings=SimpleNamespace(resolved_cache_dir=lambda _: artifacts_dir),
+        client=SimpleNamespace(cdn_path=""), _refuse_when_busy=lambda _: False,
+    )
+    app.refresh_cache_info()
+    app.clear_cache()
+    app.refresh_cache_info()
+    scan, cleanup = pending
+    scan()
+    _, poll, _ = app.root.after_calls.pop(0)
+    poll()
+    assert "正在清理缓存" in app.cache_info_var.get()
+    app._closing = True
+    cleanup()
+    _poll_cache_results(app)
+    assert cleared == [artifacts_dir] and len(pending) == 2
+
+
 def test_refresh_cache_info_counts_threads_and_images(tmp_path, monkeypatch) -> None:
     cache_dir = tmp_path / "cache"
     (cache_dir / "threads").mkdir(parents=True)
@@ -3765,13 +3866,15 @@ def test_refresh_cache_info_counts_threads_and_images(tmp_path, monkeypatch) -> 
 
     info = _Var()
     app = _bare_app(
+        root=FakeRoot(),
         cache_info_var=info,
         output_var=_Var("D:\\XY"),
         settings=SimpleNamespace(resolved_cache_dir=lambda _chosen: cache_dir),
     )
-    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _requested: (cache_dir, ""))
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计不应探测目录"))
 
     app.refresh_cache_info()
+    _poll_cache_results(app)
 
     text = info.get()
     assert text.startswith("缓存估算：2 个串 · 1 页 · 1 张图片 · 1.0 MB")
@@ -4371,13 +4474,15 @@ def test_refresh_cache_info_survives_unreadable_files(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "scandir", flaky)
     info = _Var()
     app = _bare_app(
+        root=FakeRoot(),
         cache_info_var=info,
         output_var=_Var("D:\\XY"),
         settings=__import__("types").SimpleNamespace(resolved_cache_dir=lambda _chosen: cache_dir),
     )
-    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _requested: (cache_dir, ""))
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计不应探测目录"))
 
     app.refresh_cache_info()
+    _poll_cache_results(app)
 
     assert info.get().startswith("缓存估算：1 个串 · 0 页 · 0 张图片 · 0.0 MB")
     assert "部分路径已跳过" in info.get()
@@ -4386,11 +4491,13 @@ def test_refresh_cache_info_survives_unreadable_files(tmp_path, monkeypatch):
 def test_refresh_cache_info_explains_a_fallback_directory(tmp_path, monkeypatch):
     cache_dir = tmp_path / "temp-cache"
     cache_dir.mkdir()
+    requested = tmp_path / "requested"
     info = _Var()
     app = _bare_app(
+        root=FakeRoot(),
         cache_info_var=info,
         output_var=_Var("D:\\XY"),
-        settings=__import__("types").SimpleNamespace(resolved_cache_dir=lambda _chosen: cache_dir),
+        settings=SimpleNamespace(resolved_cache_dir=lambda _chosen: requested),
     )
     monkeypatch.setattr(
         gui,
@@ -4398,8 +4505,12 @@ def test_refresh_cache_info_explains_a_fallback_directory(tmp_path, monkeypatch)
         lambda _requested: (cache_dir, "原目录写不进去"),
     )
 
+    assert app.current_cache_dir() == cache_dir
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计不应探测目录"))
     app.refresh_cache_info()
+    _poll_cache_results(app)
 
+    assert str(cache_dir) in info.get() and str(requested) in info.get()
     assert "（原目录" in info.get()
     assert "不可写，已自动切换目录" in info.get()
 

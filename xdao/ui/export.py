@@ -212,6 +212,8 @@ class ExportController:
             # 抓取器在后台探测可写目录，图片与页面使用同一个实际缓存位置。
             actual_cache_dir = getattr(fetcher, "cache_dir", cache_dir)
             client.image_cache_dir = actual_cache_dir / "images" if use_cache else None
+            if use_cache:
+                send(("cache_location", (cache_dir, actual_cache_dir)))
             exporter = gui.create_exporter(
                 format_key,
                 client,
@@ -462,6 +464,8 @@ class ExportController:
                     self.log(payload)
                 except Exception:
                     pass
+            elif kind == "cache_location":
+                self._used_cache_location = payload
             elif kind == "workers_demoted":
                 # 沿用限流后调整的并发数。
                 self.settings.page_workers = int(payload)

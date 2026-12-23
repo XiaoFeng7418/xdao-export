@@ -13,6 +13,20 @@ from ..client import XdaoError
 from .cache_files import CacheReport, check_cache_dir, clear_download_cache, estimate_cache
 
 
+def _cache_summary(requested: Path, cache_dir: Path) -> str:
+    """只读统计。写权限和备用目录由实际导出或监控决定。"""
+    report = estimate_cache(cache_dir) if check_cache_dir(cache_dir) else CacheReport()
+    text = (
+        f"缓存估算：{report.threads} 个串 · {report.pages} 页 · {report.images} 张图片 · "
+        f"{report.size / 1024 / 1024:.1f} MB · {cache_dir}"
+    )
+    if report.error or report.skipped:
+        text += "（部分路径已跳过）"
+    if cache_dir != requested:
+        text += f"（原目录 {requested} 不可写，已自动切换目录）"
+    return text
+
+
 class FileActions:
     """输出目录、缓存管理、清单与发言者选择。"""
 
@@ -71,65 +85,88 @@ class FileActions:
 
     # ---------- 缓存 ----------
 
+    _used_cache_location: tuple[Path, Path] | None = None
+    _cache_scan: tuple[tuple[Path, Path], queue.SimpleQueue] | None = None
+
     def current_cache_dir(self) -> Path:
-        """按抓取器的规则选择可写的缓存目录。"""
+        """监控开始时选择可写目录，供后续统计和清理沿用。"""
         from .. import gui
 
-        return gui.resolve_cache_dir(self.settings.resolved_cache_dir(self.output_var.get().strip()))[0]
+        requested = self.settings.resolved_cache_dir(self.output_var.get().strip())
+        actual, _ = gui.resolve_cache_dir(requested)
+        self._used_cache_location = (requested, actual)
+        return actual
+
+    def _cache_location(self) -> tuple[Path, Path]:
+        requested = self.settings.resolved_cache_dir(self.output_var.get().strip())
+        used = self._used_cache_location
+        return used if used and used[0] == requested else (requested, requested)
 
     def refresh_cache_info(self) -> None:
         from .. import gui
 
-        requested = self.settings.resolved_cache_dir(self.output_var.get().strip())
+        if getattr(self, "_closing", False) or getattr(self, "_clearing_cache", False):
+            return
+        location = self._cache_location()
+        if self._cache_scan and self._cache_scan[0] == location:
+            # 监控可能连续发来多条更新，同一目录最多再统计一次。
+            self._cache_scan_again = True
+            return
+        results = queue.SimpleQueue()
+        self._cache_scan = scan = (location, results)
+        self._cache_scan_again = False
+        self.cache_info_var.set(f"正在统计缓存… {location[1]}")
+
+        def work() -> None:
+            try:
+                results.put(_cache_summary(*location))
+            except Exception as exc:
+                results.put(f"无法统计缓存：{exc}")
+
+        def poll() -> None:
+            # 切换目录或开始清理后，旧统计即使晚到也不能覆盖新结果。
+            if getattr(self, "_closing", False) or self._cache_scan is not scan:
+                return
+            try:
+                text = results.get_nowait()
+            except queue.Empty:
+                self.root.after(80, poll)
+                return
+            self._cache_scan = None
+            if self._cache_scan_again or location != self._cache_location():
+                self.refresh_cache_info()
+            else:
+                self.cache_info_var.set(text)
+
         try:
-            check_cache_dir(requested)
-        except OSError as exc:
-            self._cache_location = None
+            gui.threading.Thread(target=work, daemon=True).start()
+        except RuntimeError as exc:
+            self._cache_scan = None
             self.cache_info_var.set(f"无法统计缓存：{exc}")
             return
-        cache_dir, note = gui.resolve_cache_dir(requested)
-        self._cache_location = (requested, cache_dir, note)
-        self._show_cache_info(requested, cache_dir, note)
-
-    def _show_cache_info(self, requested: Path, cache_dir: Path, note: str) -> None:
-        report = estimate_cache(cache_dir)
-        text = (
-            f"缓存估算：{report.threads} 个串 · {report.pages} 页 · {report.images} 张图片 · "
-            f"{report.size / 1024 / 1024:.1f} MB · {cache_dir}"
-        )
-        if report.error or report.skipped:
-            text += "（部分路径已跳过）"
-        if note:
-            text += f"（原目录 {requested} 不可写，已自动切换目录）"
-        self.cache_info_var.set(text)
+        self.root.after(80, poll)
 
     def clear_cache(self) -> None:
         from .. import gui
 
-        if self._refuse_when_busy("清空缓存"):
+        if getattr(self, "_closing", False) or self._refuse_when_busy("清空缓存"):
             return
-        # 只清理界面展示的位置。再次探测可写性可能创建目录或悄悄切换到别处。
-        requested = self.settings.resolved_cache_dir(self.output_var.get().strip())
-        location = getattr(self, "_cache_location", None)
-        if not location or location[0] != requested:
-            location = (requested, requested, "")
-        _, cache_dir, _ = location
+        # 在弹窗前固定目标，确认后不再探测可写性或切换到其他目录。
+        _, cache_dir = self._cache_location()
         try:
             if not check_cache_dir(cache_dir):
                 messagebox.showinfo("提示", "当前没有缓存。")
                 return
+            cache_dir = cache_dir.absolute()
         except OSError as exc:
             messagebox.showerror("无法清空缓存", str(exc))
             return
-        if location != getattr(self, "_cache_location", None):
-            self._cache_location = location
-            self._show_cache_info(*location)
         if not messagebox.askyesno(
             "清空缓存",
             f"将清理以下目录中可识别的串信息、分页和这些页面引用的图片：\n{cache_dir}\n\n"
             "保留导出文件、监控记录和其他文件。无法确认来源的缓存也会保留。\n"
             "下次导出或监控检查时可能需要重新下载。确定继续吗？",
-        ) or self._refuse_when_busy("清空缓存"):
+        ) or getattr(self, "_closing", False) or self._refuse_when_busy("清空缓存"):
             return
 
         results = queue.SimpleQueue()
@@ -142,14 +179,15 @@ class FileActions:
                 results.put(CacheReport(error=str(exc)))
 
         def poll() -> None:
+            if getattr(self, "_closing", False):
+                return
             try:
                 report = results.get_nowait()
             except queue.Empty:
                 self.root.after(80, poll)
                 return
             self._clearing_cache = False
-            if location == getattr(self, "_cache_location", None):
-                self._show_cache_info(*location)
+            self.refresh_cache_info()
             message = f"已清理 {report.removed} 个缓存文件。"
             if report.skipped:
                 message += f"已保留 {report.skipped} 项链接或无法确认来源的文件。"
@@ -160,11 +198,15 @@ class FileActions:
                 messagebox.showinfo("清理结果", message)
 
         self._clearing_cache = True
+        self._cache_scan = None
+        self.cache_info_var.set(f"正在清理缓存… {cache_dir}")
         self.log(f"正在核对并清理缓存：{cache_dir}")
         try:
-            gui.threading.Thread(target=work, daemon=True).start()
+            # 关窗后仍让已确认的清理自然结束，避免删了分页却来不及清理图片。
+            gui.threading.Thread(target=work, daemon=False).start()
         except RuntimeError as exc:
             self._clearing_cache = False
+            self.refresh_cache_info()
             messagebox.showerror("无法清空缓存", str(exc))
             return
         self.root.after(80, poll)
