@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import messagebox
 
@@ -22,6 +23,38 @@ from ..sites import resolve_thread_ref
 
 # 限制单轮队列消费，给 Tk 的重绘、滚动和取消操作留出机会。
 EVENT_BATCH_SIZE = 100
+
+
+@dataclass(frozen=True)
+class _ImageWarning:
+    summary: str
+    preview: tuple[str, ...]
+    image_only_threads: int
+    report_hint: str
+
+
+def _image_warning(entries: list[ReportEntry], report_path: Path | None) -> _ImageWarning | None:
+    """只向主线程传文件名与数量。图片地址留在报告里。"""
+    affected = [entry for entry in entries if entry.missing_images]
+    if not affected:
+        return None
+    count = sum(len(entry.missing_images) for entry in affected)
+    target = "合并文件" if affected[0].merged_file else f"{len(affected)} 个文件"
+    return _ImageWarning(
+        summary=f"{target}缺图 {count} 张",
+        # 对话框最多显示五项，再带一项供截断判断。完整列表已按文件记入日志。
+        preview=tuple(f"{entry.output}：缺图 {len(entry.missing_images)} 张" for entry in affected[:6]),
+        # 缺页的串已经扣过。合并文件不能按图片倒推受影响的串数。
+        image_only_threads=sum(not entry.note and not entry.merged_file for entry in affected),
+        report_hint=f"图片地址见 {report_path.name}" if report_path else "图片清单未能写入。",
+    )
+
+
+def _issue_label(pages: bool, image_count: int) -> str:
+    labels = ["缺页"] if pages else []
+    if image_count:
+        labels.append(f"缺图 {image_count} 张")
+    return "和".join(labels)
 
 
 class ExportController:
@@ -180,7 +213,7 @@ class ExportController:
             self.log(f"正文字号：{font_size} CSS 像素。")
         if skip_existing:
             # 开着的时候说一句：不然用户看到「成功 8 / 8」会以为全都重新导了一遍。
-            self.log("已存在就跳过：同名成品非空时不重做。")
+            self.log("已开启「跳过已有的非空文件」。同名成品已存在就跳过，空文件仍会重做。")
         if merge_requested:
             self.log("合并导出：这次导出的串写进同一份文件。")
         self._log_image_mode_note()
@@ -296,8 +329,10 @@ class ExportController:
                             continue
                         report.output = path.name
                         report.missing_images = take_missing_images(exporter)
-                        action = "已保存部分内容（缺页）" if missing else "完成"
-                        queue_log(f"[{index}/{len(urls)}] {action}：{path.name}")
+                        issues = _issue_label(bool(missing), len(report.missing_images))
+                        action = f"已保存部分内容（{issues}）" if issues else "完成"
+                        prefix = "警告：" if issues else ""
+                        queue_log(f"{prefix}[{index}/{len(urls)}] {action}：{path.name}")
                     report_entries.append(report)
                     if report.note:
                         incomplete.append(f"{thread.thread_id}：{report.note}")
@@ -350,7 +385,9 @@ class ExportController:
                         incomplete.clear()
                         queue_log(f"跳过已有成品：{merged_path.name}")
                     else:
-                        action = "合并文件有缺页" if incomplete else "合并完成"
+                        missing_count = sum(len(r.missing_images) for r in report_entries)
+                        issues = _issue_label(bool(incomplete), missing_count)
+                        action = f"警告：合并文件有{issues}" if issues else "合并完成"
                         queue_log(f"{action}：{merged_path.name}")
                 if not succeeded:
                     report_entries.clear()
@@ -368,7 +405,11 @@ class ExportController:
             # 合并保存跳过、失败或取消时，没有本次写出的缺页文件可补抓。
             done = (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled)
             offer = suggest_login and succeeded == 1 and bool(incomplete) and not cancelled
-            send(("done", (*done, True) if offer else done))
+            images = _image_warning(report_entries, report_path)
+            if images:
+                send(("done", (*done, offer, images)))
+            else:
+                send(("done", (*done, True) if offer else done))
 
         def worker() -> None:
             # 这个线程里任何漏出来的异常都会让打包版弹出「Unhandled exception in script」
@@ -465,6 +506,7 @@ class ExportController:
         incomplete: list[str] | None = None,
         cancelled: bool = False,
         suggest_login: bool = False,
+        images: _ImageWarning | None = None,
     ) -> None:
         from .. import gui
 
@@ -479,30 +521,41 @@ class ExportController:
         # 就是在这里弹出来的，看到的是「界面出错」而不是导出结果）。
         output_dir = self._resolved_output_dir()
         notes = [line for line in (incomplete or []) if line]
-        complete = succeeded - len(notes)
+        complete = succeeded - len(notes) - (images.image_only_threads if images else 0)
         self.progress_bar.stop()
         self.progress_bar.set_value(complete, total)
         self._set_export_controls(running=False)
-        if notes:
-            # 缺页文件已写出，不能把它算作完整导出，取消或同时有失败项也要提醒。
-            phase = "已取消" if cancelled else "有缺页"
-            title = "已取消导出" if cancelled else "有串没抓全"
+        if notes or images:
+            # 文件已写出，取消或同时有失败项时也要保留缺页、缺图提示。
+            issues = "缺页" if notes else "缺图"
+            if notes and images:
+                issues = "缺页和缺图"
+            phase = "已取消" if cancelled else f"有{issues}"
+            title = f"导出文件有{issues}" if images else "有串没抓全"
+            if cancelled:
+                title = "已取消导出"
             counted = f"取消前已处理 {succeeded + len(failed)} / {total} 个串" if cancelled else f"共 {total} 个串"
-            summary = f"{counted}，其中 {len(notes)} 个串缺页"
+            summary = f"{counted}，其中 {len(notes)} 个串缺页" if notes else counted
+            if images:
+                summary += f"，{images.summary}"
             if failed:
                 summary += f"，失败 {len(failed)} 个"
                 self.log("失败清单：" + "、".join(failed))
             self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
-            self.log(f"{phase}：{summary}，用时 {elapsed:.1f} 秒。")
-            self.log(f"有 {len(notes)} 个串没能抓全：")
-            for line in notes:
-                self.log(f"    {line}")
+            self.log(f"警告：{summary}，用时 {elapsed:.1f} 秒。")
+            if notes:
+                self.log(f"有 {len(notes)} 个串没能抓全：")
+                for line in notes:
+                    self.log(f"    {line}")
             self.refresh_cache_info()
             gui.App._present_activity(
                 self, phase, f"{summary}。已保留部分内容，原因见日志。", "warn", complete, total
             )
-            details = "\n".join(notes[:5]) + ("\n…" if len(notes) > 5 else "")
-            retry = "补抓缺页时，请关闭「已存在就跳过」，重新导出对应的串。"
+            lines = notes[:6] + list(images.preview) if images else notes
+            details = "\n".join(lines[:5]) + ("\n…" if len(lines) > 5 else "")
+            if images:
+                details += f"\n{images.report_hint}"
+            retry = "补抓时，请关闭「跳过已有的非空文件」，重新导出对应的串。"
             if failed:
                 retry += "\n「重试失败项」只会重跑失败的串。"
             if getattr(self, "_closing", False):
@@ -511,7 +564,7 @@ class ExportController:
                 if messagebox.askyesno(
                     title,
                     f"{summary}。\n\n{details}\n\n部分内容已保存到：\n{output_dir}\n\n"
-                    "登录后，请关闭「已存在就跳过」，再点「开始导出」。\n现在打开 X 岛登录窗口吗？",
+                    "登录后，请关闭「跳过已有的非空文件」，再点「开始导出」。\n现在打开 X 岛登录窗口吗？",
                     parent=self.root, icon=messagebox.WARNING, default=messagebox.NO,
                 ):
                     self.open_login()

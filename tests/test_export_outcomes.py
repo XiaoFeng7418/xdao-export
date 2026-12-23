@@ -58,7 +58,7 @@ def test_classic_offers_login_once_after_writing_a_partial_file(
     gui.messagebox.askyesno.assert_called_once()
     (_, message), options = gui.messagebox.askyesno.call_args
     assert result.retry_note in message and str(artifacts_dir) in message
-    assert "登录" in message and "开始导出" in message
+    assert "登录" in message and "开始导出" in message and "跳过已有的非空文件" in message
     assert options["default"] == gui.messagebox.NO and options["parent"] is app.root
     gui.messagebox.showwarning.assert_not_called()
     gui.messagebox.showinfo.assert_not_called()
@@ -152,10 +152,99 @@ def test_classic_page_limit_keeps_the_missing_images_report(partial_export, arti
     gui.App._poll_export(app)
 
     gui.messagebox.askyesno.assert_not_called()
-    gui.messagebox.showwarning.assert_not_called()
+    gui.messagebox.showinfo.assert_not_called()
+    gui.messagebox.showwarning.assert_called_once()
+    title, body = gui.messagebox.showwarning.call_args.args
+    assert "缺图" in title and "缺页" not in body and "跳过已有的非空文件" in body
     report, = artifacts_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
     assert "missing.jpg" in text and "缺页：" not in text
+    assert report.name in body and "测试串.html" in body
+    assert app._activity_state[2:5] == ("warn", 0, 1)
+    for value in [body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)]:
+        assert "缺图 1 张" in value and "成功 1 / 1" not in value
+
+
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("has_missing_pages", [False, True])
+def test_classic_attributes_missing_images_to_files_without_double_counting(
+    partial_export, artifacts_dir, monkeypatch, merged, has_missing_pages
+):
+    app, result = partial_export
+    app.settings.merge_export = merged
+    clean = SimpleNamespace(
+        meta=SimpleNamespace(thread_id=50000002, title="另一串", po_hash="PO"),
+        posts=[], reason="抓取完成", truncated=False,
+    )
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = [result if has_missing_pages else clean, clean]
+    exporter = Mock(supports_merge=True, last_skipped=False, missing_images=["a.jpg", "b.jpg", "a.jpg"])
+    exporter.save.side_effect = [artifacts_dir / "第一串.html", artifacts_dir / "第二串.html"]
+    exporter.save_many.return_value = artifacts_dir / "合订.html"
+    monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
+
+    gui.App.start(app, ["50000001", "50000002"])
+    gui.App._poll_export(app)
+
+    gui.messagebox.askyesno.assert_not_called()
+    gui.messagebox.showinfo.assert_not_called()
+    gui.messagebox.showwarning.assert_called_once()
+    title, body = gui.messagebox.showwarning.call_args.args
+    # 合并文件只知道缺图总数。单个文件有缺图和缺页时，只扣一次。
+    completed = 2 if merged and not has_missing_pages else 1
+    assert app._activity_state[2:5] == ("warn", completed, 2)
+    assert app.progress_bar.calls[-1] == ("set_value", completed, 2)
+    assert "缺图" in title and ("缺页" in title) == has_missing_pages
+    for value in [body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)]:
+        assert "缺图 2 张" in value and "成功 2 / 2" not in value
+        assert ("1 个串缺页" in value) == has_missing_pages
+        if merged:
+            assert "合并文件缺图" in value and "个串缺图" not in value
+    assert ("合订.html" if merged else "第一串.html") in body and "第二串.html" not in body
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_classic_missing_images_stay_visible_after_other_errors(
+    partial_export, artifacts_dir, monkeypatch, cancelled
+):
+    from xdao.cancel import ExportCancelled
+
+    app, result = partial_export
+    result.truncated = False
+    result.retry_note = ""
+    result.failed_pages = []
+    exporter = Mock(last_skipped=False, missing_images=["a.jpg"])
+    exporter.save.side_effect = [artifacts_dir / "先前.html", ExportCancelled() if cancelled else OSError()]
+    monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
+    monkeypatch.setattr("xdao.ui.export.write_report", Mock(side_effect=OSError("磁盘已满")))
+    gui.App.start(app, ["50000001", "50000002"])
+    gui.App._poll_export(app)
+
+    gui.messagebox.showwarning.assert_called_once()
+    title, body = gui.messagebox.showwarning.call_args.args
+    assert "缺图 1 张" in body and "先前.html" in body and "未能写入" in body
+    assert app._activity_state[2:5] == ("warn", 0, 2)
+    if cancelled:
+        assert "已取消" in title and app._last_failed == []
+    else:
+        assert "失败 1 个" in body and app._last_failed == ["50000002"]
+
+
+def test_classic_login_offer_includes_missing_images_in_the_same_dialog(
+    partial_export, artifacts_dir, monkeypatch
+):
+    app, result = partial_export
+    exporter = Mock(last_skipped=False, missing_images=["缺的图片.jpg"])
+    exporter.save.return_value = artifacts_dir / "测试串（未完整）.html"
+    monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
+    gui.App.start(app, ["50000001"])
+    gui.App._poll_export(app)
+
+    gui.messagebox.askyesno.assert_called_once()
+    _, body = gui.messagebox.askyesno.call_args.args
+    assert result.retry_note in body and "缺图 1 张" in body and "开始导出" in body
+    assert app._activity_state[2:5] == ("warn", 0, 1)
+    gui.messagebox.showwarning.assert_not_called()
+    gui.messagebox.showinfo.assert_not_called()
 
 
 def test_classic_worker_uses_only_the_options_captured_at_start(artifacts_dir, monkeypatch):
