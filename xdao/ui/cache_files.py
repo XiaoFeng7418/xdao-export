@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..cache import CACHE_VERSION
@@ -54,6 +54,17 @@ class CacheReport:
     removed: int = 0
     skipped: int = 0
     error: str = ""
+    _failed_paths: set[Path] = field(default_factory=set, repr=False)
+
+    def failed(self, path: Path, exc: OSError) -> None:
+        self.error = self.error or str(exc)
+        self._failed_paths.add(path)
+
+    def needs_retry(self, image_dir: Path, refs: set[Path]) -> bool:
+        failed = self._failed_paths
+        return bool(failed) and (
+            image_dir in failed or any(image in failed or image.parent in failed for image in refs)
+        )
 
     def entries(self, folder: Path, *, directories: bool = False):
         try:
@@ -64,7 +75,7 @@ class CacheReport:
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except OSError as exc:
-                        self.error = self.error or str(exc)
+                        self.failed(Path(entry.path), exc)
                         continue
                     if _linked(info) or (not directories and info.st_nlink > 1):
                         self.skipped += 1
@@ -73,7 +84,7 @@ class CacheReport:
                     elif not directories and stat.S_ISREG(info.st_mode):
                         yield Path(entry.path), info
         except OSError as exc:
-            self.error = self.error or str(exc)
+            self.failed(folder, exc)
 
     def candidates(self, root: Path):
         for path, info in self.entries(root / "threads"):
@@ -100,6 +111,39 @@ def estimate_cache(root: Path) -> CacheReport:
     return report
 
 
+def _valid_page(data: dict, page: int) -> bool:
+    # normalized_page 会补齐缺失字段并覆盖楼层页码，必须先核对写盘时的原值。
+    # 长串的总页数可能滞后，不能拿 PageCount 限制实际页号。
+    posts = data.get("posts")
+    return (
+        type(data.get("_normalized_page")) is int and data["_normalized_page"] == 1
+        and type(data.get("ReplyCount")) is int and data["ReplyCount"] >= 0
+        and type(data.get("PageCount")) is int and data["PageCount"] >= 1
+        and isinstance(data.get("po_hash"), str)
+        and isinstance(posts, list) and bool(posts)
+        and all(
+            isinstance(post, dict)
+            and type(post.get("id")) is int and post["id"] > 0
+            and type(post.get("page")) is int and post["page"] == page
+            and isinstance(post.get("user_hash"), str) and isinstance(post.get("content"), str)
+            for post in posts
+        )
+        and posts[0]["id"] == data["id"]
+    )
+
+
+def _valid_legacy_page(data: dict, page: int) -> bool:
+    # 旧版 X 岛原始响应可用十进制字符串表示数字，通常没有当前页字段。
+    return (
+        "_normalized_page" not in data
+        and re.fullmatch(r"[1-9][0-9]*", str(data.get("fid"))) is not None
+        and re.fullmatch(r"[0-9]+", str(data.get("ReplyCount"))) is not None
+        and isinstance(data.get("user_hash"), str) and isinstance(data.get("content"), str)
+        and isinstance(data.get("Replies"), list)
+        and all(str(data.get(key, page)) == str(page) for key in ("page", "Page"))
+    )
+
+
 def _owned_json(path: Path, kind: str, client: XdaoClient, images: set[Path]) -> bool:
     with path.open("rb") as source:
         size = os.fstat(source.fileno()).st_size
@@ -121,16 +165,13 @@ def _owned_json(path: Path, kind: str, client: XdaoClient, images: set[Path]) ->
                      "last_fetch_at", "saved_at"} <= data.keys()
             )
         key = path.parent.name
-        if str(data.get("id")) != key.removeprefix("bog_") or "ReplyCount" not in data:
+        if str(data.get("id")) != key.removeprefix("bog_"):
             return False
-        if data.get("_normalized_page") == 1 and {"PageCount", "po_hash", "posts"} <= data.keys():
-            posts = normalized_page(data).posts
-        elif (
-            not key.startswith("bog_") and "_normalized_page" not in data
-            and isinstance(data.get("Replies"), list)
-            and {"user_hash", "content", "fid"} <= data.keys()
-        ):
-            posts = client.parse_thread_page(data, page=1)["posts"]
+        page = int(path.stem)
+        if _valid_page(data, page):
+            posts = normalized_page(data, page).posts
+        elif not key.startswith("bog_") and _valid_legacy_page(data, page):
+            posts = client.parse_thread_page(data, page=page)["posts"]
         else:
             return False
         if not posts or posts[0].id != int(data["id"]):
@@ -156,6 +197,14 @@ def _snapshot(path: Path) -> os.stat_result | None:
     return None
 
 
+def _unchanged(path: Path, before: os.stat_result) -> bool:
+    after = _snapshot(path)
+    return (
+        after is not None and os.path.samestat(before, after)
+        and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+    )
+
+
 def _looks_like_image(path: Path) -> bool:
     # URL 可能没有扩展名，实际类型以文件头为准。
     with path.open("rb") as source:
@@ -172,24 +221,42 @@ def clear_download_cache(root: Path, cdn_path: str = "") -> CacheReport:
     client.cdn_path = cdn_path or client.cdn_path
     client.image_cache_dir = root / "images"
     images: set[Path] = set()
+    pending: dict[Path, tuple[os.stat_result, set[Path]]] = {}
+    # candidates 先枚举全部分页，再按图片目录枚举，避免探测未下载的图或重复删除共享图。
     for kind, path, _ in report.candidates(root):
         try:
+            if kind == "images" and path not in images:
+                report.skipped += 1
+                continue
             before = _snapshot(path)
             if before is None:
                 report.skipped += 1
                 continue
+            refs: set[Path] = set()
             if kind == "images":
-                owned = path in images and _looks_like_image(path)
+                owned = _looks_like_image(path)
             else:
-                owned = _owned_json(path, kind, client, images)
-            after = _snapshot(path) if owned else None
-            if not after or not os.path.samestat(before, after) or (
-                before.st_size, before.st_mtime_ns
-            ) != (after.st_size, after.st_mtime_ns):
+                owned = _owned_json(path, kind, client, refs)
+            if not owned or not _unchanged(path, before):
+                report.skipped += 1
+                continue
+            if refs:
+                images.update(refs)
+                pending[path] = before, refs
+                continue
+            path.unlink()
+            report.removed += 1
+        except OSError as exc:
+            report.failed(path, exc)
+
+    # 图片读取、删除或分片扫描失败时，保留所有关联页供下次重新核验归属。
+    for path, (before, refs) in pending.items():
+        try:
+            if report.needs_retry(client.image_cache_dir, refs) or not _unchanged(path, before):
                 report.skipped += 1
                 continue
             path.unlink()
             report.removed += 1
         except OSError as exc:
-            report.error = report.error or str(exc)
+            report.failed(path, exc)
     return report

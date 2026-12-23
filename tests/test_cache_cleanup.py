@@ -10,6 +10,7 @@ import pytest
 from tests import SAMPLE_JPEG, make_post
 from xdao.cache import ThreadCache
 from xdao.client import PostImage, XdaoClient
+from xdao.sites import get_site_adapter
 from xdao.sites.base import ThreadPage
 from xdao.ui.cache_files import check_cache_dir, clear_download_cache, estimate_cache
 
@@ -127,3 +128,94 @@ def test_cleanup_does_not_remove_a_linked_or_changed_file(artifacts_dir, monkeyp
     assert not clear_download_cache(root).removed
     assert linked.path.samefile(other)
     assert changed.path.read_bytes() == b"new"
+
+
+def test_cleanup_validates_original_page_identity_and_payload(artifacts_dir):
+    client = XdaoClient()
+    client.image_cache_dir = artifacts_dir / "images"
+    cache = ThreadCache(artifacts_dir, 123)
+    post = make_post(123, img="keep", ext=".jpg")
+    copied = ThreadPage(123, "", "", 2000, 101, [post]).to_payload()
+    cache.store_page(90, copied)
+    cache.store_page(1, dict(copied, posts=[{"id": 123}]))
+    cache.store_page(2, dict(copied, posts=[{"id": 123, "page": 2}]))
+    old = {"id": 123, "fid": 4, "user_hash": "abc", "content": "", "Replies": [], "ReplyCount": 0}
+    cache.store_page(3, dict(old, fid=None, user_hash=None, content=None))
+    cache.store_page(4, dict(old, page="1"))
+    cache.store_page(5, dict(old, content=None))
+    cache.store_page(6, dict(old, fid=False))
+    cache.store_page(7, dict(old, user_hash=[]))
+    kept = [cache.page_path(i) for i in (*range(1, 8), 90)]
+    kept.append(_image(client, client.image_url("keep", ".jpg")))
+    expected = {path: path.read_bytes() for path in kept}
+    result = clear_download_cache(artifacts_dir)
+    assert not result.error and result.removed == 0
+    assert expected == {path: path.read_bytes() for path in kept}
+
+
+def test_cleanup_accepts_both_adapters_after_page_limit_and_raw_legacy_pages(artifacts_dir):
+    client = XdaoClient()
+    raw = {"id": "123", "fid": "4", "user_hash": "abc", "content": "", "ReplyCount": "1900",
+           "PageCount": 100, "Replies": [{"id": "124", "user_hash": "def", "content": "reply"}]}
+    bog = {"type": "ok", "info": {"id": 123, "cookie": "abc", "reply_count": 2000,
+                                   "reply": [{"id": 124, "cookie": "def", "content": "reply"}]}}
+    ThreadCache(artifacts_dir, 123).store_page(1, raw)
+    for site, source in (("xdao", raw), ("bog", bog)):
+        payload = get_site_adapter(site).normalize_page(client, source, page=101)
+        assert payload["PageCount"] == 100
+        ThreadCache(artifacts_dir, 123, site=site).store_page(101, payload)
+    result = clear_download_cache(artifacts_dir)
+    assert not result.error and result.removed == 3 and result.skipped == 0
+
+
+def test_cleanup_preserves_only_pages_needed_to_retry_a_busy_image(artifacts_dir, monkeypatch):
+    root = artifacts_dir / "cache"
+    client = XdaoClient()
+    client.image_cache_dir = root / "images"
+    cache = ThreadCache(root, 123)
+    for page, name in enumerate(("shared", "shared", "other"), 1):
+        post = make_post(123, img=name, ext=".jpg")
+        post.page = page
+        cache.store_page(page, ThreadPage(123, "", "", 45, 3, [post]).to_payload())
+    busy = _image(client, client.image_url("shared", ".jpg"))
+    other = _image(client, client.image_url("other", ".jpg"))
+    attempted = []
+    unlink = Path.unlink
+
+    def block_image(path, *args, **kwargs):
+        if path == busy:
+            attempted.append(path)
+            raise PermissionError("image in use")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", block_image)
+        result = clear_download_cache(root)
+    assert "image in use" in result.error and attempted == [busy]
+    assert busy.exists() and cache.page_path(1).exists() and cache.page_path(2).exists()
+    assert not other.exists() and not cache.page_path(3).exists()
+    assert result.removed == 2
+    retry = clear_download_cache(root)
+    assert not retry.error and retry.removed == 3
+    assert not any(path.exists() for path in (busy, cache.page_path(1), cache.page_path(2)))
+
+
+def test_cleanup_checks_delayed_page_again_after_image_removal(artifacts_dir, monkeypatch):
+    client = XdaoClient()
+    client.image_cache_dir = artifacts_dir / "images"
+    cache = ThreadCache(artifacts_dir, 123)
+    post = make_post(123, img="example", ext=".jpg")
+    cache.store_page(1, ThreadPage(123, "", "", 0, 1, [post]).to_payload())
+    image = _image(client, client.image_url("example", ".jpg"))
+    unlink = Path.unlink
+
+    def replace_page(path, *args, **kwargs):
+        if path == image:
+            cache.page_path(1).write_bytes(b"new")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", replace_page)
+        result = clear_download_cache(artifacts_dir)
+    assert not result.error and result.removed == 1 and not image.exists()
+    assert cache.page_path(1).read_bytes() == b"new"
