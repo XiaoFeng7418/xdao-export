@@ -1258,7 +1258,7 @@ def test_all_retries_failing_reports_the_missing_page(artifacts_dir):
     assert result.truncated is True  # 缺页 = 产物不完整，界面据此弹提示
     assert "第 3 页" in result.retry_note
     assert "2 次" in result.retry_note
-    assert "再导一次" in result.retry_note
+    assert "重新导出" in result.retry_note and "跳过已有" in result.retry_note
     assert [post.id for post in result.posts] == [7001, 101, 102, 104]
     assert result.meta.pages == 4 and result.posts[-1].page == 4
     assert "第 4 页" in result.retry_note and "保留" in result.retry_note
@@ -1759,7 +1759,7 @@ def test_rate_limit_during_prefetch_falls_back_to_serial(artifacts_dir):
     fetcher.fetch(7002)
 
     assert fetcher.page_workers == 1
-    assert "刚才被服务器限流了，剩下的页改成一页一页抓。" in messages
+    assert "服务器已限流，剩余页面将逐页抓取。" in messages
 
 
 def test_page_workers_never_exceeds_the_page_count(artifacts_dir):

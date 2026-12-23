@@ -1,12 +1,4 @@
-"""导出报告：把「缺页 / 缺图」的清单落成一份文本，放在产物旁边。
-
-设置该文件的依据是：这些信息本来只在日志区里滚过去，程序一关就没了。长串
-导出缺了几页、哪几张图没下到，事后想核对只能靠翻日志的截图。落成文件之后
-可以直接比对，也方便挑出哪些串需要补抓一次。
-
-只在**真的有问题**时才写（缺页、缺图或合并时有串未收录）。一次干净的导出不留空
-文件，导出目录不会因此多出一堆没用的东西。
-"""
+"""将缺页、缺图和合并时未收录的串写入导出目录，供核对和补抓。"""
 
 from __future__ import annotations
 
@@ -20,14 +12,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .exporters import ThreadData
 
-#: 报告文件名的前缀。时间后缀放在后面，同一个目录里多次导出不会互相覆盖。
 REPORT_PREFIX = "导出报告"
-#: 每个串最多列这么多条图片地址，剩下的只报总数 —— 报告是给人看的，不是日志。
+#: 每个条目最多列出的图片地址数，超出时仍显示缺图总数。
 MAX_IMAGES = 20
 
 
 def reached_requested_limit(result: object, max_pages: int) -> bool:
-    """用户指定的范围已完整抓完。默认安全上限或提前中断仍需提醒。"""
+    """确认已抓完用户指定的范围。达到安全上限或提前中断仍需提示。"""
     return (
         max_pages > 0
         and bool(getattr(result, "truncated", False))
@@ -37,7 +28,7 @@ def reached_requested_limit(result: object, max_pages: int) -> bool:
 
 
 def incomplete_note(result: object) -> str:
-    """补抓成功只记日志。旧调用方没有 truncated 时沿用原来的说明。"""
+    """排除已补抓成功的页面。缺少 truncated 字段时沿用原有说明。"""
     missing = getattr(result, "failed_pages", None)
     truncated = getattr(result, "truncated", None)
     if truncated is False and not missing:
@@ -52,32 +43,30 @@ def incomplete_note(result: object) -> str:
 
 @dataclass
 class ReportEntry:
-    """一个串的导出情况，或整份合并文件的漏串、缺图汇总。"""
+    """单串的导出结果，或合并文件中未收录的串和缺失的图片。"""
 
     label: str
     title: str = ""
     output: str = ""
     posts: int = 0
-    #: 缺页 / 撞上页数上限这类说明；空串表示这一份是完整的
+    #: 因缺页或达到上限而未完整抓取的原因。
     note: str = ""
-    #: 没下到的图片地址（已去重）
+    #: 未下载成功的图片地址，按首次出现的顺序去重。
     missing_images: tuple[str, ...] = field(default_factory=tuple)
-    # 漏串已计入失败，缺图不能反推到具体串。两者都不能算作额外的缺页串。
+    # 未收录的串已计入失败。合并文件的缺图无法归属到具体串，另行统计。
     merged_file: bool = False
     omitted_threads: tuple[str, ...] = ()
 
     @property
     def has_problem(self) -> bool:
-        """这一份是否需要进报告。"""
+        """是否需要在报告中列出此条目。"""
         return bool(self.note or self.missing_images or self.omitted_threads)
 
 
 def take_missing_images(exporter: object) -> tuple[str, ...]:
-    """从导出器里取出「这次没下到的图片」，同时清空。
+    """取出并清空缺图记录，避免批量导出时重复统计上一个串的图片。
 
-    导出器是复用的：一次批量导出里同一个实例接连保存好几个串，所以取完必须
-    清掉，否则第二个串的报告会把第一个串的缺图也算进去。PDF 的图片处理藏在
-    内部的 ``HtmlBuilder`` 里，所以多找一层。
+    PDF 导出器将缺图记录保存在内部的 HTML 构建器中。
     """
     holder = getattr(exporter, "missing_images", None)
     if holder is None:
@@ -90,7 +79,7 @@ def take_missing_images(exporter: object) -> tuple[str, ...]:
 
 
 def thread_label(raw: str | int, site: str = "auto") -> str:
-    """清单只保留站点和串号，不抄入网址的查询参数或无法识别的输入。"""
+    """只记录站点和串号，避免将网址查询参数或无效输入写入报告。"""
     from .sites import resolve_thread_ref
 
     try:
@@ -105,20 +94,20 @@ def thread_label(raw: str | int, site: str = "auto") -> str:
 def prepare_merge(
     threads: list[ThreadData], entries: list[ReportEntry], failed: list[str], *, site: str = "auto",
 ) -> list[ThreadData]:
-    """合并缺整串时也要另存。只标记传给导出器的副本，不给已抓全的串记缺页。"""
+    """有整串抓取失败时另存合并文件，仅在传给导出器的副本上标记缺失。"""
     if not failed or not threads:
         return threads
     entries.append(ReportEntry(
         label="合并文件", merged_file=True, omitted_threads=tuple(thread_label(raw, site) for raw in failed),
     ))
-    # 合并路径用 any(has_failed_pages) 判断是否另存，首项传递标记即可。
+    # 导出器通过 any(has_failed_pages) 判断是否另存，标记第一项即可。
     return [replace(threads[0], has_failed_pages=True), *threads[1:]]
 
 
 def finish_merged_report(entries: list[ReportEntry], exporter: object, path: Path) -> tuple[str, ...]:
-    """写入后按文件记录漏串和缺图，返回本次新成品中未收录的串。"""
+    """按合并文件汇总缺图，返回本次保存时未收录的串。"""
     if getattr(exporter, "last_skipped", False):
-        # 本轮抓取的缺页不能用来判断旧成品的完整性。
+        # 本轮抓取结果无法反映已有文件的完整性。
         entries.clear()
         return ()
     missing = take_missing_images(exporter)
@@ -143,7 +132,7 @@ def render(
     when: datetime,
     output_dir: Path | None = None,
 ) -> str:
-    """把报告正文拼出来。只渲染 ``has_problem`` 为真的条目。"""
+    """只渲染需要补抓的条目。"""
     trouble = [entry for entry in entries if entry.has_problem]
     lines = ["X岛串导出报告", f"时间：{_human_when(when)}"]
     if output_dir is not None:
@@ -175,7 +164,11 @@ def render(
             if len(entry.missing_images) > MAX_IMAGES:
                 lines.append(f"       …等 {len(entry.missing_images)} 张")
         lines.append("")
-    lines.append("补抓提示：重试前请关闭「跳过已有」（经典版为「跳过已有的非空文件」）。保留缓存可复用已保存的页。若设置了页数上限，请先检查上限。")
+    lines.append(
+        "补抓提示\n"
+        "重试前请关闭「跳过已有」（经典版为「跳过已有的非空文件」）。\n"
+        "保留缓存可复用已保存的页面。如设置了页数上限，请确认是否需要调整。"
+    )
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -185,7 +178,7 @@ def write_report(
     *,
     when: datetime | None = None,
 ) -> Path | None:
-    """有问题就写一份报告，返回路径；一切正常返回 ``None``（不留空文件）。"""
+    """写入报告并返回路径。无需补抓时返回 None，避免创建空文件。"""
     if not any(entry.has_problem for entry in entries):
         return None
     moment = when or datetime.now()
@@ -197,7 +190,7 @@ def write_report(
         try:
             stream = path.open("x", encoding="utf-8")
         except FileExistsError:
-            continue  # 同秒导出（含多个进程同时写），不能覆盖先前的清单。
+            continue  # 同一秒内并发写入时改用新序号，避免覆盖已有报告。
         try:
             with stream:
                 stream.write(text)

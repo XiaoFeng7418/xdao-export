@@ -291,11 +291,7 @@ def test_success_also_writes_log(out_dir, monkeypatch):
 
 
 def test_invalid_output_dir_gives_clean_error(capsys):
-    """导出目录没法创建时要给一句人话，而不是把 traceback 抛给用户。
-
-    实测过：把导出目录填成 `D:\\Windows` 这类位置时，打包版直接弹出
-    「Unhandled exception in script」和一大段 traceback。
-    """
+    """目录创建失败时显示路径和错误说明，避免输出堆栈。"""
     blocker = ARTIFACTS / "cli-not-a-dir"
     blocker.parent.mkdir(parents=True, exist_ok=True)
     if blocker.exists():
@@ -309,7 +305,7 @@ def test_invalid_output_dir_gives_clean_error(capsys):
 
     assert code == 1
     err = capsys.readouterr().err
-    assert "导出目录没法创建" in err
+    assert "无法创建导出目录" in err and str(blocker) in err
     assert "Traceback" not in err
 
 
@@ -886,10 +882,10 @@ def test_watch_export_and_import_together_are_refused(watch_settings, tmp_path, 
 
 
 def test_replace_without_import_is_refused_instead_of_opening_the_gui(watch_settings, capsys):
-    """单独给这个开关绝不能落到「启动图形界面」那条路 —— 用户会以为生效了。"""
+    """未提供导入文件时，报告参数错误并退出。"""
     code = main(["--watch-import-replace"])
     assert code == 2
-    assert "要配 --watch-import 用" in capsys.readouterr().err
+    assert "必须与 --watch-import 一起使用" in capsys.readouterr().err
 
 
 # ---------- 自检（--selftest 这条路） ----------
@@ -959,10 +955,10 @@ def test_selftest_json_is_valid_json_without_the_header(monkeypatch, capsys):
 
 
 def test_offline_alone_is_refused_instead_of_opening_the_gui(monkeypatch, capsys):
-    """单独给 --offline 绝不能落到「启动图形界面」那条路。"""
+    """单独使用 --offline 时应报错，不启动图形界面。"""
     code = main(["--offline"])
     assert code == 2
-    assert "要配 --selftest 用" in capsys.readouterr().err
+    assert "必须与 --selftest 或 --selftest-json 一起使用" in capsys.readouterr().err
 
 
 # ---------- 新版本检查（--check-update 这条路） ----------
@@ -1082,18 +1078,18 @@ def test_parser_until_keeps_the_raw_value():
 
 
 def test_help_says_the_cutoff_thread_is_included(capsys):
-    """``--help`` 必须写明截止那个串**含它**，否则用户会以为是不含。"""
+    """帮助文本应说明截止串号也在导出范围内。"""
     with pytest.raises(SystemExit) as exc:
         build_parser().parse_args(["--help"])
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "--max-pages" in out
     assert "--until" in out
-    assert "含它" in out
+    assert "含上限" in out
 
 
 def test_until_keeps_the_cutoff_thread_and_skips_the_rest(out_dir, monkeypatch, capsys):
-    """``--until`` 就是"含它"：等于截止值的那个串照导，它后面的跳过。"""
+    """保留等于截止值的串号，跳过更大的串号。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1114,13 +1110,12 @@ def test_until_keeps_the_cutoff_thread_and_skips_the_rest(out_dir, monkeypatch, 
     )
 
     assert code == 0
-    # 截止串自己必须在里面；它后面的那个一次都不许请求。
     assert [url for url, _ in calls] == [
         "https://www.nmbxd1.com/t/7001",
         "https://www.nmbxd1.com/t/7003",
     ]
     out = capsys.readouterr().out
-    assert "含它" in out
+    assert "串号上限 7003（含上限）" in out
     log = (out_dir / "xdao-export.log").read_text(encoding="utf-8")
     assert "成功 2 / 2" in log  # 汇总按过滤后的数量报
 
@@ -1128,7 +1123,7 @@ def test_until_keeps_the_cutoff_thread_and_skips_the_rest(out_dir, monkeypatch, 
 def test_until_without_the_cutoff_thread_keeps_everything_at_or_below(
     out_dir, monkeypatch, capsys
 ):
-    """截止串没在列表里：串号 ≤ 截止值的都导（含等于），后面的一律跳过。"""
+    """即使列表中没有截止串，也按串号上限筛选。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1153,14 +1148,11 @@ def test_until_without_the_cutoff_thread_keeps_everything_at_or_below(
         "https://www.nmbxd1.com/t/7001",
         "https://www.nmbxd1.com/t/7003",
     ]
-    assert "跳过它之后的 1 个串" in capsys.readouterr().out
+    assert "跳过 1 个超出上限的串" in capsys.readouterr().out
 
 
 def test_until_that_blocks_every_thread_exits_cleanly(out_dir, monkeypatch, capsys):
-    """截止把列表挡光时：不建目录、不连网络，给一句人话并以 2 退出。
-
-    退出码是 v0.22.1 改的：以前回 0，脚本里分不出「导完了」和「一个都没导」。
-    """
+    """所有串号均超出上限时返回 2，不创建目录或发起请求。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1179,19 +1171,15 @@ def test_until_that_blocks_every_thread_exits_cleanly(out_dir, monkeypatch, caps
     )
 
     assert code == 2
-    assert calls == [], "一个串都被截止挡住了，不该再去抓"
+    assert calls == [], "超出上限的串不应触发抓取"
     err = capsys.readouterr().err
-    assert "没有要导出的串" in err
-    assert "含它" in err
+    assert "没有可导出的串" in err and "7003" in err
+    assert "小于或等于上限" in err and "--until" in err
     assert not (out_dir / "xdao-export.log").exists()  # 什么都没导，不该留下日志
 
 
 def test_a_thread_id_that_cannot_be_parsed_says_so(out_dir, monkeypatch, capsys):
-    """认不出串号时要直说「没解析出串号」，不能栽给「串号截止挡光了」。
-
-    v0.22.1 之前 ``abcdef`` 这种输入在合并列表时被静默丢掉，列表因此变空，
-    程序把原因归到 --until 上（而那时根本没给 --until），退出码还是 0。
-    """
+    """无效输入应报告解析错误，避免误报串号超出上限。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1202,15 +1190,15 @@ def test_a_thread_id_that_cannot_be_parsed_says_so(out_dir, monkeypatch, capsys)
     err = capsys.readouterr().err
     assert code == 2
     assert calls == []
-    assert "没解析出串号" in err and "abcdef" in err
-    assert "一个串号都没认出来" in err
-    assert "串号截止" not in err
+    assert "无法识别串号" in err and "abcdef" in err
+    assert "所有输入均无效" in err
+    assert "串号截止" not in err and "上限" not in err
 
 
 def test_a_mixed_list_warns_about_the_unreadable_ones_and_still_exports(
     out_dir, monkeypatch, capsys
 ):
-    """一半能认一半认不出：认不出的点到名字提醒一句，剩下的照常导。"""
+    """列出无法识别的输入，继续导出有效条目。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1221,7 +1209,7 @@ def test_a_mixed_list_warns_about_the_unreadable_ones_and_still_exports(
     err = capsys.readouterr().err
     assert code == 0
     assert [url for url, _ in calls] == ["https://www.nmbxd1.com/t/7001"]
-    assert "没解析出串号" in err and "abcdef" in err
+    assert "无法识别串号" in err and "abcdef" in err
 
 
 def test_max_pages_reaches_the_fetcher(out_dir, monkeypatch):
@@ -1783,7 +1771,7 @@ def test_cli_does_not_claim_that_an_unwritable_log_was_saved(out_dir, monkeypatc
     (out_dir / "xdao-export.log").mkdir()
     assert main(["50000001", "7001002", "--merge", "-o", str(out_dir)]) == 1
     err = capsys.readouterr().err
-    assert "日志 xdao-export.log 没能写入" in err and "失败原因已写入" not in err
+    assert "无法写入日志 xdao-export.log" in err and "失败原因已写入" not in err
 
 
 def test_merge_falls_back_with_a_note_for_formats_without_merge(out_dir, monkeypatch, capsys) -> None:
@@ -2120,7 +2108,7 @@ def test_cli_skipped_outputs_do_not_inherit_missing_pages(out_dir, monkeypatch, 
 
 
 def test_cli_says_when_the_fetch_fell_back_to_one_lane(out_dir, monkeypatch, capsys):
-    """被限流退回一路之后，命令行也要说一声，不然用户会以为一直并发着。"""
+    """限流后应提示用户已改为逐页抓取。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(
         cache_module, "CachedThreadFetcher", _fetcher_with_note(page_workers=1)
@@ -2130,7 +2118,7 @@ def test_cli_says_when_the_fetch_fell_back_to_one_lane(out_dir, monkeypatch, cap
     assert main(["50000001", "-f", "html", "-o", str(out_dir)]) == 0
 
     out = capsys.readouterr().out
-    assert "撞上限流" in out
+    assert "服务器已限流" in out and "逐页抓取" in out and "--page-workers 1" in out
 
 
 def test_batch_collision_resume_checks_each_document(out_dir, monkeypatch):
