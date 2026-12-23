@@ -89,9 +89,13 @@ class Service:
         return dict(version=VERSION, settings=public,
                     directory=str(self.directory), targets=labels)
 
+    @property
+    def temporary_login(self) -> bool:
+        return bool(self._temporary_login)
+
     def _login_status(self):
         return dict(signed_in=bool(self._temporary_login or self.settings.userhash),
-                    temporary_login=bool(self._temporary_login))
+                    temporary_login=self.temporary_login)
 
     def _open_login(self, data):
         if data or not self.login:

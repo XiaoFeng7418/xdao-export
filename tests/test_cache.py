@@ -871,6 +871,7 @@ def test_repeated_page_100_stops_before_requesting_the_rest(artifacts_dir, worke
 
     assert result.meta.reply_count == 5332 and len(result.posts) == 1901
     assert result.truncated and result.failed_pages == [101]
+    assert result.suggest_login and "同一窗口" in result.retry_note
     assert result.meta.pages == 100
     assert "重复" in result.retry_note and "100" in result.retry_note and "101" in result.retry_note
     assert "281" in result.retry_note and "应用内" in result.retry_note and "登录" in result.retry_note
@@ -897,6 +898,7 @@ def test_invalid_page_101_never_counts_as_progress(artifacts_dir, kind):
     assert result.truncated and result.failed_pages == [101]
     assert result.meta.pages == 100 and len(result.posts) == 1901
     assert ("串号" if kind == "wrong_thread" else "重复") in result.retry_note
+    assert result.suggest_login == (kind != "wrong_thread")
     assert api.requests.count((7001, 101)) == 3 and max(p for _, p in api.requests) == 101
     cache = ThreadCache.load(artifacts_dir, 7001)
     assert cache.pages == 100 and cache.load_page(101) is None

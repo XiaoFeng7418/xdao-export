@@ -78,7 +78,7 @@ function appendLog(events) {
   if (pinned) list.scrollTop = list.scrollHeight;
 }
 function disableControls(active) {
-  for (const id of ["start","import","preview","watch","folder","settings","account","open","login","classic","save","cacheFolder"]) {
+  for (const id of ["start","import","preview","watch","folder","settings","account","open","login","relogin","classic","save","cacheFolder"]) {
     $("#"+id).disabled = active;
   }
 }
@@ -106,6 +106,10 @@ async function login() {
     Object.assign(prefs,status);
     showAccount();
     invalidate();
+    if (!$("#relogin").hidden) {
+      $("#relogin").hidden = true;
+      $("output").textContent += "。登录配置已更新，请核对选项，在同一窗口点「开始导出」重试。";
+    }
     notify(status.temporary_login ? "登录信息仅在本次工作区有效" : "登录信息已保存");
   } finally {
     disableControls(false);
@@ -128,6 +132,7 @@ async function start(kind) {
   lock(true);
   try {
     await request(kind,data);
+    $("#relogin").hidden = true;
     $("#monitor").close();
     tab(kind !== "preview");
     if (kind === "preview") showPreview(null);
@@ -155,6 +160,7 @@ async function start(kind) {
         $("progress").value = state.done;
       }
       if (!state.running) {
+        $("#relogin").hidden = !(state.suggest_login && !state.cancelled && !state.failed);
         if (state.failed || state.incomplete) $("output").dataset.level = state.failed ? "error" : "warn";
         if (state.preview && !state.cancelled && revision === version) showPreview(state.preview);
         if (kind === "preview" && !state.failed) $("#status").hidden = true;
@@ -199,7 +205,7 @@ async function connect() {
   bind("folder",async () => destination(await request("folder")));
   bind("open",() => request("open"));
   bind("classic",() => request("classic"));
-  for (const id of ["account","login"]) bind(id,login);
+  for (const id of ["account","login","relogin"]) bind(id,login);
   bind("import",async () => {
     const text = await request("import");
     if (text) {

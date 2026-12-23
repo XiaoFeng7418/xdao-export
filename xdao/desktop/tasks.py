@@ -128,6 +128,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     reused = 0
     total = len(entries)
     page_warning = ""
+    suggest_login = False
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
         for index, entry in enumerate(entries, 1):
@@ -144,6 +145,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 if note:
                     if total == 1:
                         page_warning = _page_warning(meta.pages, missing, settings.max_pages)
+                        suggest_login = bool(missing and getattr(result, "suggest_login", False))
                     task.log(note, "warn")
                 elif result.retry_note:
                     task.log(result.retry_note)
@@ -201,7 +203,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     summary += f"，{partial} 个串未导出全部页面"
             else:
                 summary = f"已保存的内容中有 {partial} 个串不完整"
-            task.update(incomplete=True, message=summary)
+            task.update(incomplete=True, message=summary, suggest_login=suggest_login)
         if fetcher.page_workers < settings.page_workers:
             task.update(workers=fetcher.page_workers)
         if affected:

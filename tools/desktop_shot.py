@@ -133,7 +133,26 @@ def exercise_login(window, attempts) -> None:
     print("PASS: native login, cancellation, workspace and unsaved settings preserved", flush=True)
 
 
-def exercise_controls(window, output: Path, watching: threading.Event) -> None:
+def exercise_relogin(window, attempts, exports) -> None:
+    """Only a user-initiated retry may write another export after login."""
+    read, run = window.evaluate_js, window.run_js
+    assert read('$("#relogin").hidden')
+    run('$("#thread").value="1001"; $("#thread").dispatchEvent(new Event("input")); $("#start").click()')
+    wait_for(window, '!$("#relogin").hidden && !$("#start").disabled')
+    assert read('$("output").textContent.includes("第 101 页") && $("#cancel").hidden')
+    run('$("#relogin").click()')
+    wait_for(window, '!$("#start").disabled')
+    assert attempts == [True] * 3 and read('!$("#relogin").hidden && $("#thread").value === "1001"')
+    run('$("#relogin").click()')
+    wait_for(window, '$("#relogin").hidden && !$("#start").disabled && $("output").textContent.includes("同一窗口")')
+    assert read('$("#thread").value === "1001" && $("[value=txt]").checked')
+    assert read('$("output").textContent.includes("第 101 页") && $("output").dataset.level === "warn"')
+    assert attempts == [True] * 4 and exports == ["1000", "1001"] and window.native.Enabled
+    run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
+    print("PASS: incomplete export, cancel login, sign in and retain options without automatic retry", flush=True)
+
+
+def exercise_controls(window, output: Path, watching: threading.Event, attempts, exports) -> None:
     run = window.run_js
     run('$("#save").click()')
     wait_for(window, '!$("#preferences").open')
@@ -143,6 +162,7 @@ def exercise_controls(window, output: Path, watching: threading.Event) -> None:
     run('$("[value=txt]").click(); window.dispatchEvent(new KeyboardEvent("keydown",{ctrlKey:true,key:"Enter"}))')
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
     assert len(list(output.glob("*.txt"))) == 1
+    exercise_relogin(window, attempts, exports)
     run('$("#watch").click(); $("#add").click()')
     wait_for(window, '!$("#loop").disabled && $("#targets").children.length === 1')
     run('$("[name=notify]").checked=false; $("#loop").click()')
@@ -171,6 +191,7 @@ def main() -> int:
     loaded = threading.Event()
     watching = threading.Event()
     classic = []
+    confirmations = []
     attempts = []
     active_client = None
 
@@ -179,7 +200,7 @@ def main() -> int:
         # Runs instead of fetching the login form. Always close on the Tk thread.
         try:
             attempts.append(bool(dialog.winfo_viewable() and dialog.master.state() == "withdrawn"))
-            if len(attempts) == 2:
+            if len(attempts) in (2, 4):
                 dialog.remember_var.set(False)
                 dialog.userhash = "offline-example"
                 active_client = dialog.client
@@ -198,10 +219,15 @@ def main() -> int:
         return SAMPLE
 
     requests = []
+    exports = []
 
     class SampleFetcher(tasks.CachedThreadFetcher):
         def fetch(self, entry, **kwargs):
-            post = Post(1000, "Alpha", "", "", "离线导出样本", "", "", "", 0, is_po=True)
+            exports.append(entry)
+            post = Post(int(entry), "Alpha", "", "", "离线导出样本", "", "", "", 0, is_po=True)
+            if entry == "1001":
+                return CachedThread(ThreadMeta(1001, "测试", "Alpha", 2000, pages=100), [post],
+                                    truncated=True, failed_pages=[101], suggest_login=True)
             return CachedThread(ThreadMeta(int(entry), "测试", "Alpha", 1), [post])
 
     class WatchFetcher(tasks.CachedThreadFetcher):
@@ -225,7 +251,11 @@ def main() -> int:
 
     def create_test_window(*a, **kw):
         window = create(*a, **kw)
-        window.create_confirmation_dialog = lambda *args: True
+        def confirm(title, message):
+            confirmations.append(message)
+            return True
+
+        window.create_confirmation_dialog = confirm
 
         def inspect():
             loaded.set()
@@ -233,7 +263,7 @@ def main() -> int:
             try:
                 inspect_window(window, args.out)
                 exercise_login(window, attempts)
-                exercise_controls(window, output, watching)
+                exercise_controls(window, output, watching, attempts, exports)
             except Exception as exc:
                 errors.append(exc)
                 window.destroy()
@@ -259,6 +289,7 @@ def main() -> int:
         stage = "界面握手" if loaded.is_set() else "文档加载"
         raise RuntimeError(f"WebView2 启动失败（{stage}，退出码 {status}）")
     assert requests == [(1000, 1)], requests
+    assert "临时登录将结束" in confirmations[-1]
     if not classic:
         raise RuntimeError("未能切换至经典界面")
     print("PASS: WebView2 to Tk", flush=True)

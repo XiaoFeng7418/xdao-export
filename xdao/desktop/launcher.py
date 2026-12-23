@@ -139,7 +139,10 @@ def _open(webview, probe: str) -> bool:
 
     def desktop(action, data):
         if action == "classic":
-            if not window.create_confirmation_dialog(WINDOW_TITLE, "切换到经典界面？未提交的输入不会保留。"):
+            message = "切换到经典界面？未提交的输入不会保留。"
+            if service.temporary_login:
+                message += "\n本次临时登录将结束，经典版会使用之前保存的设置。"
+            if not window.create_confirmation_dialog(WINDOW_TITLE, message):
                 return {"result": None}
         reply = service.command(action, data)
         if action == "classic" and service.switch_to_classic:

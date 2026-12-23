@@ -100,7 +100,11 @@
     </section>
     <div id="status" hidden>
       <progress></progress>
-      <div class="row"><output aria-live="polite"></output><button id="cancel">取消</button></div>
+      <div class="row">
+        <output aria-live="polite"></output>
+        <button type="button" id="relogin" hidden data-icon="person">重新登录</button>
+        <button id="cancel">取消</button>
+      </div>
     </div>
   </aside>
   <dialog id="preferences" aria-labelledby="preferences-title">

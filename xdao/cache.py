@@ -124,6 +124,8 @@ class CachedThread:
     retry_note: str = ""
     # 产物是否明确不完整（缺页，或撞上页数上限没抓完）。界面据此给不同的提示。
     truncated: bool = False
+    # 只在长串后续页持续返回旧回复时，向界面建议重新登录。
+    suggest_login: bool = False
 
 @dataclass
 class ThreadCache:
@@ -1119,7 +1121,13 @@ class CachedThreadFetcher:
             failed_pages=missing,
             retry_note=retry_note,
             truncated=truncated,
+            suggest_login=truncated and self._suggest_login,
         )
+
+    @property
+    def _suggest_login(self) -> bool:
+        return (self._adapter.name == "xdao" and bool(self._repeated_pages)
+                and min(self._repeated_pages) > _XDAO_PAGE_BOUNDARY)
 
     def _recovery_note(
         self, missing: list[int], *, empty_page: int | None, last_page: int,
@@ -1134,8 +1142,8 @@ class CachedThreadFetcher:
                 notes.append(f"第 {page} 页的回复全部重复，没有新增楼层。")
             else:
                 notes.append(f"第 {page} 页与第 {original} 页的回复完全重复。")
-            if self._adapter.name == "xdao" and page > _XDAO_PAGE_BOUNDARY:
-                notes.append("请尝试在应用内重新登录 X 岛，确认能查看后续页面。")
+            if self._suggest_login:
+                notes.append("请尝试在应用内重新登录 X 岛，并在同一窗口重试。常用浏览器和应用的登录状态相互独立。")
         if empty_page:
             notes.append(f"第 {empty_page} 页未返回回复，抓取提前结束。")
         failed = [p for p in missing if p not in self._repeated_pages and p != empty_page]

@@ -78,10 +78,12 @@ def test_partial_count_does_not_include_recovered_retries(tmp_path, monkeypatch,
     assert any(e[2:] == ('info', '补抓成功。') for e in state['events'])
 
 
-def test_incomplete_single_thread_names_last_page_in_summary(tmp_path, monkeypatch):
+@pytest.mark.parametrize('suggest', [True, False])
+def test_incomplete_single_thread_names_last_page_in_summary(tmp_path, monkeypatch, suggest):
     item = example(1000)
     item.meta.pages = 100
     item.truncated = True
+    item.suggest_login = suggest
     item.failed_pages = [101]
     monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda *a, **k: item)
     settings = AppSettings(format_key='html', image_mode='drop')
@@ -89,6 +91,7 @@ def test_incomplete_single_thread_names_last_page_in_summary(tmp_path, monkeypat
     tasks.export(settings, ['1000'], tmp_path, True, task)
     state = task.snapshot()
     assert '不完整' in state['message'] and '第 100 页' in state['message']
+    assert state.get('suggest_login', False) is suggest
     assert '成功' not in state['message']
     assert list(tmp_path.glob('导出报告-*.txt'))
 
