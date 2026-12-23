@@ -20,10 +20,14 @@ default_factory 在类创建时就绑进了 ``__init__``，monkeypatch 模块里
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -520,6 +524,7 @@ def test_tests_never_touch_the_real_config(config_path: Path) -> None:
     assert real_dir not in load_config(config_path).config_path.parents
     assert real_dir not in fresh_config(config_path).config_path.parents
 
+
 def test_save_reports_whether_the_file_could_be_written(tmp_path: Path) -> None:
     """``save()`` 要把「写没写成」交出去（v0.13.53）。
 
@@ -536,6 +541,171 @@ def test_save_reports_whether_the_file_could_be_written(tmp_path: Path) -> None:
     blocker = tmp_path / "blocker"
     blocker.write_text("我不是目录", encoding="utf-8")
     assert AppSettings(_path=blocker / "config.json").save() is False
+
+
+@pytest.mark.parametrize("bad", [object(), "\ud800"], ids=["serialize", "encode"])
+def test_failed_save_keeps_original_bytes_and_no_temp(legacy_config: Path, bad) -> None:
+    """孤立代理码会通过 JSON 序列化，在 UTF-8 写入时失败。"""
+    before = legacy_config.read_bytes()
+    settings = load_config(legacy_config)
+    settings.extra = {"bad": bad}
+    assert settings.save() is False
+    assert legacy_config.read_bytes() == before
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+@pytest.mark.parametrize("step", ["permissions", "sync"])
+def test_failed_write_keeps_original_and_no_temp(
+    legacy_config: Path, step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = legacy_config.read_bytes()
+    attempted = []
+
+    def fail(*args) -> None:
+        attempted.append(step)
+        raise OSError("模拟写入失败")
+
+    if step == "sync":
+        monkeypatch.setattr(os, "fsync", fail)
+    elif os.name == "nt":
+        monkeypatch.setattr(settings_module, "_copy_windows_dacl", fail)
+    else:
+        monkeypatch.setattr(os, "fchmod", fail)
+    assert fresh_config(legacy_config).save() is False
+    assert attempted == [step]
+    assert legacy_config.read_bytes() == before
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_replace_cleans_only_its_own_file(
+    config_path: Path, existing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if existing:
+        write_config(config_path, LEGACY_V070)
+    unrelated = config_path.with_suffix(".tmp")
+    unrelated.write_bytes(b"other writer")
+    before = {p: p.read_bytes() for p in config_path.parent.iterdir()}
+    staged = []
+
+    def deny_replace(source: Path, destination: Path) -> None:
+        staged.append((source.parent, destination, json.loads(source.read_bytes())["theme"]))
+        raise PermissionError("配置被占用")
+
+    monkeypatch.setattr(os, "replace", deny_replace)
+    settings = fresh_config(config_path)
+    settings.theme_name = "dark"
+    assert settings.save() is False
+    assert staged == [(config_path.parent.resolve(), config_path.resolve(), "dark")]
+    assert {p: p.read_bytes() for p in config_path.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize("busy_count", [1, 4])
+def test_save_retries_brief_windows_sharing_violation(
+    legacy_config: Path, busy_count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = legacy_config.read_bytes()
+    replace = os.replace
+    attempts = []
+
+    def busy(source: Path, target: Path) -> None:
+        attempts.append(source)
+        if len(attempts) <= busy_count:
+            error = PermissionError("配置暂时被占用")
+            error.winerror = 32
+            raise error
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", busy)
+    success = fresh_config(legacy_config).save()
+    assert success is (busy_count == 1)
+    assert len(attempts) == (2 if success else 4)
+    assert len(set(attempts)) == 1
+    assert (legacy_config.read_bytes() == before) is (not success)
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_saves_publish_one_whole_config(
+    config_path: Path, existing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if existing:
+        write_config(config_path, LEGACY_V070)
+    ready = Barrier(2, timeout=10)
+    replace = os.replace
+    staged = []
+
+    def track(source: Path, destination: Path) -> None:
+        staged.append(source)
+        replace(source, destination)
+
+    def save(settings: AppSettings) -> bool:
+        ready.wait()
+        return settings.save()
+
+    monkeypatch.setattr(os, "replace", track)
+    writers = [fresh_config(config_path) for _ in range(2)]
+    for i, settings in enumerate(writers):
+        settings.output_dir = f"目录 {i}"
+        settings.extra = {"data": str(i) * (100 + i * 10000)}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(save, writers)) == [True, True]
+
+    assert len(set(staged)) == 2
+    assert list(config_path.parent.iterdir()) == [config_path]
+    saved = json.loads(config_path.read_bytes())
+    assert (saved["output_dir"], saved["extra"]) in [(s.output_dir, s.extra) for s in writers]
+
+
+def test_save_respects_existing_permissions(legacy_config: Path) -> None:
+    before = legacy_config.read_bytes()
+    try:
+        legacy_config.chmod(0o400)
+        assert fresh_config(legacy_config).save() is False
+        assert legacy_config.read_bytes() == before
+    finally:
+        legacy_config.chmod(0o640)
+    mode = stat.S_IMODE(legacy_config.stat().st_mode)
+    assert fresh_config(legacy_config).save() is True
+    assert stat.S_IMODE(legacy_config.stat().st_mode) == mode
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+def test_save_rejects_a_directory_target(config_path: Path) -> None:
+    config_path.mkdir()
+    assert fresh_config(config_path).save() is False
+    assert config_path.is_dir()
+    assert list(config_path.parent.iterdir()) == [config_path]
+
+
+def test_save_keeps_relative_unicode_path(artifacts_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(artifacts_dir)
+    relative = Path("独立目录") / "用户设置.json"
+    settings = fresh_config(relative)
+    settings.output_dir = "备份目录"
+    assert settings.save() is True
+    assert settings.config_path == relative
+    assert load_config(artifacts_dir / relative).output_dir == "备份目录"
+    assert list(relative.parent.iterdir()) == [relative]
+
+
+def test_save_through_symlink_keeps_the_link(artifacts_dir: Path) -> None:
+    directory = artifacts_dir / "独立目录"
+    directory.mkdir()
+    target = write_config(directory / "用户设置.json", LEGACY_V070)
+    link = artifacts_dir / "config.json"
+    try:
+        link.symlink_to(target.relative_to(link.parent))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("这台机器不给普通用户建符号链接")
+        raise
+    settings = load_config(link)
+    settings.output_dir = "备份目录"
+    assert settings.save() is True
+    assert settings.config_path == link and link.is_symlink()
+    assert load_config(target).output_dir == "备份目录"
+    assert list(directory.iterdir()) == [target]
 
 
 # ---------------------------------------------------------------- 批量断点续跑

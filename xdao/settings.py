@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import tempfile
+import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 
 from .theme_rules import PALETTE_NAMES, normalize_font_scale
 
@@ -73,6 +78,91 @@ def app_config_dir() -> Path:
 def _default_config_path() -> Path:
     # 优先存在用户自己的配置目录，避免污染程序目录。
     return app_config_dir() / "config.json"
+
+
+# 并发替换同名文件在 Windows 上可能互相拒绝访问。配置写入很少，同进程串行提交。
+_SAVE_LOCK = Lock()
+
+
+def _copy_windows_dacl(source: Path, destination: Path) -> None:
+    """写入登录信息前为临时文件保留原配置的访问权限及继承保护。"""
+    import ctypes
+    from ctypes import byref, wintypes
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    dacl = 0x04  # DACL_SECURITY_INFORMATION
+    size = wintypes.DWORD()
+    api.GetFileSecurityW(str(source), dacl, None, 0, byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    descriptor = ctypes.create_string_buffer(size.value)
+    if not api.GetFileSecurityW(str(source), dacl, descriptor, size, byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    control, revision = wintypes.WORD(), wintypes.DWORD()
+    if not api.GetSecurityDescriptorControl(descriptor, byref(control), byref(revision)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # 设置原本自动继承的 DACL 时还要标记 SE_DACL_AUTO_INHERIT_REQ，
+    # 否则 Windows 可能清除 SE_DACL_AUTO_INHERITED。
+    if control.value & 0x0400:
+        if not api.SetSecurityDescriptorControl(descriptor, 0x0100, 0x0100):
+            raise ctypes.WinError(ctypes.get_last_error())
+    if control.value & 0x1000:  # SE_DACL_PROTECTED
+        dacl |= 0x80000000  # PROTECTED_DACL_SECURITY_INFORMATION
+    if not api.SetFileSecurityW(str(destination), wintypes.DWORD(dacl), descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _write_config(path: Path, text: str) -> None:
+    """在配置所在目录独占创建临时文件，写完关闭后再替换，保留符号链接。"""
+    target = path.resolve()
+    try:
+        original = target.stat()
+    except FileNotFoundError:
+        original = None
+    else:
+        mode = original.st_mode
+        # POSIX 只要求目录可写就能替换文件，不能因此覆盖只读配置或特殊文件。
+        if not stat.S_ISREG(mode) or not mode & 0o222:
+            raise PermissionError(target)
+        # Windows 的 os.access 只检查只读属性。用不截断文件的方式确认有实际写权限。
+        if os.name == "nt":
+            os.close(os.open(target, os.O_WRONLY | os.O_BINARY))
+        elif not os.access(target, os.W_OK):
+            raise PermissionError(target)
+
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent,
+            prefix="xdao-", suffix=".tmp", delete=False,
+        ) as handle:
+            pending = Path(handle.name)
+            if os.name == "nt" and original is not None:
+                _copy_windows_dacl(target, pending)
+            handle.write(text)
+            handle.flush()
+            if os.name == "posix" and original is not None:
+                fd = handle.fileno()
+                created = os.fstat(fd)
+                if (original.st_uid, original.st_gid) != (created.st_uid, created.st_gid):
+                    os.fchown(fd, original.st_uid, original.st_gid)
+                os.fchmod(fd, original.st_mode & 0o777)
+            os.fsync(handle.fileno())
+        # Windows 上其他进程短暂读取配置就可能挡住替换。只重试这一小步，
+        # 一直被占用仍按保存失败处理，不能退回直接覆盖。
+        for attempt in range(4):
+            try:
+                os.replace(pending, target)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 3:
+                    raise
+                time.sleep(0.005)
+    except BaseException:
+        if pending is not None:
+            with suppress(OSError):
+                pending.unlink()
+        raise
 
 
 @dataclass
@@ -297,9 +387,9 @@ class AppSettings:
                 "theme": self.theme_name,
                 "extra": self.extra,
             }
-            self._path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            text = json.dumps(data, ensure_ascii=False, indent=2)
+            with _SAVE_LOCK:
+                _write_config(self._path, text)
         except Exception:
             # 保存失败不该把程序崩掉，但要把结果交给调用方去告诉用户。
             return False
