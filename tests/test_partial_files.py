@@ -131,3 +131,17 @@ def test_only_real_missing_pages_change_the_output_name(artifacts_dir, monkeypat
     assert saved.is_file()
     report, = artifacts_dir.glob("导出报告-*.txt")
     assert saved.name in report.read_text(encoding="utf-8")
+
+
+def test_cli_complete_requested_range_has_no_missing_page_report(artifacts_dir, monkeypatch, capsys):
+    _, cache = patch_offline(monkeypatch)
+    result = SimpleNamespace(
+        meta=SimpleNamespace(thread_id=12345678, title="前两页", po_hash="PO", pages=2),
+        posts=[], reason="测试", truncated=True, failed_pages=[], retry_note="本次页数上限为 2 页。",
+    )
+    monkeypatch.setattr(cache.CachedThreadFetcher, "fetch", lambda *a, **kw: result)
+    assert main(["12345678", "--max-pages", "2", "-f", "txt", "-o", str(artifacts_dir)]) == 0
+    captured = capsys.readouterr()
+    assert "前 2 页" in captured.out and "缺页" not in captured.err
+    assert (artifacts_dir / "前两页.txt").exists()
+    assert not list(artifacts_dir.glob("导出报告-*.txt"))

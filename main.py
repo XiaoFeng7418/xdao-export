@@ -760,7 +760,7 @@ def run_cli(args: argparse.Namespace) -> int:
     from xdao.cache import CachedThreadFetcher, filter_until_thread_id
     from xdao.client import XdaoClient, XdaoError
     from xdao.export_report import (
-        ReportEntry, finish_merged_report, incomplete_note, take_missing_images, write_report,
+        ReportEntry, finish_merged_report, incomplete_note, reached_requested_limit, take_missing_images, write_report,
     )
     from xdao.exporters import EXPORTERS, ThreadData, choose_writable_dir, create_exporter
     from xdao.human import duration as human_duration
@@ -1059,8 +1059,13 @@ def run_cli(args: argparse.Namespace) -> int:
             )
             print(f"    {len(thread.posts)} 楼 · {result.reason}")
             log_lines.append(f"    抓取：{len(thread.posts)} 楼 · {result.reason}")
-            missing = incomplete_note(result)
-            if missing:
+            limited = reached_requested_limit(result, max_pages)
+            missing = "" if limited else incomplete_note(result)
+            if limited:
+                limited_note = f"    已按设置抓取前 {max_pages} 页。"
+                print(limited_note)
+                log_lines.append(limited_note)
+            elif missing:
                 print(f"    注意：{missing}", file=sys.stderr)
                 log_lines.append(f"    注意：{missing}")
             elif getattr(result, "retry_note", ""):

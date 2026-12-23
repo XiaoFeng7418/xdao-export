@@ -7,7 +7,9 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
-from ..export_report import ReportEntry, finish_merged_report, incomplete_note, take_missing_images, write_report
+from ..export_report import (
+    ReportEntry, finish_merged_report, incomplete_note, reached_requested_limit, take_missing_images, write_report,
+)
 from ..exporters import ThreadData, create_exporter
 from ..exporters._shared import plain_text
 from ..notifications import Notifier
@@ -128,6 +130,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     reused = 0
     total = len(entries)
     page_warning = ""
+    limited = False
     suggest_login = False
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
@@ -141,8 +144,11 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
                                     has_failed_pages=bool(missing))
                 task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
-                note = incomplete_note(result)
-                if note:
+                limited = reached_requested_limit(result, settings.max_pages)
+                note = "" if limited else incomplete_note(result)
+                if limited:
+                    task.log(f"已按设置抓取前 {settings.max_pages} 页。")
+                elif note:
                     if total == 1:
                         page_warning = _page_warning(meta.pages, missing, settings.max_pages)
                         suggest_login = bool(missing and getattr(result, "suggest_login", False))
@@ -218,6 +224,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         # 图片较多时早先的缺页说明可能已经移出活动日志。
         if reports[0].note:
             task.log(reports[0].note, "warn")
+    elif total == 1 and limited and not (errors or reused):
+        summary = f"已按设置的页数上限导出到第 {settings.max_pages} 页"
     elif merged_images:
         summary += f"，失败 {errors} 个"
     else:

@@ -129,7 +129,9 @@ def test_single_truncated_summary_identifies_the_actual_limit(tmp_path, monkeypa
     task = Task('export', settings)
     tasks.export(settings, ['1000'], tmp_path, True, task)
     state = task.snapshot()
-    assert state['incomplete'] and reason in state['message'] and f'第 {last} 页' in state['message']
+    assert state['incomplete'] is (limit == 0)
+    assert bool(list(tmp_path.glob('导出报告-*.txt'))) is (limit == 0)
+    assert reason in state['message'] and f'第 {last} 页' in state['message']
     assert ('安全上限' in state['message']) == (last == 5)
     assert ('页数上限' in state['message']) == (limit > 0)
     assert (tmp_path / '1000.html').is_file()

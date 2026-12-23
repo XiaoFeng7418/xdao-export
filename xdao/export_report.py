@@ -136,7 +136,7 @@ def render(
             if len(entry.missing_images) > MAX_IMAGES:
                 lines.append(f"       …等 {len(entry.missing_images)} 张")
         lines.append("")
-    lines.append("补抓提示：重试前请关闭「已存在就跳过」。启用缓存时可复用已保存的页；若设置了页数上限，请先检查上限。")
+    lines.append("补抓提示：重试前请关闭「跳过已有」（经典版为「跳过已有的非空文件」）。保留缓存可复用已保存的页。若设置了页数上限，请先检查上限。")
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
