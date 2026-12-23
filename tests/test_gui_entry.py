@@ -1615,6 +1615,9 @@ class _SelftestApp:
 
 def _isolate_settings(monkeypatch, artifacts_dir) -> None:
     """自检会 ``AppSettings.load()``，这里换成读临时目录，别碰用户真实配置。"""
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, str(artifacts_dir / key))
+    monkeypatch.setattr("tempfile.tempdir", str(artifacts_dir))
     monkeypatch.setattr(
         AppSettings,
         "load",
@@ -1647,6 +1650,24 @@ def test_selftest_dialog_survives_a_broken_config(
     assert "[失败] 配置目录" in content
     assert "自检未通过" in content
     assert "程序版本" in content, "对话框没打抬头"
+
+
+def test_selftest_dialog_uses_current_output_and_cache_paths(dialog_root, artifacts_dir, monkeypatch):
+    _isolate_settings(monkeypatch, artifacts_dir)
+    monkeypatch.setattr("xdao.preflight.find_browser", lambda *args: None)
+    app = _SelftestApp(dialog_root)
+    app.settings = AppSettings(_path=artifacts_dir / "config.json")
+    output = artifacts_dir / "当前目录"
+    app.output_var = tk.StringVar(master=dialog_root, value=str(output))
+    dialog = _open_selftest(dialog_root, app)
+    try:
+        assert str(output / ".cache") in dialog.text.get("1.0", "end")
+        app.settings.cache_dir = str(artifacts_dir / "指定缓存")
+        dialog._run_local()
+        assert app.settings.cache_dir in dialog.text.get("1.0", "end")
+        assert not app.settings._path.exists()
+    finally:
+        _close(dialog)
 
 
 def test_selftest_dialog_grows_with_the_window(dialog_root, artifacts_dir, monkeypatch):

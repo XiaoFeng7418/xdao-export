@@ -132,7 +132,13 @@ class SelftestDialog(tk.Toplevel):
         for line in preflight.environment_lines():
             self._append(line)
         self._append("")
-        report = preflight.run_local_checks()
+        # 主窗口里刚选的导出目录可能还未保存，重新自检时也要读取当前值。
+        output = getattr(self.app, "output_var", None)
+        settings = getattr(self.app, "settings", None)
+        report = preflight.run_local_checks(
+            output_dir=output.get().strip() if output is not None else None,
+            cache_dir=getattr(settings, "cache_dir", None),
+        )
         self._append(report.render())
         # 每次自检后从报告首行开始显示。
         self.text.see("1.0")

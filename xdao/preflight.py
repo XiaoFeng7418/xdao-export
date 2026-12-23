@@ -198,10 +198,23 @@ def _check_export_dir(output_dir: str) -> Check:
     )
 
 
-def _check_cache_dir(preferred: str) -> Check:
+def _check_cache_dir(preferred: str, output_dir: str = "") -> Check:
     try:
-        candidates = cache.cache_dir_candidates(preferred or None)
-        chosen, note = cache.resolve_cache_dir(preferred or None)
+        # 没有单独设置缓存路径时，三个导出入口都使用导出目录下的 .cache。
+        if preferred.strip():
+            requested = Path(preferred.strip())
+        else:
+            output = Path(output_dir) if output_dir else Path.home() / "Documents" / "X岛备份"
+            requested = cache.default_cache_dir(output)
+            # 写入检查会创建父目录。首次启动时不要因自检或升级在文档目录下创建空文件夹。
+            if not output_dir and not output.exists():
+                return Check(
+                    name="缓存目录",
+                    status="ok",
+                    detail=f"默认使用 {requested}（导出目录尚未创建，未测试写入）",
+                )
+        candidates = cache.cache_dir_candidates(requested)
+        chosen, note = cache.resolve_cache_dir(requested)
     except Exception as exc:
         return Check(
             name="缓存目录",
@@ -352,7 +365,7 @@ def run_local_checks(
     report.add(_check_config(config_path.parent))
     report.add(_check_config_file(config_path))
     report.add(_check_export_dir(output_dir))
-    report.add(_check_cache_dir(cache_dir))
+    report.add(_check_cache_dir(cache_dir, output_dir))
     report.add(_check_browser(browser_path))
     report.add(_check_exporters())
     return report

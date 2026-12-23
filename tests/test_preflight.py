@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 
 from xdao import preflight
 from xdao.browser_login import BrowserInfo
+from xdao.settings import AppSettings
 
 
 @pytest.fixture(autouse=True)
@@ -304,6 +306,46 @@ def test_run_local_checks_uses_the_given_paths_without_loading_settings(
         "导出格式",
     ]
     assert not report.failures
+
+
+@pytest.mark.parametrize("case", ["default", "saved", "custom", "blocked"])
+def test_local_cache_check_uses_the_export_destination(case, tmp_path, monkeypatch):
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(preflight, "find_browser", lambda *args: _ok_browser())
+    config = tmp_path / "config.json"
+    settings = AppSettings(
+        _path=config,
+        output_dir=None if case == "default" else str(tmp_path / "导出"),
+        cache_dir=f"  {tmp_path / '指定缓存'}  " if case == "custom" else "",
+    )
+    monkeypatch.setattr(preflight, "_loaded_settings", lambda: settings)
+    output = Path(settings.output_dir or Path.home() / "Documents" / "X岛备份")
+    output.mkdir(parents=True)
+    preferred = settings.resolved_cache_dir(output)
+    if case == "blocked":
+        preferred.write_text("占用路径", encoding="utf-8")
+
+    report = preflight.run_local_checks(config_path=config)
+    check = next(item for item in report.checks if item.name == "缓存目录")
+    actual, _ = preflight.cache.resolve_cache_dir(preferred)
+    assert str(actual) in check.detail and str(preferred) in check.detail
+    assert check.status == ("warn" if case == "blocked" else "ok")
+    if case == "blocked":
+        assert actual != preferred and preferred.read_text(encoding="utf-8") == "占用路径"
+    assert not config.exists()
+
+
+def test_cache_check_does_not_create_first_run_export_folder(tmp_path, monkeypatch):
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    output = tmp_path / "Documents" / "X岛备份"
+    check = preflight._check_cache_dir("")
+    assert check.status == "ok"
+    assert str(output / ".cache") in check.detail and "未测试写入" in check.detail
+    assert not output.exists()
 
 
 def test_run_local_checks_reports_a_broken_config_file_without_raising(
