@@ -174,6 +174,21 @@ def make_fake_fetcher(thread_id: int, title: str):
     return FakeFetcher
 
 
+@pytest.mark.parametrize("url", ["12345678", "https://bog.ac/t/12345678"])
+def test_logged_out_export_advises_login_only_for_xdao(url, out_dir, monkeypatch, capsys):
+    _, cache = patch_offline(monkeypatch)
+    settings = OfflineSettings()
+    settings.userhash = ""
+    monkeypatch.setattr(OfflineSettings, "load", lambda: settings)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", make_fake_fetcher(12345678, "公开串"))
+    assert main([url, "-f", "txt", "-o", str(out_dir)]) == 0
+    notice = capsys.readouterr().err
+    if url.isdigit():
+        assert "可能受限" in notice and "--cookie" in notice and "前 100 页" not in notice
+    else:
+        assert "未登录" not in notice
+
+
 def make_recording_fetcher():
     """记录每次 fetch 的调用参数，并按网址返回对应串号的结果。
 

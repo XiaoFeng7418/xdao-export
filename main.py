@@ -834,13 +834,16 @@ def run_cli(args: argparse.Namespace) -> int:
     else:
         from xdao.sites import resolve_thread_ref
 
-        # B 岛公开 API 不需要登录；仅当本次输入包含 X 岛目标时才显示旧的登录提醒。
-        requires_login = any(
+        # B 岛公开 API 不需要登录，仅在本次输入涉及 X 岛时提醒。
+        show_login_hint = any(
             (ref := resolve_thread_ref(raw, site=site)) is None or ref.site == "xdao"
             for raw in requested_urls
         )
-        if requires_login:
-            print("提醒：未登录，只能读取每个串的前 100 页。用 --cookie 或先运行图形界面登录。", file=sys.stderr)
+        if show_login_hint:
+            print(
+                "未登录，X 岛长串的后续页面可能受限。建议使用 --cookie 或先在图形界面登录。",
+                file=sys.stderr,
+            )
 
     output_dir = Path(args.output or settings.output_dir or (Path.home() / "Documents" / "X岛备份"))
     try:

@@ -89,27 +89,24 @@ class ExportController:
         if self._refuse_when_busy("开始导出"):
             return
         urls = urls if urls is not None else self._collect_urls()
-        # B 岛输入是公开串，免登录且不限于 X 岛的未登录页数规则。
+        # B 岛输入是公开串，免登录。
         # 纯 B 岛批次直接开始；混合批次仍保留 X 岛登录提示。
         public_bog_only = bool(urls) and all(
             (ref := resolve_thread_ref(url)) is not None and ref.site == "bog"
             for url in urls
         )
         if not self.settings.userhash and not public_bog_only:
-            # 不登录也让导（v0.22.1 起）：公开串不登录能读到前 100 页，命令行一直是
-            # 这么干的，文档也这么写，只有界面在硬拦。拦着等于「明说不登录能用、
-            # 实际上不能用」。要登录的人这时候可以同时登。
+            # 公开串允许直接导出，能读取的页数以站点实际返回的内容为准。
             wants_login = messagebox.askyesno(
                 "还没登录",
-                "还没登录，也没设置饼干。\n\n"
-                "公开串不登录也能导，只是每个串只能读到前 100 页；\n"
-                "需要登录才看得见的版块读不到。\n\n"
-                "现在就登录吗？选「否」照样开始导出。",
+                "未登录也能导出 X 岛公开串，但长串的后续页面可能受限。\n"
+                "需要登录才能查看的版块，请先登录。\n\n"
+                "现在登录吗？选「否」将继续导出。",
             )
             if wants_login:
                 self.open_login()
                 return
-            self.log("提醒：未登录，只能读取每个串的前 100 页。")
+            self.log("未登录，X 岛长串的后续页面可能受限。建议先登录再导出长串。")
 
         if not urls:
             messagebox.showwarning("提示", "请至少输入一个串网址。")

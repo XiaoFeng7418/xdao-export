@@ -2921,12 +2921,7 @@ def test_worker_closes_the_window_when_cancelled_mid_start(monkeypatch) -> None:
 
 
 def test_start_offers_to_log_in_instead_of_blocking_export(app: gui.App, monkeypatch) -> None:
-    """没登录时给个二选一：现在登录，或者照样导（公开串能读前 100 页）。
-
-    v0.22.1 之前这里是硬拦（弹「请先登录或设置饼干。」再把登录窗打开），
-    可是命令行与使用说明都写着「不登录也能用，只能读到前 100 页」——
-    同一个程序两种说法，界面那条还让「不登录能不能导」变成不能。
-    """
+    """可选择现在登录或继续导出公开串，实际能读取的页数以抓取结果为准。"""
     asked: list[tuple] = []
     opened: list[bool] = []
     monkeypatch.setattr(
@@ -2938,6 +2933,7 @@ def test_start_offers_to_log_in_instead_of_blocking_export(app: gui.App, monkeyp
     app.start()
 
     assert asked and asked[0][0] == "还没登录"
+    assert "公开串" in asked[0][1] and "可能受限" in asked[0][1] and "前 100 页" not in asked[0][1]
     assert opened == [True]
 
 
@@ -2955,7 +2951,8 @@ def test_start_exports_anyway_when_the_user_declines_to_log_in(
 
     app.start()
 
-    assert "未登录，只能读取每个串的前 100 页" in app.log_text.get("1.0", "end")
+    log = app.log_text.get("1.0", "end")
+    assert "未登录" in log and "可能受限" in log and "前 100 页" not in log
     assert warned == [("提示", "请至少输入一个串网址。")]
 
 
