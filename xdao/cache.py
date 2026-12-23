@@ -445,6 +445,7 @@ class CachedThreadFetcher:
         # 当前批次已经预先下载好的页（页号 → 接口原始 payload），由 _process_page 取用。
         self._prefetched: dict[int, object] = {}
         self._reply_pages: dict[tuple[int, ...], int] = {}
+        self._reply_sources: dict[int, int] = {}
         self._repeated_pages: dict[int, int] = {}
         # 补抓次数/间隔可在构造时覆盖（测试里调成 0 或 0 秒，免得白等）。
         self.retry_attempts = (
@@ -499,10 +500,10 @@ class CachedThreadFetcher:
     # ---------- 抓取 ----------
 
     def _record_replies(self, number: int, payload: dict) -> int | None:
-        """登记整页回复 ID，若与另一页完全相同则返回原页号。
+        """登记回复 ID，整页重复时返回一个已含这些回复的页号。
 
-        每页都有同一个主帖，末页也可能只有主帖。正文、页号和元信息都
-        可能变化，所以只比较非空的完整回复序列，局部重叠仍交给组装时去重。
+        每页都有同一个主帖，末页也可能只有主帖。X 岛可能乱序返回旧回复
+        或只返回其中一部分，只要有新 ID 就允许局部重叠。校验同一页时允许原 ID。
         """
         posts = payload.get("posts") or []
         if len(posts) <= 1:
@@ -512,6 +513,12 @@ class CachedThreadFetcher:
         except (KeyError, TypeError, ValueError):
             return None
         if not all(ids):
+            return None
+        if self._adapter.name == "xdao":
+            if all(self._reply_sources.get(i) not in (None, number) for i in ids):
+                return self._reply_sources[ids[0]]
+            for i in ids:
+                self._reply_sources.setdefault(i, number)
             return None
         original = self._reply_pages.setdefault(ids, number)
         return original if original != number else None
@@ -536,6 +543,7 @@ class CachedThreadFetcher:
                 break
             try:
                 payload = self._adapter.normalize_page(self._client, raw, number)
+                self._adapter.raise_for_error(payload, cache.thread_id)
             except (XdaoError, TypeError, ValueError, KeyError):
                 cache.pages = number - 1
                 break
@@ -590,6 +598,7 @@ class CachedThreadFetcher:
         self._retried_ok = 0
         self._last_page_error = ""
         self._reply_pages.clear()
+        self._reply_sources.clear()
         self._repeated_pages.clear()
         ref = resolve_thread_ref(url_or_id, site=site or self.site)
         thread_id = ref.thread_id if ref else None
@@ -653,7 +662,10 @@ class CachedThreadFetcher:
                         raise XdaoError(verification_error)
                     original = self._record_replies(page_count, fresh_last)
                     if original is not None:
-                        verification_error = f"校验失败：第 {page_count} 页与第 {original} 页重复"
+                        if self._adapter.name == "xdao":
+                            verification_error = f"校验失败：第 {page_count} 页的回复全部重复"
+                        else:
+                            verification_error = f"校验失败：第 {page_count} 页与第 {original} 页重复"
                         raise XdaoError(verification_error)
                 except XdaoError:
                     payloads = dict(cached_pages)
@@ -1118,7 +1130,10 @@ class CachedThreadFetcher:
         if self._repeated_pages:
             page = min(self._repeated_pages)
             original = self._repeated_pages[page]
-            notes.append(f"第 {page} 页与第 {original} 页的回复完全重复。")
+            if self._adapter.name == "xdao":
+                notes.append(f"第 {page} 页的回复全部重复，没有新增楼层。")
+            else:
+                notes.append(f"第 {page} 页与第 {original} 页的回复完全重复。")
             if self._adapter.name == "xdao" and page > _XDAO_PAGE_BOUNDARY:
                 notes.append("请尝试在应用内重新登录 X 岛，确认能查看后续页面。")
         if empty_page:

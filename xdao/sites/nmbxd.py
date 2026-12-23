@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..client import XdaoClient, XdaoError, reply_count
-from .base import NormalizedAdapter, ThreadPage
+from .base import NormalizedAdapter, ThreadPage, positive_int
 
 
 class NmbxdSiteAdapter(NormalizedAdapter):
@@ -25,6 +25,17 @@ class NmbxdSiteAdapter(NormalizedAdapter):
         if not isinstance(payload, dict) or payload.get("success") is False:
             return payload
         return self.normalize_page(client, payload, page)
+
+    def raise_for_error(self, payload, thread_id: int) -> None:
+        super().raise_for_error(payload, thread_id)
+        if positive_int(payload.get("id")) != thread_id:
+            raise XdaoError(f"返回的串号与请求的串号 {thread_id} 不一致")
+        if payload.get("_normalized_page") == 1:
+            posts = payload.get("posts")
+            main = posts[0] if isinstance(posts, list) and posts else None
+            main_id = main.get("id") if isinstance(main, dict) else getattr(main, "id", None)
+            if positive_int(main_id) != thread_id:
+                raise XdaoError(f"主帖编号与请求的串号 {thread_id} 不一致")
 
     @staticmethod
     def normalize_page(client, payload: dict, page: int = 1) -> dict:

@@ -882,6 +882,81 @@ def test_repeated_page_100_stops_before_requesting_the_rest(artifacts_dir, worke
         assert cache.pages == 100 and cache.load_page(101) is None
 
 
+@pytest.mark.parametrize("kind", ["reversed", "subset", "mixed", "wrong_thread"])
+def test_invalid_page_101_never_counts_as_progress(artifacts_dir, kind):
+    pages = long_thread_pages()
+    old = pages[100]["Replies"]
+    if kind == "wrong_thread":
+        pages[101]["id"] = 7002
+    else:
+        pages[101]["Replies"] = {
+            "reversed": old[::-1], "subset": old[:-1], "mixed": pages[99]["Replies"][:1] + old[1:],
+        }[kind]
+    api = FakeApi(pages)
+    result = make_fetcher(api, artifacts_dir, page_workers=4).fetch(7001)
+    assert result.truncated and result.failed_pages == [101]
+    assert result.meta.pages == 100 and len(result.posts) == 1901
+    assert ("串号" if kind == "wrong_thread" else "重复") in result.retry_note
+    assert api.requests.count((7001, 101)) == 3 and max(p for _, p in api.requests) == 101
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    assert cache.pages == 100 and cache.load_page(101) is None
+
+
+@pytest.mark.parametrize("kind", ["raw_id", "normalized_id", "main_id", "reversed", "subset"])
+def test_untrustworthy_cache_is_refetched_from_bad_page(artifacts_dir, kind):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    bad = cache.load_page(2)
+    if kind == "raw_id":
+        bad = dict(api.pages[2], id=7002)
+    elif kind == "normalized_id":
+        bad["id"] = 7002
+    elif kind == "main_id":
+        bad["posts"][0]["id"] = 7002
+    else:
+        old = cache.load_page(1)["posts"][1:]
+        bad["posts"][1:] = old[::-1] if kind == "reversed" else old[:1]
+    cache.store_page(2, bad)
+    api.requests.clear()
+    result = fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 2), (7001, 3)]
+    assert not result.truncated and [p.id for p in result.posts] == [7001, 101, 102, 103, 104, 105, 106]
+    api.requests.clear()
+    fetcher.fetch(7001)
+    assert api.requests == [(7001, 1)]
+
+
+def test_wrong_first_page_cannot_define_the_requested_thread(artifacts_dir):
+    api = build_three_page_api()
+    api.pages[1]["id"] = 7002
+    fetcher = make_fetcher(api, artifacts_dir)
+    with pytest.raises(XdaoError, match="串号"):
+        fetcher.fetch_meta(7001)
+    with pytest.raises(XdaoError, match="串号"):
+        fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 1)]
+    assert ThreadCache.load(artifacts_dir, 7001).load_page(1) is None
+
+
+@pytest.mark.parametrize("kind", ["wrong_thread", "mixed"])
+def test_invalid_verification_page_preserves_the_original_tail(artifacts_dir, kind):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    if kind == "wrong_thread":
+        api.pages[3]["id"] = 7002
+    else:
+        api.pages[3]["Replies"] = [make_reply(101), make_reply(104)]
+    result = fetcher.fetch(7001, verify_cached=True)
+    assert "校验失败" in result.reason and not result.changed
+    assert result.posts[-1].id == 106
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts[-1].id == 106
+    assert api.requests == [(7001, 1)]
+
+
 def test_repeated_pages_in_old_cache_are_replaced_from_first_duplicate(artifacts_dir):
     from xdao.sites import get_site_adapter
 
@@ -1023,8 +1098,8 @@ def test_repeated_page_after_a_gap_only_reports_pages_actually_attempted(artifac
     pages = build_four_page_api().pages
     pages[3] = pages[1]
     api = always_fail_api(pages, {2})
-    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7001)
-    assert (7001, 4) not in api.requests
+    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7002)
+    assert (7002, 4) not in api.requests
     assert result.failed_pages == [2, 3] and result.meta.pages == 1
     assert "第 2 页" in result.retry_note and "第 3 页" in result.retry_note
     assert "重复" in result.retry_note
@@ -1105,7 +1180,7 @@ def test_missing_page_and_explicit_limit_are_both_reported_on_cache_failure(arti
 
     monkeypatch.setattr(ThreadCache, "store_page", fail_write)
     api = always_fail_api(build_four_page_api().pages, {2})
-    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7001, max_pages=3)
+    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7002, max_pages=3)
     assert result.truncated and result.failed_pages == [2] and result.meta.pages == 3
     assert "第 2 页" in result.retry_note and "页数上限为 3 页" in result.retry_note
     assert result.cache_warning and "保留缓存" not in result.retry_note
