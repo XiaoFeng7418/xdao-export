@@ -228,7 +228,7 @@ def build_window(width: int, height: int, *, demo: str | None = None):
         # 只替换磁盘和后台工作，所有控件、日志与进度都走实际界面代码。
         class Preview(gui.App):
             def refresh_cache_info(self):
-                self.cache_info_var.set(r"缓存：3 个串 · 42 张图片 · 8.6 MB · D:\阅读\X岛备份\.cache")
+                self.cache_info_var.set(r"缓存估算：3 个串 · 28 页 · 42 张图片 · 8.6 MB · D:\阅读\X岛备份\.cache")
 
         settings = gui.AppSettings(theme_name=demo, output_dir=r"D:\阅读\X岛备份", ui_font_scale=1.3)
         app = Preview(root, settings=settings, maintenance=False)
