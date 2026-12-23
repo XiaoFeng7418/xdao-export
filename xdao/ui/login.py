@@ -302,7 +302,7 @@ class LoginDialog(tk.Toplevel):
         verify_entry.pack(side="left", fill="x", expand=True)
         self._captcha_image = None
         self.captcha_button = ttk.Button(
-            verify_row, text="加载中…", style="Secondary.TButton", command=self._refresh_captcha
+            verify_row, text="加载中…", style="Secondary.TButton", state="disabled", command=self._refresh_captcha,
         )
         self.captcha_button.pack(side="left", padx=(theme.gap(2), 0))
         email_entry.bind("<Return>", lambda _event: password_entry.focus_set())
@@ -313,7 +313,7 @@ class LoginDialog(tk.Toplevel):
         account_actions.pack(fill="x", pady=(theme.gap(1), 0))
         ttk.Label(account_actions, text="点击验证码图片可换一张。", style="CardMuted.TLabel").pack(side="left")
         self.login_button = ttk.Button(
-            account_actions, text="登录", style="Secondary.TButton", command=self._do_login,
+            account_actions, text="登录", style="Secondary.TButton", state="disabled", command=self._do_login,
         )
         self.login_button.pack(side="right")
 
@@ -326,12 +326,13 @@ class LoginDialog(tk.Toplevel):
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", pady=(theme.gap(2), 0))
-        ttk.Button(
+        self.paste_button = ttk.Button(
             buttons,
             text="直接粘贴饼干登录",
             style="Ghost.TButton",
             command=self._manual_userhash,
-        ).pack(side="left")
+        )
+        self.paste_button.pack(side="left")
         ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy).pack(
             side="right", padx=(theme.gap(1), 0)
         )
@@ -340,6 +341,7 @@ class LoginDialog(tk.Toplevel):
         self._pending_poll = self.after(50, self._load_form)
 
     def destroy(self) -> None:
+        self._busy = False
         if self._pending_poll:
             self.after_cancel(self._pending_poll)
             self._pending_poll = None
@@ -351,7 +353,12 @@ class LoginDialog(tk.Toplevel):
         if self._busy:
             return
         self._busy = True
-        self.captcha_button.config(state="disabled", text="加载中…")
+        # 一旦开始换图，旧图片和表单就不能再用，加载失败也不能退回旧验证码。
+        self.form = None
+        self.verify_var.set("")
+        self.login_button.config(state="disabled", text="登录")
+        self.captcha_button.config(state="disabled", image="", text="加载中…")
+        self._captcha_image = None
 
         # 窗口关掉后请求可能还在路上，工作线程不能握住 Tk 对象的最后一个引用。
         client, results = self.client, self._result_queue
@@ -381,17 +388,25 @@ class LoginDialog(tk.Toplevel):
             self.captcha_button.config(state="normal", text="刷新")
             messagebox.showerror("加载验证码失败", payload, parent=self)
             return
-        self.form = payload
         try:
-            self._captcha_image = tk.PhotoImage(master=self, data=self.form.captcha_bytes)
-            self.captcha_button.config(state="normal", image=self._captcha_image)
-        except Exception:
+            image = tk.PhotoImage(master=self, data=payload.captcha_bytes)
+            if not image.width() or not image.height():
+                raise ValueError("空白验证码")
+        except (tk.TclError, ValueError, TypeError, AttributeError):
             self.captcha_button.config(state="normal", text="刷新")
+            return
+        self._captcha_image = image
+        self.captcha_button.config(state="normal", image=image)
+        self.form = payload
         self.verify_var.set("")
+        self.login_button.config(state="normal")
 
     def _do_login(self) -> None:
         from .. import gui
 
+        # 验证码与登录共用一个结果队列，同时只能有一条轮询。
+        if self._busy:
+            return
         email = self.email_var.get().strip()
         password = self.password_var.get()
         verify = self.verify_var.get().strip()
@@ -403,6 +418,9 @@ class LoginDialog(tk.Toplevel):
             return
         self._busy = True
         self.login_button.config(state="disabled", text="登录中…")
+        self.captcha_button.config(state="disabled")
+        self.browser_button.config(state="disabled")
+        self.paste_button.config(state="disabled")
         self.update_idletasks()
         client, results = self.client, self._result_queue
         form_hash = self.form.hash_value
@@ -426,15 +444,18 @@ class LoginDialog(tk.Toplevel):
             if self._busy:
                 self._pending_poll = self.after(50, self._poll_login)
             return
-        self._busy = False
-        self.login_button.config(state="normal", text="登录")
         if kind == "ok":
             self.userhash = payload
             self.destroy()
             return
+        self.login_button.config(text="登录")
         title, body = gui.describe_login_failure(payload)
         messagebox.showerror(title, body, parent=self)
-        self._refresh_captcha()
+        if self.winfo_exists():
+            self._busy = False
+            self.browser_button.config(state="normal")
+            self.paste_button.config(state="normal")
+            self._refresh_captcha()
 
     def _manual_userhash(self) -> None:
         """账号密码登录走不通时的兜底：把浏览器里的饼干整段粘进来即可。"""

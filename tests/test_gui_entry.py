@@ -3845,6 +3845,8 @@ def test_refresh_captcha_reports_the_load_failure(monkeypatch) -> None:
     dialog._busy = False
     dialog._result_queue = _queue.Queue()
     dialog.captcha_button = _Button()
+    dialog.login_button = _Button()
+    dialog.verify_var = SimpleNamespace(set=lambda value: None)
     dialog.after = lambda *a: None
 
     def boom():  # noqa: ANN202
@@ -3866,6 +3868,8 @@ def test_refresh_captcha_hands_the_form_over_on_success(monkeypatch) -> None:
     dialog._busy = False
     dialog._result_queue = _queue.Queue()
     dialog.captcha_button = _Button()
+    dialog.login_button = _Button()
+    dialog.verify_var = SimpleNamespace(set=lambda value: None)
     dialog.after = lambda *a: None
     form = _Form()
     dialog.client = SimpleNamespace(fetch_login_form=lambda: form)
@@ -3884,6 +3888,7 @@ def test_do_login_reports_the_failure_and_leaves_the_button_alone(monkeypatch) -
     dialog._busy = False
     dialog._result_queue = _queue.Queue()
     dialog.login_button = _Button()
+    dialog.captcha_button = dialog.browser_button = dialog.paste_button = _Button()
     dialog.after = lambda *a: None
     dialog.update_idletasks = lambda: None
     dialog.email_var = SimpleNamespace(get=lambda: "a@b.c")
@@ -3911,6 +3916,7 @@ def test_do_login_passes_the_form_hash_and_returns_the_userhash(monkeypatch) -> 
     dialog._busy = False
     dialog._result_queue = _queue.Queue()
     dialog.login_button = _Button()
+    dialog.captcha_button = dialog.browser_button = dialog.paste_button = _Button()
     dialog.after = lambda *a: None
     dialog.update_idletasks = lambda: None
     dialog.email_var = SimpleNamespace(get=lambda: "a@b.c")

@@ -7,6 +7,7 @@ import tkinter as tk
 import weakref
 from tkinter import ttk
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -94,6 +95,161 @@ def test_login_fields_and_captcha_belong_to_the_dialog(monkeypatch, tmp_path):
         first.destroy()
 
 
+@pytest.fixture
+def login_flow(monkeypatch, tmp_path):
+    """使用隐藏控件、可手动推进的计时器和模拟请求，不依赖窗口焦点。"""
+    workers, pending, returns = [], {}, {}
+    client = Mock()
+    client.fetch_login_form.return_value = SimpleNamespace(captcha_bytes=b"P6\n1 1\n255\nabc", hash_value="first")
+    client.login.return_value = "sample"
+    bind = ttk.Entry.bind
+
+    def capture_return(entry, sequence, func, *args, **kwargs):
+        if sequence == "<Return>":
+            returns[str(entry.cget("textvariable"))] = func
+        return bind(entry, sequence, func, *args, **kwargs)
+
+    def schedule(self, delay, callback):
+        token = object()
+        pending[token] = callback
+        return token
+
+    def tick():
+        assert len(pending) == 1
+        pending.popitem()[1]()
+
+    def finish():
+        assert len(workers) == 1
+        workers.pop()()
+        tick()
+
+    def capture(*, target, daemon):
+        return SimpleNamespace(start=lambda: workers.append(target))
+
+    monkeypatch.setattr(gui, "threading", SimpleNamespace(Thread=capture))
+    monkeypatch.setattr(gui.messagebox, "showwarning", Mock())
+    monkeypatch.setattr(gui.messagebox, "showerror", Mock())
+    monkeypatch.setattr(ttk.Entry, "bind", capture_return)
+    monkeypatch.setattr(gui.LoginDialog, "after", schedule)
+    monkeypatch.setattr(gui.LoginDialog, "after_cancel", lambda self, token: pending.pop(token, None))
+    root = make_root()
+    root.withdraw()
+    try:
+        dialog = gui.LoginDialog(root, client, AppSettings(_path=tmp_path / "config.json"))
+        dialog.email_var.set("example@example.invalid")
+        dialog.password_var.set("example")
+        yield SimpleNamespace(dialog=dialog, client=client, workers=workers, pending=pending,
+                              enter=lambda: returns[str(dialog.verify_var)](None), tick=tick, finish=finish)
+    finally:
+        root.destroy()
+
+
+def test_refresh_and_return_cannot_start_overlapping_jobs(login_flow):
+    flow = login_flow
+    dialog = flow.dialog
+    assert dialog.login_button.instate(["disabled"]) and dialog.captcha_button.instate(["disabled"])
+    flow.tick()
+    flow.finish()
+    dialog.verify_var.set("old")
+    dialog.captcha_button.invoke()
+    assert dialog.form is None and not dialog.verify_var.get() and not dialog.captcha_button.cget("image")
+    dialog.verify_var.set("outdated")
+    flow.enter()
+    dialog.login_button.invoke()
+    dialog._do_login()
+    flow.tick()  # 新图还没到，一次只留一条轮询。
+    flow.client.fetch_login_form.return_value = SimpleNamespace(captcha_bytes=b"P6\n1 1\n255\nabc", hash_value="new")
+    flow.finish()
+    assert not dialog.verify_var.get()
+    dialog.verify_var.set("fresh")
+    flow.enter()
+    assert dialog.login_button.instate(["disabled"]) and dialog.captcha_button.instate(["disabled"])
+    assert dialog.browser_button.instate(["disabled"]) and dialog.paste_button.instate(["disabled"])
+    flow.enter()
+    dialog._do_login()
+    dialog.captcha_button.invoke()
+    flow.finish()
+    flow.client.login.assert_called_once_with("example@example.invalid", "example", "fresh", "new")
+    gui.messagebox.showwarning.assert_not_called()
+    assert dialog.userhash == "sample" and not dialog.winfo_exists() and not flow.pending
+
+
+@pytest.mark.parametrize("image", [None, b"invalid", b""], ids=["offline", "invalid", "empty"])
+def test_failed_refresh_drops_old_image_and_allows_retry(login_flow, image):
+    flow = login_flow
+    dialog = flow.dialog
+    flow.tick()
+    flow.finish()
+    old_form = flow.client.fetch_login_form.return_value
+    if image is not None:
+        flow.client.fetch_login_form.return_value = SimpleNamespace(captcha_bytes=image)
+    else:
+        flow.client.fetch_login_form.side_effect = OSError("offline")
+    dialog.captcha_button.invoke()
+    flow.finish()
+    assert dialog.form is None and not dialog.captcha_button.cget("image")
+    assert dialog.captcha_button.instate(["!disabled"]) and dialog.login_button.instate(["disabled"])
+    flow.enter()
+    assert not flow.workers and not flow.pending
+    flow.client.fetch_login_form.side_effect = None
+    flow.client.fetch_login_form.return_value = old_form
+    dialog.captcha_button.invoke()
+    flow.finish()
+    assert dialog.form is old_form and dialog.login_button.instate(["!disabled"])
+
+
+def test_failed_login_keeps_submit_disabled_until_next_captcha(login_flow):
+    flow = login_flow
+    dialog = flow.dialog
+    flow.tick()
+    flow.finish()
+    dialog.verify_var.set("test")
+    flow.client.login.side_effect = ValueError("验证码错了")
+    dialog.login_button.invoke()
+    flow.finish()
+    gui.messagebox.showerror.assert_called_once()
+    assert dialog.login_button.instate(["disabled"]) and dialog.form is None
+    assert dialog.browser_button.instate(["!disabled"]) and dialog.paste_button.instate(["!disabled"])
+    flow.enter()
+    flow.finish()
+    assert not dialog.verify_var.get() and dialog.login_button.instate(["!disabled"])
+
+
+def test_closing_during_failure_message_does_not_refresh(login_flow):
+    flow = login_flow
+    dialog = flow.dialog
+    flow.tick()
+    flow.finish()
+    dialog.verify_var.set("test")
+    flow.client.login.side_effect = ValueError("登录失败")
+    gui.messagebox.showerror.side_effect = lambda *args, **kwargs: dialog.destroy()
+    flow.enter()
+    flow.finish()
+    assert not dialog.winfo_exists() and not flow.pending and not flow.workers
+
+
+@pytest.mark.parametrize("phase", ["initial", "refresh", "submit"])
+def test_cancel_drops_scheduled_login_callback_and_ignores_late_result(login_flow, phase):
+    flow = login_flow
+    dialog = flow.dialog
+    if phase != "initial":
+        flow.tick()
+        flow.finish()
+        if phase == "submit":
+            dialog.verify_var.set("test")
+            flow.enter()
+        else:
+            dialog.captcha_button.invoke()
+        flow.tick()
+    cancel = next(w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Button) and w.cget("text") == "取消")
+    cancel.invoke()
+    assert not dialog.winfo_exists() and not flow.pending
+    assert not dialog._busy and dialog._pending_poll is None
+    if phase != "initial":
+        flow.workers.pop()()
+    assert dialog.userhash is None and not flow.pending
+
+
 def test_small_paste_window_keeps_input_and_actions_visible(large_root):
     dialog = gui.PasteCookieDialog(large_root)
     dialog.geometry("560x430+3000+3000")
@@ -132,7 +288,8 @@ def test_worker_does_not_keep_closed_login_window_alive(monkeypatch, action):
     dialog._result_queue = object()
     dialog._busy = False
     dialog.captcha_button = dialog.login_button = SimpleNamespace(config=lambda **kw: None)
-    dialog.email_var = dialog.password_var = dialog.verify_var = SimpleNamespace(get=lambda: "test")
+    dialog.browser_button = dialog.paste_button = SimpleNamespace(config=lambda **kw: None)
+    dialog.email_var = dialog.password_var = dialog.verify_var = SimpleNamespace(get=lambda: "test", set=lambda x: None)
     dialog.form = SimpleNamespace(hash_value="stub")
     dialog.update_idletasks = lambda: None
     dialog.after = lambda *args: None
