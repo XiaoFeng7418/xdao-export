@@ -22,12 +22,15 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from itertools import count
 from pathlib import Path
 
 from ..cancel import check as check_cancel
 from ..client import XdaoClient
 from ..paths import ensure_writable
-from ._shared import ThreadData, derive_filename, render_filename, sanitize_filename
+from ._shared import MAX_STEM_LENGTH, ThreadData, derive_filename, render_filename, sanitize_filename
+
+_PARTIAL_MARK = "（未完整）"
 
 
 @contextmanager
@@ -141,26 +144,46 @@ class Exporter:
 
     def target_path(self, thread: ThreadData, output_dir: Path | str) -> Path:
         """查询路径，不占名。批内按安全化后的文件名判断冲突，首个串沿用原名。"""
+        return self._thread_paths(thread, output_dir)[1]
+
+    def _protect_output(self, path: Path, has_failed_pages: bool) -> Path:
+        """跳过已有成品时沿用原名。新写的缺页文件另存，避免下次补齐时误跳。"""
+        if not has_failed_pages or self._should_skip(path):
+            return path
+        # 标题本身可能以标记结尾。开启「跳过已有」时既保留旧副本，也不能把它
+        # 当作成品，漏掉这次新补到的页面和缺页报告。
+        for index in count(1):
+            mark = _PARTIAL_MARK if index == 1 else f" ({index}){_PARTIAL_MARK}"
+            stem = path.stem[:MAX_STEM_LENGTH - len(mark)]
+            partial = path.with_name(stem + mark + self.suffix)
+            if partial != path and not self._should_skip(partial):
+                return partial
+
+    def _thread_paths(self, thread: ThreadData, output_dir: Path | str) -> tuple[Path, Path]:
+        """同时检查完整文件名和缺页副本名，保证同批次的其他串不会占用它们。"""
         stem = sanitize_filename(self.output_name(thread))
         path = Path(output_dir) / (stem + self.suffix)
-        if not self._batch_owners:
-            return path
         owner = (thread.site, thread.thread_id)
         number = 1
-        while self._batch_owners.get(self._path_key(path), owner) != owner:
+        while True:
+            output = self._protect_output(path, thread.has_failed_pages)
+            if not self._batch_owners or all(
+                self._batch_owners.get(self._path_key(item), owner) == owner for item in {path, output}
+            ):
+                return path, output
             # 前缀不会被 80 字截断。若模板本身也叫这个名字，再加序号。
             label = "B.No." if thread.site == "bog" else "No."
             prefix = "" if number == 1 else f"({number}) "
             name = sanitize_filename(f"{prefix}{label}{thread.thread_id} {stem}")
             path = path.with_name(name + self.suffix)
             number += 1
-        return path
 
     def _save_path(self, thread: ThreadData, output_dir: Path) -> Path:
         """跳过检查和实际写出用同一路径。即便跳过或写入失败也保留本批次的归属。"""
-        path = self.target_path(thread, output_dir)
+        normal, path = self._thread_paths(thread, output_dir)
         if self._batch_owners is not None:
-            self._batch_owners[self._path_key(path)] = (thread.site, thread.thread_id)
+            for item in {normal, path}:
+                self._batch_owners[self._path_key(item)] = (thread.site, thread.thread_id)
         return path
 
     def merged_name(self, threads: list[ThreadData]) -> str:
@@ -174,7 +197,8 @@ class Exporter:
 
     def merged_path(self, threads: list[ThreadData], output_dir: Path | str) -> Path:
         """合并产物的路径：与单串产物同一个目录，文件名带「等 N 个串」。"""
-        return Path(output_dir) / (sanitize_filename(self.merged_name(threads)) + self.suffix)
+        path = Path(output_dir) / (sanitize_filename(self.merged_name(threads)) + self.suffix)
+        return self._protect_output(path, any(thread.has_failed_pages for thread in threads))
 
     # ---------- 子类实现 ----------
 

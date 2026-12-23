@@ -254,6 +254,7 @@ class ExportController:
                         po_hash=result.meta.po_hash,
                         posts=list(result.posts),
                         site=getattr(result.meta, "site", "xdao"),
+                        has_failed_pages=bool(getattr(result, "failed_pages", None)),
                     )
                     self._export_queue.put(
                         (

@@ -28,6 +28,7 @@ from ._inline import InlineImage, InlineLink, InlinePart, _BODY_START, _TAG_RE, 
 # 先筛出可能含图的楼层，不为长正文和内嵌图片创建整份小写副本。
 _IMAGE_START = re.compile(r"<img", re.IGNORECASE | re.ASCII)
 
+MAX_STEM_LENGTH = 80
 # 文件名里 Windows 不允许出现的字符。
 _ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|]')
 # 控制字符（含 \x00）也不能进文件名：NTFS 会拒，或者在不同工具里表现不一。
@@ -65,13 +66,13 @@ def sanitize_filename(name: str, fallback: str = "xdao-thread") -> str:
     """
     cleaned = _ILLEGAL_FILENAME_CHARS.sub("_", _CONTROL_FILENAME_CHARS.sub("_", name)).strip()
     cleaned = cleaned.strip(" .")
-    if len(cleaned) > 80:
-        cleaned = cleaned[:80].strip(" .")
+    if len(cleaned) > MAX_STEM_LENGTH:
+        cleaned = cleaned[:MAX_STEM_LENGTH].strip(" .")
     # Windows 会把 NUL.txt / NUL.tar.gz 同样解析成 NUL 设备；下划线必须
     # 放在第一个点之前，附加到整个名字末尾（NUL.txt_）仍会写进设备。
     stem, dot, suffix = cleaned.partition(".")
     if stem.rstrip(" ").upper() in _RESERVED_FILENAMES:
-        cleaned = (stem.rstrip(" ") + "_" + dot + suffix)[:80].rstrip(" .")
+        cleaned = (stem.rstrip(" ") + "_" + dot + suffix)[:MAX_STEM_LENGTH].rstrip(" .")
     return cleaned or fallback
 
 
@@ -108,6 +109,8 @@ class ThreadData:
     po_hash: str
     posts: list[Post]
     site: str = "xdao"
+    # 实际抓取失败的页需要另存，用户主动选择的页数上限不触发改名。
+    has_failed_pages: bool = False
 
     @property
     def reply_count(self) -> int:

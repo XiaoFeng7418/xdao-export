@@ -1052,6 +1052,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 po_hash=result.meta.po_hash,
                 posts=list(result.posts),
                 site=getattr(result.meta, "site", "xdao"),
+                has_failed_pages=bool(getattr(result, "failed_pages", None)),
             )
             print(f"    {len(thread.posts)} 楼 · {result.reason}")
             log_lines.append(f"    抓取：{len(thread.posts)} 楼 · {result.reason}")

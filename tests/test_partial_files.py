@@ -1,0 +1,133 @@
+"""缺页时保留已有成品，完整重试仍用原名。"""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from urllib.parse import unquote
+
+import pytest
+
+from main import main
+from xdao import gui
+from xdao.exporters import PdfError, ThreadData, create_exporter
+
+from . import FakeClient, sample_thread
+from .test_cli import patch_offline
+from .test_gui_entry import _SyncThread, _fake_app
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "epub", "pdf"])
+def test_partial_files_and_their_images_are_separate(fmt, artifacts_dir, monkeypatch):
+    builder = create_exporter(fmt, FakeClient(), image_mode="folder", filename_template="备份 {id}")
+    if fmt == "pdf":
+        def render(html, work, output, **kwargs):
+            output.write_bytes(b"%PDF-offline")
+            return output
+
+        monkeypatch.setattr(builder, "render_pdf", render)
+    thread = sample_thread()
+    original = builder.target_path(thread, artifacts_dir)
+    original.write_bytes(b"keep")
+    images = original.with_suffix(".files")
+    images.mkdir()
+    (images / "old.jpg").write_bytes(b"original")
+
+    partial = builder.save(replace(thread, has_failed_pages=True), output_dir=artifacts_dir)
+
+    assert partial.stem == "备份 1001（未完整）" and partial.stat().st_size
+    assert original.read_bytes() == b"keep"
+    assert [p.read_bytes() for p in images.iterdir()] == [b"original"]
+    if fmt in {"html", "markdown"}:
+        folder = partial.with_suffix(".files")
+        assert len(list(folder.iterdir())) == 2
+        assert folder.name in unquote(partial.read_text(encoding="utf-8"))
+    assert builder.save(thread, output_dir=artifacts_dir) == original
+    assert original.read_bytes() != b"keep" and partial.is_file()
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "pdf"])
+def test_partial_later_thread_protects_merged_file_including_pdf_fallback(fmt, artifacts_dir, monkeypatch):
+    builder = create_exporter(fmt, FakeClient(), image_mode="drop")
+    if fmt == "pdf":
+        def offline(*args, **kwargs):
+            raise PdfError("offline")
+
+        monkeypatch.setattr(builder, "render_pdf", offline)
+    threads = [sample_thread("合订"), ThreadData(2, "后半册", "", [], has_failed_pages=True)]
+    suffix = ".html" if fmt == "pdf" else builder.suffix
+    original = artifacts_dir / ("合订 等 2 个串" + suffix)
+    original.write_bytes(b"keep")
+
+    result = builder.save_many(threads, output_dir=artifacts_dir)
+
+    assert result.name == f"合订 等 2 个串（未完整）{suffix}"
+    assert result.stat().st_size and original.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_skip_existing_reuses_normal_file_but_partial_does_not_block_retry(artifacts_dir, merged):
+    builder = create_exporter("txt", FakeClient(), skip_existing=True)
+    thread = sample_thread("正文")
+    partial = replace(thread, has_failed_pages=True)
+
+    def save(value):
+        if merged:
+            return builder.save_many([thread, value], output_dir=artifacts_dir)
+        return builder.save(value, output_dir=artifacts_dir)
+
+    first = save(partial)
+    assert first.stem.endswith("（未完整）") and not builder.last_skipped
+    first.write_bytes(b"previous partial")
+    again = save(partial)
+    assert again != first and again.stem.endswith("（未完整）") and not builder.last_skipped
+    assert first.read_bytes() == b"previous partial"
+    full = save(thread)
+    assert not builder.last_skipped and full != first
+    full.write_bytes(b"keep")
+    assert save(partial) == full and builder.last_skipped and full.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("title", ["同名", "长" * 100, "长" * 75 + "（未完整）"])
+def test_partial_batch_reserves_both_names_even_after_truncation(title, artifacts_dir):
+    builder = create_exporter("txt", FakeClient(), batch=True)
+    thread = sample_thread(title)
+    normal = builder.target_path(thread, artifacts_dir)
+    normal.write_bytes(b"keep")
+    first = builder.save(replace(thread, has_failed_pages=True), output_dir=artifacts_dir)
+    second = builder.save(replace(thread, thread_id=2), output_dir=artifacts_dir)
+    third = builder.save(replace(thread, thread_id=3, title=first.stem), output_dir=artifacts_dir)
+    assert normal.read_bytes() == b"keep"
+    assert first.stem.endswith("（未完整）") and len(first.stem) <= 80
+    assert second.stem.startswith("No.2 ") and third.stem.startswith("No.3 ")
+    assert builder.save(thread, output_dir=artifacts_dir) == normal
+
+
+@pytest.mark.parametrize("classic", [False, True])
+@pytest.mark.parametrize("failed", [True, False])
+def test_only_real_missing_pages_change_the_output_name(artifacts_dir, monkeypatch, classic, failed):
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch(self, url, **kwargs):
+            return SimpleNamespace(
+                meta=SimpleNamespace(thread_id=12345678, title="测试串", po_hash="PO"),
+                posts=[], reason="测试", truncated=True, failed_pages=[101] if failed else [],
+                retry_note="第 101 页重复" if failed else "用户限定 100 页",
+            )
+
+    if classic:
+        app = _fake_app(artifacts_dir)
+        app.settings.userhash = "TESTHASH"
+        app.current_format = lambda: "txt"
+        monkeypatch.setattr(gui, "CachedThreadFetcher", Fetcher)
+        monkeypatch.setattr(gui.threading, "Thread", _SyncThread)
+        gui.App.start(app, ["12345678"])
+    else:
+        _, cache = patch_offline(monkeypatch)
+        monkeypatch.setattr(cache, "CachedThreadFetcher", Fetcher)
+        assert main(["12345678", "-f", "txt", "-o", str(artifacts_dir)]) == 0
+
+    saved = artifacts_dir / ("测试串（未完整）.txt" if failed else "测试串.txt")
+    assert saved.is_file()
+    report, = artifacts_dir.glob("导出报告-*.txt")
+    assert saved.name in report.read_text(encoding="utf-8")
