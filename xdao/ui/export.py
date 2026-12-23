@@ -13,8 +13,8 @@ from ..cache import filter_until_thread_id
 from ..cancel import ExportCancelled
 from ..client import XdaoError
 from ..export_report import (
-    ReportEntry, finish_merged_report, incomplete_note, reached_requested_limit,
-    take_missing_images, write_report,
+    ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
+    take_missing_images, thread_label, write_report,
 )
 from ..exporters import ThreadData
 from ..human import duration as human_duration
@@ -265,6 +265,7 @@ class ExportController:
             suggest_login = False
             # 缺页/缺图的清单：结束时落成一份文本，程序关了之后也还能核对。
             report_entries: list[ReportEntry] = []
+            omitted: tuple[str, ...] = ()
             cancelled = False
             started = time.time()
             for index, url in enumerate(urls, start=1):
@@ -313,8 +314,8 @@ class ExportController:
                         # 或者干脆没写成），必须说清楚，否则用户会以为下次能续上。
                         queue_log(f"[{index}/{len(urls)}] 提示：{result.cache_warning}")
                     report = ReportEntry(
-                        label=f"No.{thread.thread_id}", title=thread.title, posts=len(thread.posts),
-                        note=missing,
+                        label=thread_label(thread.thread_id, thread.site), title=thread.title,
+                        posts=len(thread.posts), note=missing,
                     )
                     if merge_export:
                         merged_threads.append(thread)
@@ -365,7 +366,7 @@ class ExportController:
                     if cancelled or stop_event.is_set():
                         raise ExportCancelled
                     merged_path = exporter.save_many(
-                        merged_threads,
+                        prepare_merge(merged_threads, report_entries, failed),
                         scope,
                         Path(output_dir),
                         include_hashes=include_hashes,
@@ -380,7 +381,7 @@ class ExportController:
                     queue_log(f"合并失败：{detail}")
                 else:
                     succeeded = len(merged_threads)
-                    finish_merged_report(report_entries, exporter, merged_path)
+                    omitted = finish_merged_report(report_entries, exporter, merged_path)
                     if getattr(exporter, "last_skipped", False):
                         incomplete.clear()
                         queue_log(f"跳过已有成品：{merged_path.name}")
@@ -388,25 +389,32 @@ class ExportController:
                         missing_count = sum(len(r.missing_images) for r in report_entries)
                         issues = _issue_label(bool(incomplete), missing_count)
                         action = f"警告：合并文件有{issues}" if issues else "合并完成"
+                        if omitted:
+                            action = "警告：合并文件不完整，未收录 " + "、".join(omitted)
+                            if issues:
+                                action += f"，另有{issues}"
                         queue_log(f"{action}：{merged_path.name}")
                 if not succeeded:
                     report_entries.clear()
                     incomplete.clear()
 
             # 有缺页或缺图就落一份清单，放在产物旁边（干净的一次导出不留空文件）。
+            report_label = "合并导出报告" if omitted else "缺页/缺图的清单"
             try:
                 report_path = write_report(Path(output_dir), report_entries)
             except OSError as exc:
                 report_path = None
-                queue_log(f"缺页/缺图清单没能写入：{exc}")
+                queue_log(f"{report_label}没能写入：{exc}")
             if report_path is not None:
-                queue_log(f"缺页/缺图的清单已写入：{report_path.name}")
+                queue_log(f"{report_label}已写入：{report_path.name}")
 
             # 合并保存跳过、失败或取消时，没有本次写出的缺页文件可补抓。
             done = (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled)
             offer = suggest_login and succeeded == 1 and bool(incomplete) and not cancelled
             images = _image_warning(report_entries, report_path)
-            if images:
+            if omitted:
+                send(("done", (*done, offer, images, omitted)))
+            elif images:
                 send(("done", (*done, offer, images)))
             else:
                 send(("done", (*done, True) if offer else done))
@@ -507,6 +515,7 @@ class ExportController:
         cancelled: bool = False,
         suggest_login: bool = False,
         images: _ImageWarning | None = None,
+        omitted: tuple[str, ...] = (),
     ) -> None:
         from .. import gui
 
@@ -525,13 +534,17 @@ class ExportController:
         self.progress_bar.stop()
         self.progress_bar.set_value(complete, total)
         self._set_export_controls(running=False)
-        if notes or images:
+        if notes or images or omitted:
             # 文件已写出，取消或同时有失败项时也要保留缺页、缺图提示。
             issues = "缺页" if notes else "缺图"
             if notes and images:
                 issues = "缺页和缺图"
             phase = "已取消" if cancelled else f"有{issues}"
             title = f"导出文件有{issues}" if images else "有串没抓全"
+            if omitted:
+                title = "合并文件不完整"
+                if not cancelled:
+                    phase = title
             if cancelled:
                 title = "已取消导出"
             counted = f"取消前已处理 {succeeded + len(failed)} / {total} 个串" if cancelled else f"共 {total} 个串"
@@ -553,9 +566,14 @@ class ExportController:
             )
             lines = notes[:6] + list(images.preview) if images else notes
             details = "\n".join(lines[:5]) + ("\n…" if len(lines) > 5 else "")
+            if omitted:
+                preview = "、".join(omitted[:5]) + ("…" if len(omitted) > 5 else "")
+                details = (f"未收录：{preview}\n" + details).rstrip()
             if images:
                 details += f"\n{images.report_hint}"
             retry = "补抓时，请关闭「跳过已有的非空文件」，重新导出对应的串。"
+            if omitted:
+                retry = "如需完整合并文件，请关闭「跳过已有的非空文件」，重新导出原来的全部串。"
             if failed:
                 retry += "\n「重试失败项」只会重跑失败的串。"
             if getattr(self, "_closing", False):

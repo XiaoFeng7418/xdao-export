@@ -8,7 +8,8 @@ from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
 from ..export_report import (
-    ReportEntry, finish_merged_report, incomplete_note, reached_requested_limit, take_missing_images, write_report,
+    ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
+    take_missing_images, thread_label, write_report,
 )
 from ..exporters import ThreadData, create_exporter
 from ..exporters._shared import plain_text
@@ -126,7 +127,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     hashes = settings.parse_hashes()
     reports: list[ReportEntry] = []
     pending: list[ThreadData] = []
-    errors = 0
+    failed: list[str] = []
+    omitted: tuple[str, ...] = ()
     reused = 0
     total = len(entries)
     page_warning = ""
@@ -157,7 +159,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(result.retry_note)
                 if result.cache_warning:
                     task.log(result.cache_warning, "warn")
-                report = ReportEntry(label=f"No.{thread.thread_id}", title=thread.title,
+                report = ReportEntry(label=thread_label(thread.thread_id, thread.site), title=thread.title,
                                      posts=len(thread.posts), note=note)
                 cancel.check(task.stop)
                 if merge:
@@ -177,14 +179,16 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             except cancel.ExportCancelled:
                 raise
             except Exception as exc:
-                errors += 1
+                failed.append(entry)
                 take_missing_images(exporter)
-                task.log(f"第 {index} 项失败 · {exc}", "error")
+                task.log(f"第 {index} 项失败 · {thread_label(entry)} · {exc}", "error")
         if pending:
             cancel.check(task.stop)
             task.update(message="正在写入合并文件")
-            path = exporter.save_many(pending, settings.scope, output, include_hashes=hashes)
-            finish_merged_report(reports, exporter, path)
+            path = exporter.save_many(
+                prepare_merge(pending, reports, failed), settings.scope, output, include_hashes=hashes,
+            )
+            omitted = finish_merged_report(reports, exporter, path)
             if getattr(exporter, "last_skipped", False):
                 reused = len(pending)
             elif any(item.has_problem for item in reports):
@@ -196,15 +200,19 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         # written, before even the report writer gets a chance to fail.
         affected = [item for item in reports if item.output and item.has_problem]
         partial = sum(not item.merged_file for item in affected)
-        merged_images = any(item.merged_file for item in affected)
+        merged_images = any(item.merged_file and item.missing_images for item in affected)
         summary = ""
         if affected:
             if total == 1:
                 summary = page_warning or "已保存的文件不完整"
                 if any(item.missing_images for item in affected):
                     summary += "，部分图片未下载"
-            elif merged_images:
-                summary = "合并文件不完整，部分图片未下载"
+            elif merged_images or omitted:
+                summary = "合并文件不完整"
+                if omitted:
+                    summary += "，未收录 " + "、".join(omitted[:3]) + ("等" if len(omitted) > 3 else "")
+                if merged_images:
+                    summary += "，部分图片未下载"
                 if partial:
                     summary += f"，{partial} 个串未导出全部页面"
             else:
@@ -216,9 +224,11 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             try:
                 report_path = write_report(output, affected)
                 if report_path:
-                    task.log(f"缺页或缺图清单 · {report_path.name}", "warn")
+                    label = "合并导出报告" if omitted else "缺页或缺图清单"
+                    task.log(f"{label} · {report_path.name}", "warn")
             except OSError as exc:
                 task.log(f"报告写入失败，首个不完整的文件为 {affected[0].output} · {exc}", "warn")
+    errors = len(failed)
     incomplete = bool(affected)
     if total == 1 and incomplete:
         # 图片较多时早先的缺页说明可能已经移出活动日志。
@@ -226,7 +236,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             task.log(reports[0].note, "warn")
     elif total == 1 and limited and not (errors or reused):
         summary = f"已按设置的页数上限导出到第 {settings.max_pages} 页"
-    elif merged_images:
+    elif merged_images or omitted:
         summary += f"，失败 {errors} 个"
     else:
         summary = f"成功 {total - errors - reused - partial} 个串，失败 {errors} 个"

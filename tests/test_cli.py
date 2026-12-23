@@ -1746,6 +1746,9 @@ def test_cli_missing_images_with_real_writer(out_dir, monkeypatch, capsys, fmt, 
     text = report.read_text(encoding="utf-8")
     assert document.name in text and text.count(image) == 1
     assert ("合并文件有缺图" in text) == merge
+    if merge:
+        assert document.stem.endswith("（未完整）") and text.count("── 合并文件") == 1
+        assert text.count("No.7001002") == 1 and "个串没能完整导出" not in text
 
 
 def test_failed_save_does_not_attach_image_errors_to_next_skipped_file(out_dir, monkeypatch):
@@ -2037,6 +2040,44 @@ def test_cli_repeated_pages_are_partial_even_when_saved(out_dir, monkeypatch, ca
     assert report.read_text(encoding="utf-8").count(note) == 2
 
 
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("survivors", [["50000001"], ["50000001", "7001003"]])
+def test_cli_failed_thread_never_overwrites_a_complete_merge(out_dir, monkeypatch, capsys, skip, survivors):
+    _, cache = patch_offline(monkeypatch)
+
+    class Fetcher(_fetcher_with_note()):
+        def fetch(self, url, **kwargs):
+            if url == "7001002":
+                raise OSError("抓取失败")
+            return super().fetch(url, **kwargs)
+
+    monkeypatch.setattr(cache, "CachedThreadFetcher", Fetcher)
+    stem = "测试串 50000001" + (" 等 2 个串" if len(survivors) == 2 else "")
+    original = out_dir / f"{stem}.txt"
+    original.write_bytes(b"old")
+    args = ["7001002", *survivors, "--merge", "--site", "bog", "-f", "txt", "-o", str(out_dir)]
+    if skip:
+        args.append("--skip-existing")
+    assert main(args) == 1
+    assert original.read_bytes() == b"old"
+    output = capsys.readouterr()
+    assert "失败 1 个：7001002" in output.err
+    assert "合并完成" not in output.out
+    if skip:
+        assert "跳过已有成品" in output.out and "不完整" not in output.out
+        assert list(out_dir.glob("*.txt")) == [original]
+        return
+    copy = out_dir / f"{stem}（未完整）.txt"
+    assert copy.is_file()
+    for text in (output.out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        assert copy.name in text and "合并文件不完整" in text and "B岛 No.7001002" in text
+        assert "个串缺页" not in text
+    report, = out_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert copy.name in text and text.count("B岛 No.7001002") == 1
+    assert "缺页：" not in text and "合并文件有缺图" not in text
+
+
 def test_cli_mixed_results_count_only_saved_partial_threads(out_dir, monkeypatch, capsys):
     exporters, cache = patch_offline(monkeypatch)
 
@@ -2055,7 +2096,9 @@ def test_cli_mixed_results_count_only_saved_partial_threads(out_dir, monkeypatch
     assert "1 个串缺页，失败 1 个" in capsys.readouterr().out
     report, = out_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
-    assert "50000001" in text and "7001002" not in text and "7001003" not in text
+    assert "50000001" in text and "7001003" not in text
+    assert "未收录" in text and text.count("7001002") == 1
+    assert "这次有 1 个串没能完整导出。" in text and text.count("缺页：") == 1
 
 
 @pytest.mark.parametrize("merge", [True, False])

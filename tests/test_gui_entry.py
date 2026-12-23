@@ -3210,6 +3210,49 @@ def test_gui_export_merges_when_the_setting_is_on(artifacts_dir, monkeypatch):
     assert any("合并导出：这次导出的串写进同一份文件" in line for line in app.logs)
 
 
+@pytest.mark.parametrize("skip", [False, True])
+def test_gui_failed_thread_keeps_old_output_and_retry_target(artifacts_dir, monkeypatch, skip):
+    def fetch(url, **kwargs):
+        if url != "50000001":
+            raise OSError("抓取失败")
+        return SimpleNamespace(
+            meta=SimpleNamespace(thread_id=50000001, title="测试串", po_hash="PO"),
+            posts=[], reason="成功",
+        )
+
+    monkeypatch.setattr(gui.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(gui, "CachedThreadFetcher", lambda *a, **k: SimpleNamespace(fetch=fetch))
+    warnings = []
+    monkeypatch.setattr(gui.messagebox, "showwarning", lambda title, text: warnings.append((title, text)))
+    settings = AppSettings(_path=artifacts_dir / "config.json", merge_export=True, skip_existing=skip)
+    settings.userhash = "TESTHASH"
+    app = _FakeApp(settings, artifacts_dir)
+    app.current_format = lambda: "txt"
+    original = artifacts_dir / "测试串.txt"
+    original.write_bytes(b"complete")
+    failed = "https://bog.ac/t/7001002?query=ignored"
+    gui.App.start(app, ["50000001", failed])
+    messages = _drain(app)
+    done = next(payload for kind, payload in messages if kind == "done")
+    assert done[:3] == (1, 2, [failed]) and not done[4]
+    assert original.read_bytes() == b"complete"
+    gui.App._finish(app, *done)
+    assert app._last_failed == [failed] and app.progress_bar.calls[-1] == ("set_value", 1, 2)
+    assert "失败 1 个" in warnings[0][1]
+    logs = "\n".join(payload for kind, payload in messages if kind == "log")
+    assert "合并完成" not in logs
+    if skip:
+        assert "跳过已有成品" in logs and "不完整" not in warnings[0][0]
+        assert not list(artifacts_dir.glob("导出报告-*.txt"))
+        return
+    assert "合并文件不完整" in warnings[0][0] and "B岛 No.7001002" in warnings[0][1]
+    saved = artifacts_dir / "测试串（未完整）.txt"
+    assert saved.is_file() and saved.name in logs
+    report, = artifacts_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert saved.name in text and "B岛 No.7001002" in text and "query=ignored" not in text
+
+
 def test_gui_merged_images_are_reported_once(artifacts_dir, monkeypatch):
     _patch_gui_export(monkeypatch)
 

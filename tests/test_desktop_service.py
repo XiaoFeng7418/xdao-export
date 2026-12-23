@@ -297,6 +297,38 @@ def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypat
     assert not list(desktop.directory.glob('导出报告-*.txt'))
 
 
+@pytest.mark.parametrize('skip', [True, False])
+def test_merge_omits_failed_threads_without_overwriting_the_survivor(desktop, monkeypatch, skip):
+    def fail_first(fetcher, entry, **kwargs):
+        if entry != '1001':
+            raise OSError('unavailable')
+        return fetched(fetcher, entry)
+
+    original = desktop.directory / '标题1001.html'
+    original.write_bytes(b'complete')
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fail_first)
+    result(desktop, 'export', text='1000\n1001\nhttps://bog.ac/t/1000', options={
+        'format_key': 'html', 'merge_export': True, 'skip_existing': skip,
+    })
+    state = join(desktop)
+    assert original.read_bytes() == b'complete' and not state['failed']
+    assert state['done'] == state['total'] == 3 and '失败 2 个' in state['message']
+    assert state['incomplete'] is not skip
+    logs = '\n'.join(event[3] for event in state['events'])
+    assert '合并完成' not in logs and 'B岛 No.1000' in logs
+    if skip:
+        assert '跳过' in state['message'] and '不完整' not in state['message']
+        assert not list(desktop.directory.glob('导出报告-*.txt'))
+        return
+    assert '合并文件不完整' in state['message'] and '缺图' not in logs
+    copy = desktop.directory / '标题1001（未完整）.html'
+    assert copy.is_file() and copy.name in logs
+    report, = desktop.directory.glob('导出报告-*.txt')
+    text = report.read_text(encoding='utf-8')
+    assert copy.name in text and 'No.1000、B岛 No.1000' in text
+    assert '缺页：' not in text and '合并文件有缺图' not in text
+
+
 def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
     def fail_first(fetcher, entry, **kwargs):
         if entry == '1000':

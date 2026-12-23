@@ -761,7 +761,8 @@ def run_cli(args: argparse.Namespace) -> int:
     from xdao.cache import CachedThreadFetcher, filter_until_thread_id
     from xdao.client import XdaoClient, XdaoError
     from xdao.export_report import (
-        ReportEntry, finish_merged_report, incomplete_note, reached_requested_limit, take_missing_images, write_report,
+        ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
+        take_missing_images, write_report,
     )
     from xdao.exporters import EXPORTERS, ThreadData, choose_writable_dir, create_exporter
     from xdao.human import duration as human_duration
@@ -1038,6 +1039,7 @@ def run_cli(args: argparse.Namespace) -> int:
     merged_threads: list[ThreadData] = []
     report_entries: list[ReportEntry] = []
     merged_images = False
+    omitted: tuple[str, ...] = ()
     started = time.time()
     for index, raw in enumerate(export_urls, start=1):
         print(f"[{index}/{len(export_urls)}] {raw}")
@@ -1084,7 +1086,8 @@ def run_cli(args: argparse.Namespace) -> int:
                 print(f"    提示：{result.cache_warning}", file=sys.stderr)
                 log_lines.append(f"    提示：{result.cache_warning}")
             report = ReportEntry(
-                label=str(thread.thread_id), title=thread.title, posts=len(thread.posts),
+                label=f"B岛 No.{thread.thread_id}" if thread.site == "bog" else str(thread.thread_id),
+                title=thread.title, posts=len(thread.posts),
                 note=missing,
             )
             if merge_export:
@@ -1123,7 +1126,8 @@ def run_cli(args: argparse.Namespace) -> int:
     if merge_export and merged_threads:
         try:
             merged_path = exporter.save_many(
-                merged_threads, scope, output_dir, include_hashes=hashes
+                prepare_merge(merged_threads, report_entries, failed, site=site),
+                scope, output_dir, include_hashes=hashes,
             )
         except Exception as exc:
             # 只有一个成品。若它写入失败，所有输入（含先前抓取失败的）都要重试。
@@ -1134,10 +1138,14 @@ def run_cli(args: argparse.Namespace) -> int:
             log_lines.append(f"    合并失败：{detail}")
         else:
             succeeded = len(merged_threads)
-            finish_merged_report(report_entries, exporter, merged_path)
+            omitted = finish_merged_report(report_entries, exporter, merged_path)
             merged_images = any(entry.merged_file and entry.missing_images for entry in report_entries)
             reason = missing_reason(any(entry.note for entry in report_entries), merged_images)
             action = f"合并文件已保存（{reason}）" if reason else "合并完成"
+            if omitted:
+                action = "合并文件不完整，未收录 " + "、".join(omitted)
+                if reason:
+                    action += f"，另有{reason}"
             if getattr(exporter, "last_skipped", False):
                 action = "跳过已有成品"
             message = f"    {action}：{merged_path}{size_hint(merged_path)}"
@@ -1149,14 +1157,15 @@ def run_cli(args: argparse.Namespace) -> int:
                 log_lines.append(f"    说明：{note}")
 
     # 有缺页或缺图就落一份清单：命令行跑完窗口一关，缺了什么就再也查不到了。
+    report_label = "合并导出报告" if omitted else "缺页/缺图的清单"
     try:
         report_path = write_report(output_dir, report_entries)
     except OSError as exc:
         report_path = None
-        print(f"    缺页/缺图清单没能写入：{exc}", file=sys.stderr)
+        print(f"    {report_label}没能写入：{exc}", file=sys.stderr)
     if report_path is not None:
-        print(f"    缺页/缺图的清单：{report_path}")
-        log_lines.append(f"缺页/缺图的清单：{report_path}")
+        print(f"    {report_label}：{report_path}")
+        log_lines.append(f"{report_label}：{report_path}")
 
     # 抓取替身（测试用）可能没有 page_workers，取不到就当没退回。
     demoted = getattr(fetcher, "page_workers", None)
@@ -1170,8 +1179,10 @@ def run_cli(args: argparse.Namespace) -> int:
         missing_reason(bool(entry.note), bool(entry.missing_images))
         for entry in report_entries if entry.has_problem and not entry.merged_file
     )
-    if incomplete or merged_images:
+    if incomplete or merged_images or omitted:
         summary = f"共 {len(export_urls)} 个串"
+        if omitted:
+            summary += "，合并文件不完整"
         if incomplete:
             summary += "，其中 " + "，".join(f"{n} 个串{reason}" for reason, n in incomplete.items())
         if merged_images:

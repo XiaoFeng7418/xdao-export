@@ -11,10 +11,14 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from itertools import count
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .exporters import ThreadData
 
 #: 报告文件名的前缀。时间后缀放在后面，同一个目录里多次导出不会互相覆盖。
 REPORT_PREFIX = "导出报告"
@@ -48,7 +52,7 @@ def incomplete_note(result: object) -> str:
 
 @dataclass
 class ReportEntry:
-    """一个串的导出情况，或整份合并文件的缺图汇总。"""
+    """一个串的导出情况，或整份合并文件的漏串、缺图汇总。"""
 
     label: str
     title: str = ""
@@ -58,13 +62,14 @@ class ReportEntry:
     note: str = ""
     #: 没下到的图片地址（已去重）
     missing_images: tuple[str, ...] = field(default_factory=tuple)
-    # 合并文件的缺图不能反推到具体串，不能算作额外的一个串。
+    # 漏串已计入失败，缺图不能反推到具体串。两者都不能算作额外的缺页串。
     merged_file: bool = False
+    omitted_threads: tuple[str, ...] = ()
 
     @property
     def has_problem(self) -> bool:
         """这一份是否需要进报告。"""
-        return bool(self.note) or bool(self.missing_images)
+        return bool(self.note or self.missing_images or self.omitted_threads)
 
 
 def take_missing_images(exporter: object) -> tuple[str, ...]:
@@ -84,17 +89,48 @@ def take_missing_images(exporter: object) -> tuple[str, ...]:
     return urls
 
 
-def finish_merged_report(entries: list[ReportEntry], exporter: object, path: Path) -> None:
-    """合并写盘成功后才能取到缺图。缺页按串列，缺图按文件列一次。"""
+def thread_label(raw: str | int, site: str = "auto") -> str:
+    """清单只保留站点和串号，不抄入网址的查询参数或无法识别的输入。"""
+    from .sites import resolve_thread_ref
+
+    try:
+        ref = resolve_thread_ref(raw, site=site)
+    except ValueError:
+        ref = None
+    if ref is None:
+        return "无法识别的输入"
+    return ("B岛 No." if ref.site == "bog" else "No.") + str(ref.thread_id)
+
+
+def prepare_merge(
+    threads: list[ThreadData], entries: list[ReportEntry], failed: list[str], *, site: str = "auto",
+) -> list[ThreadData]:
+    """合并缺整串时也要另存。只标记传给导出器的副本，不给已抓全的串记缺页。"""
+    if not failed or not threads:
+        return threads
+    entries.append(ReportEntry(
+        label="合并文件", merged_file=True, omitted_threads=tuple(thread_label(raw, site) for raw in failed),
+    ))
+    # 合并路径用 any(has_failed_pages) 判断是否另存，首项传递标记即可。
+    return [replace(threads[0], has_failed_pages=True), *threads[1:]]
+
+
+def finish_merged_report(entries: list[ReportEntry], exporter: object, path: Path) -> tuple[str, ...]:
+    """写入后按文件记录漏串和缺图，返回本次新成品中未收录的串。"""
     if getattr(exporter, "last_skipped", False):
         # 本轮抓取的缺页不能用来判断旧成品的完整性。
         entries.clear()
-        return
+        return ()
+    missing = take_missing_images(exporter)
+    omitted: tuple[str, ...] = ()
     for entry in entries:
         entry.output = path.name
-    missing = take_missing_images(exporter)
-    if missing:
+        if entry.merged_file:
+            omitted = entry.omitted_threads
+            entry.missing_images = missing
+    if missing and not omitted:
         entries.append(ReportEntry(label="合并文件", output=path.name, missing_images=missing, merged_file=True))
+    return omitted
 
 
 def _human_when(when: datetime) -> str:
@@ -115,7 +151,7 @@ def render(
     threads = sum(not entry.merged_file for entry in trouble)
     if threads:
         lines.append(f"这次有 {threads} 个串没能完整导出。")
-    if threads < len(trouble):
+    if any(entry.merged_file and entry.missing_images for entry in trouble):
         lines.append("合并文件有缺图，图片地址按文件汇总，不计入缺页串数。")
     lines.append("")
     for entry in trouble:
@@ -128,6 +164,9 @@ def render(
             lines.append(f"   楼层：{entry.posts}")
         if entry.note:
             lines.append(f"   缺页：{entry.note}")
+        if entry.omitted_threads:
+            lines.append("   抓取失败，合并文件未收录：" + "、".join(entry.omitted_threads))
+            lines.append("   如需完整合并文件，请重新导出原来的全部串。")
         if entry.missing_images:
             hint = "电子书中未收录这些图片" if entry.output.lower().endswith(".epub") else "正文里保留了原链接"
             lines.append(f"   缺图：{len(entry.missing_images)} 张（{hint}）")
@@ -171,5 +210,5 @@ def write_report(
 
 __all__ = [
     "MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "finish_merged_report", "incomplete_note",
-    "reached_requested_limit", "render", "take_missing_images", "write_report",
+    "prepare_merge", "reached_requested_limit", "render", "take_missing_images", "thread_label", "write_report",
 ]
