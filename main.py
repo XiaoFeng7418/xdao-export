@@ -1306,6 +1306,12 @@ def main(argv: list[str] | None = None) -> int:
     # 没有任何串号参数 → 启动图形界面。
     mode = os.environ.get("XDAO_UI", "auto").strip().lower() or "auto"
     supported = sys.platform == "win32" and sys.version_info >= (3, 11)
+    if mode == "auto" and supported and not os.environ.get("XDAO_DESKTOP_PROBE"):
+        from xdao.settings import AppSettings
+
+        extra = AppSettings.load().extra
+        if isinstance(extra, dict) and extra.get("prefer_classic") is True:
+            mode = "tk"
     if mode == "webview" or (mode == "auto" and supported):
         from xdao.desktop.launcher import run_desktop
 

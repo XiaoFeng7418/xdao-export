@@ -41,13 +41,44 @@ assert not set(sys.modules).intersection({'webview', 'pythonnet', 'clr', 'xdao.d
 ])
 def test_ui_selection_after_cli_dispatch(monkeypatch, mode, platform, version, expected):
     import main
+    from xdao.settings import AppSettings
 
+    monkeypatch.setattr(AppSettings, "load", lambda: AppSettings())
+    monkeypatch.delenv("XDAO_DESKTOP_PROBE", raising=False)
     if mode is None:
         monkeypatch.delenv("XDAO_UI", raising=False)
     else:
         monkeypatch.setenv("XDAO_UI", mode)
     calls = []
     monkeypatch.setattr(main, "sys", SimpleNamespace(platform=platform, version_info=version))
+    monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
+    monkeypatch.setattr(launcher, "run_desktop", lambda automatic: calls.append("auto" if automatic else "explicit") or 0)
+    assert main.main([]) == 0
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize(("mode", "extra", "probe", "expected"), [
+    (None, {"prefer_classic": True}, "", "tk"),
+    (" AUTO ", {"prefer_classic": True}, "", "tk"),
+    ("webview", {"prefer_classic": True}, "", "explicit"),
+    ("tk", {"prefer_classic": False}, "", "tk"),
+    ("auto", {"prefer_classic": True}, "probe", "auto"),
+    ("auto", {"prefer_classic": "true"}, "", "auto"),
+    ("auto", {"prefer_classic": 1}, "", "auto"),
+    ("auto", ["bad"], "", "auto"),
+])
+def test_classic_startup_preference(monkeypatch, mode, extra, probe, expected):
+    import main
+    from xdao.settings import AppSettings
+
+    if mode is None:
+        monkeypatch.delenv("XDAO_UI", raising=False)
+    else:
+        monkeypatch.setenv("XDAO_UI", mode)
+    monkeypatch.setenv("XDAO_DESKTOP_PROBE", probe)
+    monkeypatch.setattr(AppSettings, "load", lambda: AppSettings(extra=extra))
+    calls = []
+    monkeypatch.setattr(main, "sys", SimpleNamespace(platform="win32", version_info=(3, 13)))
     monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
     monkeypatch.setattr(launcher, "run_desktop", lambda automatic: calls.append("auto" if automatic else "explicit") or 0)
     assert main.main([]) == 0

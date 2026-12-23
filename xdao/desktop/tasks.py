@@ -86,7 +86,7 @@ def in_range(settings: AppSettings, entries: list[str], task) -> list[str]:
 def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
     entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
-        task.log("未登录，X 岛每串只能读取前 100 页。", "warn")
+        task.log("未登录，X 岛长串可能只能读取前 100 页。若后续页重复，请在应用内登录后重试。", "warn")
     output, cache = destinations(settings, output, pinned, task)
     client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
@@ -109,6 +109,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     reused = 0
     total = len(entries)
     last_page = 0
+    first_missing = 0
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
         for index, entry in enumerate(entries, 1):
@@ -117,11 +118,14 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             try:
                 result = fetcher.fetch(entry, max_pages=settings.max_pages)
                 meta = result.meta
-                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site)
+                missing = getattr(result, "failed_pages", None)
+                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
+                                    has_failed_pages=bool(missing))
                 task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
                 note = incomplete_note(result)
                 if note:
                     last_page = meta.pages
+                    first_missing = min(missing) if missing else 0
                     task.log(note, "warn")
                 elif result.retry_note:
                     task.log(result.retry_note)
@@ -175,7 +179,17 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     merged_images = any(item.merged_file and item.missing_images for item in reports)
     incomplete = bool(partial or merged_images)
     if total == 1 and partial:
-        summary = f"导出不完整，只保存到第 {last_page} 页" if last_page else "导出不完整，部分图片未下载"
+        if first_missing:
+            summary = f"导出不完整，缺第 {first_missing} 页"
+            if first_missing > last_page:
+                summary += f"，只保存到第 {last_page} 页"
+        elif last_page:
+            summary = f"已按页数上限保存到第 {last_page} 页，未导出全部内容"
+        else:
+            summary = "导出不完整，部分图片未下载"
+        # 图片较多时早先的缺页说明可能已经移出活动日志。
+        if reports[0].note:
+            task.log(reports[0].note, "warn")
     elif merged_images:
         summary = f"合并文件不完整，缺图，缺页 {partial} 个串，失败 {errors} 个"
     else:

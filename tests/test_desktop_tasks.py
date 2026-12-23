@@ -90,3 +90,25 @@ def test_incomplete_single_thread_names_last_page_in_summary(tmp_path, monkeypat
     assert '不完整' in state['message'] and '第 100 页' in state['message']
     assert '成功' not in state['message']
     assert list(tmp_path.glob('导出报告-*.txt'))
+
+
+@pytest.mark.parametrize('last,failed', [(100, [101]), (281, [81, 104])])
+def test_missing_pages_keep_the_original_and_report_the_actual_gap(tmp_path, monkeypatch, last, failed):
+    item = example(1000)
+    item.meta.pages = last
+    item.truncated = True
+    item.failed_pages = failed
+    item.retry_note = f'第 {failed[0]} 页未抓到，请保留缓存重试。'
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda *a, **k: item)
+    settings = AppSettings(format_key='html', image_mode='drop', filename_template='{id}')
+    original = tmp_path / '1000.html'
+    original.write_bytes(b'keep')
+    task = Task('export', settings)
+    tasks.export(settings, ['1000'], tmp_path, True, task)
+    assert original.read_bytes() == b'keep'
+    assert (tmp_path / '1000（未完整）.html').stat().st_size
+    state = task.snapshot()
+    assert state['incomplete'] and f'第 {failed[0]} 页' in state['message']
+    assert any(item.retry_note in event[3] for event in state['events'][-2:])
+    if failed[0] < last:
+        assert '只保存到' not in state['message']
