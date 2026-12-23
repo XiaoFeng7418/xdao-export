@@ -11,7 +11,8 @@ Xdao Thread Exporter runs locally. It has no analytics, advertising, telemetry o
 - Selecting “记住登录状态” in either desktop interface saves the **login cookie** (`userhash`) **unencrypted** in the app’s configuration file. Leaving it unchecked keeps the login in the current workspace until you close it. Any previously saved login stays unchanged. The configuration file does not store your password.
 - For **browser login**, the app uses a separate browser profile and does not read your everyday browser profile. The separate profile may retain site login data even if you leave “记住登录状态” unchecked.
 - **Exports and caches:** exported documents, downloaded images and page caches are stored in the selected folders. Settings also record preferences and watch lists.
-- **Diagnostics:** local logs and browser-login diagnostic files can include account cookies, URLs and local paths. Check and redact these files before sharing them. No diagnostic file is submitted automatically.
+- **Local logs** may include URLs, local paths and account-related details. Check and redact logs before sharing them.
+- **Browser login diagnostics** in v0.26.0 use a randomly named file in the temporary folder (`xdao-登录诊断-*.json`). It records the status of five checks and selected counts. It omits cookie values, URLs, paths and window numbers. Earlier versions may have saved credentials in diagnostic files. Upgrading leaves those files in place. Do not share them. The app never uploads logs or diagnostic files automatically.
 
 ### Network activity
 
@@ -38,7 +39,8 @@ X岛串导出工具在本机运行，**没有统计、广告、遥测或自动�
 - **登录饼干**　两种界面勾选「记住登录状态」时，程序会把 `userhash` 以**未加密明文**写入本机配置文件。取消勾选时，登录只在当前工作区生效，关闭后失效，不覆盖此前保存的饼干。配置文件不保存账号密码。
 - **浏览器登录**　程序使用独立浏览器资料目录，不读取日常浏览器的资料目录。即使取消勾选「记住登录状态」，独立资料目录仍可能保留站点登录状态。
 - **成品与缓存：**导出文件、下载图片与页面缓存保存在选定目录；配置还记录偏好与监控列表。
-- **诊断信息：**本地日志与浏览器登录诊断文件可能包含饼干、网址和本机路径。分享前应检查并脱敏；程序不会自动提交这些文件。
+- **本地日志**　可能包含网址、本机路径和账号相关信息。分享前请检查并脱敏。
+- **浏览器登录诊断**　v0.26.0 在临时目录生成随机命名的 `xdao-登录诊断-*.json`。文件只记录五项检查的状态和部分计数，不写入饼干值、网址、路径或窗口号。旧版诊断文件可能含有登录凭据，升级后仍会保留，请勿分享。程序不会自动上传日志或诊断文件。
 
 ### 联网范围
 

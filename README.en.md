@@ -50,7 +50,7 @@ Current releases are unsigned. Windows may show “Unknown publisher” or a Sma
 <details>
 <summary>Browser support and login profiles</summary>
 
-Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox is not supported. Login uses a separate, app-managed browser profile and does not read your everyday browsing profile. It normally starts with a temporary profile, but may reuse an existing app window or fall back to a persistent profile that retains site login data. Complete any CAPTCHA yourself. If no compatible browser is available, use cookie paste or account/password login.
+Browser login and PDF export support Edge, Chrome, Chromium and Brave. Firefox is unsupported. Login uses a separate, app-managed browser profile and does not read your everyday browsing profile. It normally starts with a temporary profile, but may reuse an existing app window or fall back to a persistent profile that retains site login data. Complete any CAPTCHA yourself. If no compatible browser is available, use cookie paste or account/password login.
 
 </details>
 
