@@ -126,6 +126,8 @@ def test_single_truncated_summary_identifies_the_actual_limit(tmp_path, monkeypa
     item.truncated = True
     monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda *a, **k: item)
     settings = AppSettings(max_pages=limit, format_key='html', image_mode='drop', filename_template='{id}')
+    normal = tmp_path / '1000.html'
+    normal.write_bytes(b'previous export')
     task = Task('export', settings)
     tasks.export(settings, ['1000'], tmp_path, True, task)
     state = task.snapshot()
@@ -134,7 +136,8 @@ def test_single_truncated_summary_identifies_the_actual_limit(tmp_path, monkeypa
     assert reason in state['message'] and f'第 {last} 页' in state['message']
     assert ('安全上限' in state['message']) == (last == 5)
     assert ('页数上限' in state['message']) == (limit > 0)
-    assert (tmp_path / '1000.html').is_file()
+    assert (normal.read_bytes() == b'previous export') is (limit == 0)
+    assert (tmp_path / '1000（未完整）.html').is_file() is (limit == 0)
 
 
 @pytest.mark.parametrize('merge', [False, True])

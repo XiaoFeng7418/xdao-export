@@ -1983,6 +1983,26 @@ def test_cli_writes_no_report_when_the_export_is_clean(out_dir, monkeypatch):
     assert list(out_dir.glob("导出报告-*.txt")) == []
 
 
+@pytest.mark.parametrize("limit", [0, 2, 3])
+def test_cli_incomplete_range_preserves_the_previous_file(out_dir, monkeypatch, limit):
+    _, cache = patch_offline(monkeypatch)
+
+    class ShortFetcher(_fetcher_with_note(truncated=True)):
+        def fetch(self, url, **kwargs):
+            result = super().fetch(url, **kwargs)
+            result.meta.pages = 2
+            result.failed_pages = []
+            return result
+
+    monkeypatch.setattr(cache, "CachedThreadFetcher", ShortFetcher)
+    normal = out_dir / "测试串.txt"
+    normal.write_bytes(b"previous export")
+    args = ["50000001", "-f", "txt", "--template", "测试串", "--max-pages", str(limit), "-o", str(out_dir)]
+    assert main(args) == 0
+    assert (normal.read_bytes() == b"previous export") is (limit != 2)
+    assert (out_dir / "测试串（未完整）.txt").is_file() is (limit != 2)
+
+
 def test_cli_recovered_pages_are_informational(out_dir, monkeypatch, capsys):
     note = "有 1 页第一次没抓下来，补抓成功。"
     exporters, cache = patch_offline(monkeypatch)

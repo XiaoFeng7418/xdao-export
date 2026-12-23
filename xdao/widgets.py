@@ -41,7 +41,7 @@ def draw_round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r: float, **kwargs) -> in
     points = round_rect_points(x1, y1, x2, y2, r)
     points.extend(points[:2])
     path = points[:2]
-    k = 0.55228475  # 4/3 * tan(π/8)
+    k = 0.5522847498307936  # 4/3 * tan(π/8)
     for i in range(0, 24, 6):
         sx, sy, ax, ay, bx, by, cx, cy = points[i:i + 8]
         path.extend([

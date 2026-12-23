@@ -15,7 +15,7 @@ from .test_gui_entry import _SyncThread, _drain, _fake_app, _patch_gui_export_wi
 def partial_export(artifacts_dir, monkeypatch):
     """真实写入本地 TXT，用替身代替网络、窗口、登录。"""
     result = SimpleNamespace(
-        meta=SimpleNamespace(thread_id=50000001, title="测试串", po_hash="PO", site="xdao", pages=100),
+        meta=SimpleNamespace(thread_id=7001001, title="测试串", po_hash="PO", site="xdao", pages=100),
         posts=[], reason="抓取结束", retry_note="第 101 页与第 100 页的回复完全重复。",
         truncated=True, failed_pages=[101], suggest_login=True,
     )
@@ -46,7 +46,7 @@ def test_classic_offers_login_once_after_writing_a_partial_file(
         assert not app._exporting and app._export_stop is None
 
     app.open_login.side_effect = check_idle
-    urls = ["50000001"]
+    urls = ["7001001"]
     gui.App.start(app, urls)
     gui.messagebox.askyesno.assert_not_called()
     app.open_login.assert_not_called()
@@ -66,7 +66,7 @@ def test_classic_offers_login_once_after_writing_a_partial_file(
     assert not app._exporting and app._export_stop is None
     assert app._activity_state[2:5] == ("warn", 0, 1)
     app.start.assert_not_called()
-    assert saved.read_bytes() == before and urls == ["50000001"] and app.settings.userhash == "TESTHASH"
+    assert saved.read_bytes() == before and urls == ["7001001"] and app.settings.userhash == "TESTHASH"
 
 
 @pytest.mark.parametrize("case", [
@@ -75,15 +75,15 @@ def test_classic_offers_login_once_after_writing_a_partial_file(
 ])
 def test_classic_does_not_offer_login_for_other_outcomes(partial_export, artifacts_dir, case, monkeypatch):
     app, result = partial_export
-    urls = ["50000001"]
+    urls = ["7001001"]
     if case == "ordinary":
         result.suggest_login = False
     elif case == "bog":
         result.meta.site = "bog"
     elif case in ("batch", "cutoff"):
-        urls.append("50000002")
+        urls.append("7001003")
         if case == "cutoff":
-            app.until_thread_id = lambda: 50000001
+            app.until_thread_id = lambda: 7001001
     elif case == "skipped":
         app.settings.skip_existing = True
         (artifacts_dir / "测试串.txt").write_text("已存在", encoding="utf-8")
@@ -123,10 +123,11 @@ def test_classic_only_treats_the_requested_page_range_as_complete(
     result.failed_pages = missing
     result.suggest_login = not missing  # 无实际缺页，哪怕抓取层误标也不应弹登录。
     result.retry_note = "第 30 页抓取失败。" if missing else "本次页数上限为 100 页。"
-    gui.App.start(app, ["50000001"])
+    gui.App.start(app, ["7001001"])
     gui.App._poll_export(app)
 
     gui.messagebox.askyesno.assert_not_called()
+    assert bool(list(artifacts_dir.glob('*（未完整）.txt'))) is not expected_success
     if expected_success:
         gui.messagebox.showinfo.assert_called_once()
         gui.messagebox.showwarning.assert_not_called()
@@ -148,7 +149,7 @@ def test_classic_page_limit_keeps_the_missing_images_report(partial_export, arti
     exporter.save.return_value = artifacts_dir / "测试串.html"
     monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
 
-    gui.App.start(app, ["50000001"])
+    gui.App.start(app, ["7001001"])
     gui.App._poll_export(app)
 
     gui.messagebox.askyesno.assert_not_called()
@@ -173,7 +174,7 @@ def test_classic_attributes_missing_images_to_files_without_double_counting(
     app, result = partial_export
     app.settings.merge_export = merged
     clean = SimpleNamespace(
-        meta=SimpleNamespace(thread_id=50000002, title="另一串", po_hash="PO"),
+        meta=SimpleNamespace(thread_id=7001003, title="另一串", po_hash="PO"),
         posts=[], reason="抓取完成", truncated=False,
     )
     gui.CachedThreadFetcher.return_value.fetch.side_effect = [result if has_missing_pages else clean, clean]
@@ -182,7 +183,7 @@ def test_classic_attributes_missing_images_to_files_without_double_counting(
     exporter.save_many.return_value = artifacts_dir / "合订.html"
     monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
 
-    gui.App.start(app, ["50000001", "50000002"])
+    gui.App.start(app, ["7001001", "7001003"])
     gui.App._poll_export(app)
 
     gui.messagebox.askyesno.assert_not_called()
@@ -216,7 +217,7 @@ def test_classic_missing_images_stay_visible_after_other_errors(
     exporter.save.side_effect = [artifacts_dir / "先前.html", ExportCancelled() if cancelled else OSError()]
     monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
     monkeypatch.setattr("xdao.ui.export.write_report", Mock(side_effect=OSError("磁盘已满")))
-    gui.App.start(app, ["50000001", "50000002"])
+    gui.App.start(app, ["7001001", "7001003"])
     gui.App._poll_export(app)
 
     gui.messagebox.showwarning.assert_called_once()
@@ -226,7 +227,7 @@ def test_classic_missing_images_stay_visible_after_other_errors(
     if cancelled:
         assert "已取消" in title and app._last_failed == []
     else:
-        assert "失败 1 个" in body and app._last_failed == ["50000002"]
+        assert "失败 1 个" in body and app._last_failed == ["7001003"]
 
 
 def test_classic_login_offer_includes_missing_images_in_the_same_dialog(
@@ -236,7 +237,7 @@ def test_classic_login_offer_includes_missing_images_in_the_same_dialog(
     exporter = Mock(last_skipped=False, missing_images=["缺的图片.jpg"])
     exporter.save.return_value = artifacts_dir / "测试串（未完整）.html"
     monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
-    gui.App.start(app, ["50000001"])
+    gui.App.start(app, ["7001001"])
     gui.App._poll_export(app)
 
     gui.messagebox.askyesno.assert_called_once()
@@ -265,7 +266,7 @@ def test_classic_worker_uses_only_the_options_captured_at_start(artifacts_dir, m
     client = app.client
     fetcher = Mock(page_workers=2, cache_dir=artifacts_dir / "fallback")
     fetcher.fetch.return_value = SimpleNamespace(
-        meta=SimpleNamespace(thread_id=50000001, title="测试串", po_hash="PO"),
+        meta=SimpleNamespace(thread_id=7001001, title="测试串", po_hash="PO"),
         posts=[], reason="测试结束",
     )
     exporter = Mock(supports_merge=True, last_skipped=False)
@@ -278,7 +279,7 @@ def test_classic_worker_uses_only_the_options_captured_at_start(artifacts_dir, m
         return SimpleNamespace(start=lambda: pending.append(threading.Thread(target=target, daemon=daemon)))
 
     monkeypatch.setattr(gui, "threading", SimpleNamespace(Thread=defer, Event=threading.Event))
-    gui.App.start(app, ["50000001", "50000002"])
+    gui.App.start(app, ["7001001", "7001003"])
 
     # 在线程运行前模拟窗口已销毁，避免依赖调度时序。
     app.scope_var = app.use_cache_var = None
@@ -314,7 +315,7 @@ def test_classic_export_distinguishes_repeated_pages_from_recovered_retries(
     note = "第 101 页重复返回第 100 页的内容。" if truncated else "第 101 页补抓成功。"
     _patch_gui_export_with_note(monkeypatch)
     result = SimpleNamespace(
-        meta=SimpleNamespace(thread_id=50000001, title="测试串", po_hash="PO"),
+        meta=SimpleNamespace(thread_id=7001001, title="测试串", po_hash="PO"),
         posts=[], reason="抓取结束", retry_note=note, truncated=truncated,
     )
     monkeypatch.setattr(gui.CachedThreadFetcher, "fetch", lambda *a, **k: result)
@@ -325,7 +326,7 @@ def test_classic_export_distinguishes_repeated_pages_from_recovered_retries(
     app.settings.userhash = "TESTHASH"
     app._finish = lambda *args: gui.App._finish(app, *args)
 
-    gui.App.start(app, ["50000001"])
+    gui.App.start(app, ["7001001"])
     gui.App._poll_export(app)
 
     logs = "\n".join(app.logs)
@@ -348,7 +349,7 @@ def test_classic_keeps_partial_warning_alongside_other_results(artifacts_dir, mo
     dialogs = []
     for method in ("showwarning", "showinfo"):
         monkeypatch.setattr(gui.messagebox, method, lambda title, msg: dialogs.append((title, msg)))
-    note = "50000001：第 101 页与上一页重复。"
+    note = "7001001：第 101 页与上一页重复。"
     failed = [] if cancelled else ["7001002"]
 
     gui.App._finish(app, 2, 3, failed, 15.0, [note], cancelled=cancelled)

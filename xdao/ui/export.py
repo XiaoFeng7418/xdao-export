@@ -288,20 +288,20 @@ class ExportController:
                     # max_pages 是"每个串最多抓几页"：0 交给抓取层当"不限"
                     # （那道安全阀仍在），撞上限时 result.retry_note 会说清楚。
                     result = fetcher.fetch(url, max_pages=max_pages)
+                    limited = reached_requested_limit(result, max_pages)
+                    missing = "" if limited else incomplete_note(result)
                     thread = ThreadData(
                         thread_id=result.meta.thread_id,
                         title=result.meta.title,
                         po_hash=result.meta.po_hash,
                         posts=list(result.posts),
                         site=getattr(result.meta, "site", "xdao"),
-                        has_failed_pages=bool(getattr(result, "failed_pages", None)),
+                        has_failed_pages=bool(missing),
                     )
                     queue_log(
                         f"[{index}/{len(urls)}] No.{thread.thread_id} "
                         f"{len(thread.posts)} 楼 · {result.reason}"
                     )
-                    limited = reached_requested_limit(result, max_pages)
-                    missing = "" if limited else incomplete_note(result)
                     if limited:
                         queue_log(f"[{index}/{len(urls)}] 已按设置抓取前 {max_pages} 页。")
                     elif missing:
@@ -338,7 +338,7 @@ class ExportController:
                         incomplete.append(f"{thread.thread_id}：{report.note}")
                         suggest_login = (
                             len(urls) == 1 and not skipped and thread.site == "xdao"
-                            and thread.has_failed_pages
+                            and bool(getattr(result, "failed_pages", None))
                             and bool(getattr(result, "suggest_login", False))
                         )
                 except ExportCancelled:

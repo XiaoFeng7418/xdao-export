@@ -662,7 +662,7 @@ class CachedThreadFetcher:
         requested_pages = min(page_count, max_pages if max_pages > 0 else SAFETY_MAX_PAGES)
         cached_pages = self._read_cached_pages(cache, first, page_count, requested_pages) if self.use_cache else {}
         if cached_pages and len(cached_pages) == requested_pages and cache.reply_count == reply_count:
-            # 空尾页可能合法，也可能晚于首页更新。仅在仍可能有未见回复时顺带复查，
+            # 空尾页可能合法，也可能晚于首页更新。仅在仍可能有未见回复时复查，
             # 不强求可见楼层数与首页计数相等（可能存在隐藏回复）。
             recheck_empty = (
                 self._adapter.name == "xdao" and requested_pages == page_count and page_count > 1
@@ -972,7 +972,7 @@ class CachedThreadFetcher:
             if not parsed["posts"] or page < self._adapter.page_count(payloads[1]) or page == cache.pages:
                 return "end"
         # 首页已显示增长，但同一末页可能仍在返回旧快照。先补抓，防止把旧内容
-        # 连同新计数写入缓存，导致下一轮只读首页且永远看不到新增回复。
+        # 连同新计数写入缓存。否则后续检查只读首页，无法发现新增回复。
         if self._previous_tail_ids and page == cache.pages:
             tail_ids = self._tail_ids(page, raw)
             if tail_ids and tail_ids <= self._previous_tail_ids:

@@ -103,14 +103,17 @@ def test_partial_batch_reserves_both_names_even_after_truncation(title, artifact
 
 @pytest.mark.parametrize("classic", [False, True])
 @pytest.mark.parametrize("failed", [True, False])
-def test_only_real_missing_pages_change_the_output_name(artifacts_dir, monkeypatch, classic, failed):
+def test_complete_requested_range_keeps_the_output_name(artifacts_dir, monkeypatch, classic, failed):
+    limit = 0 if failed else 100
+
     class Fetcher:
         def __init__(self, *args, **kwargs):
             pass
 
         def fetch(self, url, **kwargs):
+            assert kwargs["max_pages"] == limit
             return SimpleNamespace(
-                meta=SimpleNamespace(thread_id=12345678, title="测试串", po_hash="PO"),
+                meta=SimpleNamespace(thread_id=12345678, title="测试串", po_hash="PO", pages=100),
                 posts=[], reason="测试", truncated=True, failed_pages=[101] if failed else [],
                 retry_note="第 101 页重复" if failed else "用户限定 100 页",
             )
@@ -119,18 +122,22 @@ def test_only_real_missing_pages_change_the_output_name(artifacts_dir, monkeypat
         app = _fake_app(artifacts_dir)
         app.settings.userhash = "TESTHASH"
         app.current_format = lambda: "txt"
+        app.max_pages_limit = lambda: limit
         monkeypatch.setattr(gui, "CachedThreadFetcher", Fetcher)
         monkeypatch.setattr(gui.threading, "Thread", _SyncThread)
         gui.App.start(app, ["12345678"])
     else:
         _, cache = patch_offline(monkeypatch)
         monkeypatch.setattr(cache, "CachedThreadFetcher", Fetcher)
-        assert main(["12345678", "-f", "txt", "-o", str(artifacts_dir)]) == 0
+        assert main(["12345678", "--max-pages", str(limit), "-f", "txt", "-o", str(artifacts_dir)]) == 0
 
     saved = artifacts_dir / ("测试串（未完整）.txt" if failed else "测试串.txt")
     assert saved.is_file()
-    report, = artifacts_dir.glob("导出报告-*.txt")
-    assert saved.name in report.read_text(encoding="utf-8")
+    if failed:
+        report, = artifacts_dir.glob("导出报告-*.txt")
+        assert saved.name in report.read_text(encoding="utf-8")
+    else:
+        assert not list(artifacts_dir.glob("导出报告-*.txt"))
 
 
 def test_cli_complete_requested_range_has_no_missing_page_report(artifacts_dir, monkeypatch, capsys):

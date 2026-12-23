@@ -1056,18 +1056,18 @@ def run_cli(args: argparse.Namespace) -> int:
             result = fetcher.fetch(
                 raw, max_pages=max_pages, verify_cached=args.verify, site=site
             )
+            limited = reached_requested_limit(result, max_pages)
+            missing = "" if limited else incomplete_note(result)
             thread = ThreadData(
                 thread_id=result.meta.thread_id,
                 title=result.meta.title,
                 po_hash=result.meta.po_hash,
                 posts=list(result.posts),
                 site=getattr(result.meta, "site", "xdao"),
-                has_failed_pages=bool(getattr(result, "failed_pages", None)),
+                has_failed_pages=bool(missing),
             )
             print(f"    {len(thread.posts)} 楼 · {result.reason}")
             log_lines.append(f"    抓取：{len(thread.posts)} 楼 · {result.reason}")
-            limited = reached_requested_limit(result, max_pages)
-            missing = "" if limited else incomplete_note(result)
             if limited:
                 limited_note = f"    已按设置抓取前 {max_pages} 页。"
                 print(limited_note)

@@ -141,11 +141,11 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 result = fetcher.fetch(entry, max_pages=settings.max_pages)
                 meta = result.meta
                 missing = getattr(result, "failed_pages", None)
-                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
-                                    has_failed_pages=bool(missing))
-                task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
                 limited = reached_requested_limit(result, settings.max_pages)
                 note = "" if limited else incomplete_note(result)
+                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
+                                    has_failed_pages=bool(note))
+                task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
                 if limited:
                     task.log(f"已按设置抓取前 {settings.max_pages} 页。")
                 elif note:

@@ -31,8 +31,8 @@ def app(request):
             settings=SimpleNamespace(watch_interval=300, verify_cached=False),
             _watching=False,
             watch_targets=[
-                gui.WatchTarget("https://bog.ac/t/70123456", max_pages=245, include_hashes=["demo"]),
-                gui.WatchTarget("90000002"),
+                gui.WatchTarget("https://bog.ac/t/7001001", max_pages=245, include_hashes=["demo"]),
+                gui.WatchTarget("8001002"),
             ],
         )
     finally:
@@ -77,7 +77,7 @@ def test_watch_list_shows_thread_and_page_cap_without_clipping(app):
     widgets = _minimum_size(listing)
     tree = listing.tree
     item = tree.get_children()[0]
-    assert tree.set(item, "thread") == "B岛 70123456"
+    assert tree.set(item, "thread") == "B岛 7001001"
     face = font.Font(root=listing, font=gui.BODY_FONT)
     for key in ("thread", "scope", "format", "state", "checked"):
         assert tree.column(key, "width") >= face.measure(tree.set(item, key)) + theme.gap(1)

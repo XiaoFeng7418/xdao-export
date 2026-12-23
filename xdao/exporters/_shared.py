@@ -109,7 +109,7 @@ class ThreadData:
     po_hash: str
     posts: list[Post]
     site: str = "xdao"
-    # 实际抓取失败的页需要另存，用户主动选择的页数上限不触发改名。
+    # 缺页或提前结束时另存。用户指定的范围已全部抓完时沿用正常文件名。
     has_failed_pages: bool = False
 
     @property
