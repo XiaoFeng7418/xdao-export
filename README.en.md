@@ -22,10 +22,12 @@ The project is stable and maintained as needed. The [v0.25.11 Windows release](d
 ## Your first export in three steps
 
 1. **Download and unzip.** Get `xdao-export-v0.25.11-win64.zip` and `xdao-export-v0.25.11-win64.zip.sha256` from the official **v0.25.11** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
-2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. X island guests can read the first 100 pages. For longer threads, switch to classic mode from “设置” and sign in via “登录 / 设置饼干”.
+2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. To sign in to X island, select “登录 X 岛” at the top of the workspace. The native dialog opens without losing your list or settings. In classic mode, select “登录 / 设置饼干”.
 3. **Choose a format and destination.** Click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` to export.
 
-The portable build is unsigned. Check its source before opening it. Login cookies are stored **unencrypted** on your device.
+**If a long thread ends early**, check the log and export report. The app detects repeated pages in older caches and fetches them again. If pages are still missing, it adds “（未完整）” to the new filename and preserves the existing document. Check that the site shows the later pages, review the page limit, keep caching enabled and turn off “跳过已有” (skip existing files) before retrying. See the [recovery steps in Chinese](docs/USAGE.md#长串只导出了一部分).
+
+The portable build is unsigned. Check its source before opening it. Selecting “记住登录状态” saves the login cookie **unencrypted** on your device.
 
 <details>
 <summary>Verify the SHA256 checksum and review signing status</summary>
@@ -74,7 +76,8 @@ python main.py
 ```
 
 - Select “预览” to fetch the first page of the first thread within the ID limit, without attachments. The list stays in input order. Filter by author or original poster, expand the reading pane or press `Ctrl+Enter` to export.
-- Switch to the classic interface from “设置” for login, proxy settings, diagnostics and updates. Both interfaces share preferences. Copy any unsaved input before switching.
+- Copy any unsaved input before switching to classic mode via “设置 → 切换到经典版” for proxy settings, diagnostics or updates. Both interfaces share saved preferences.
+- To start in classic mode, check “启动时优先打开经典版” at the bottom of the classic settings dialog and save. Clear it to restore the default. Setting `XDAO_UI=tk` or `XDAO_UI=webview` overrides this preference.
 - **CLI and classic mode** use only the Python 3.10+ standard library. Classic mode requires tkinter. `python main.py` falls back to classic mode if desktop components are unavailable. Set `$env:XDAO_UI = 'tk'` in PowerShell to select it directly.
 
 <details>
@@ -98,7 +101,8 @@ For the portable build, replace `python main.py` with `xdao-export.exe`. The [us
 <details>
 <summary>Privacy, request limits and responsible use</summary>
 
-- Login cookies are stored **unencrypted** in a local configuration file. Plaintext account passwords are not saved. Do not share the configuration folder or include cookies, account details or private thread content in an issue.
+- In the WebView2 workspace, clear “记住登录状态” to use this login for previews, exports and watches until you close the workspace. Any previously saved login stays unchanged. A saved login is also available to classic mode and the CLI.
+- Saved cookies are **unencrypted** in the local configuration file. The app does not save plaintext passwords. Do not share the configuration folder or include cookies, account details or private thread content in an issue.
 - No telemetry, advertising or crash reporting. Cookies are sent only to the site; network activity serves login, thread/image retrieval, GitHub update checks and upgrades explicitly started in the app. Export processing stays local. See the [privacy policy](docs/PRIVACY.md).
 - `--offline` selects local self-checks; it is not a global network-blocking option.
 - Defaults use a 0.08-second request interval, up to two retries, and the server's `Retry-After` response. Watches check every five minutes by default. Keep a reasonable request rate; do not bypass limits or scrape at scale.
