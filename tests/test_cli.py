@@ -671,6 +671,68 @@ def test_pdf_settings_are_not_logged_for_other_formats(out_dir, monkeypatch, cap
     assert "PDF 设置" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "args, contents, expected",
+    [
+        ([], "# 清单\n7002\n\n7001\n7002\n", ["7002", "7001"]),
+        (
+            ["7003", "invalid", "7005", "https://www.nmbxd1.com/t/7003", "--until", "7003"],
+            "7003\n7001\nhttps://bog.ac/t/7003\n7004\n",
+            ["7003", "7001", "B岛 7003"],
+        ),
+        (["7002", "7001", "--until", "7001"], None, ["7001"]),
+        (["7002", "7001"], None, ["7002", "7001"]),
+    ],
+    ids=["list-only", "mixed-sites", "until", "positional-only"],
+)
+def test_watch_uses_filtered_inputs_each_round(args, contents, expected, tmp_path, monkeypatch, capsys):
+    from xdao import watcher
+
+    patch_offline(monkeypatch)
+    if contents is not None:
+        source = tmp_path / "threads.txt"
+        source.write_text(contents, encoding="utf-8")
+        args = [*args, "--input", str(source)]
+    rounds = [[]]
+
+    def fake_check(client, target, out, **kwargs):
+        rounds[-1].append(target.label)
+        return watcher.WatchResult(target)
+
+    def stop_after_two_rounds(seconds):
+        if len(rounds) == 2:
+            raise KeyboardInterrupt
+        rounds.append([])
+
+    monkeypatch.setattr(watcher, "check_once", fake_check)
+    monkeypatch.setattr(watcher, "time", SimpleNamespace(sleep=stop_after_two_rounds))
+    assert main([*args, "--watch", "--no-notify", "-o", str(tmp_path)]) == 0
+    assert rounds == [expected, expected]
+    assert f"监控 {len(expected)} 个串" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "contents, error",
+    [("# 空清单\n", "清单里没有串号"), ("7004\n7005\n", "所有串号都超过了上限 7003")],
+)
+def test_watch_empty_inputs_do_not_start_polling(contents, error, tmp_path, monkeypatch, capsys):
+    from xdao import watcher
+
+    patch_offline(monkeypatch)
+    source = tmp_path / "threads.txt"
+    source.write_text(contents, encoding="utf-8")
+    output = tmp_path / "unused"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("没有可监控的串时不应启动检查")
+
+    monkeypatch.setattr(watcher, "check_once", unexpected)
+    monkeypatch.setattr(watcher, "watch_forever", unexpected)
+    assert main(["--watch", "--input", str(source), "--until", "7003", "-o", str(output)]) == 2
+    assert error in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_watch_waits_after_the_verbose_first_round(out_dir, monkeypatch, capsys):
     from types import SimpleNamespace
 

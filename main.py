@@ -828,7 +828,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 max_pages=max_pages,
                 site=site,
             )
-            for url in args.threads
+            for url in export_urls
         ]
         print(f"监控 {len(targets)} 个串，每 {int(max(15.0, interval))} 秒检查一次。按 Ctrl+C 退出。")
 
