@@ -115,24 +115,6 @@ class ExportController:
         if self._refuse_when_busy("开始导出"):
             return
         urls = urls if urls is not None else self._collect_urls()
-        # 仅导出 B 岛公开串时无需登录。
-        public_bog_only = bool(urls) and all(
-            (ref := resolve_thread_ref(url)) is not None and ref.site == "bog"
-            for url in urls
-        )
-        if not self.settings.userhash and not getattr(self, "_temporary_login", False) and not public_bog_only:
-            # 公开串允许直接导出，能读取的页数以站点实际返回的内容为准。
-            wants_login = messagebox.askyesno(
-                "还没登录",
-                "未登录也能导出 X 岛公开串，但长串的后续页面可能受限。\n"
-                "需要登录才能查看的版块，请先登录。\n\n"
-                "现在登录吗？选「否」将继续导出。",
-            )
-            if wants_login:
-                self.open_login()
-                return
-            self.log("未登录，X 岛长串的后续页面可能受限。建议先登录再导出长串。")
-
         if not urls:
             messagebox.showwarning("提示", "请至少输入一个串网址或串号。")
             return
@@ -148,6 +130,19 @@ class ExportController:
             )
             return
         urls = kept
+
+        # 仅在本次实际导出的清单含 X 岛串时询问登录。
+        if not self.settings.userhash and not getattr(self, "_temporary_login", False) and any(
+            (ref := resolve_thread_ref(url)) is not None and ref.site == "xdao" for url in urls
+        ):
+            if messagebox.askyesno(
+                "还没登录",
+                "未登录也能导出 X 岛公开串，但长串的后续页面可能受限。\n\n"
+                "现在登录吗？选「否」将继续导出。",
+            ):
+                self.open_login()
+                return
+            self.log("未登录，X 岛长串的后续页面可能受限。")
 
         resolved = self.prepare_export_dir()
         if resolved is None:
@@ -196,8 +191,6 @@ class ExportController:
             self.log(f"正文字号：{font_size} CSS 像素。")
         if skip_existing:
             self.log("已开启「跳过已有的非空文件」。同名空文件仍会重新导出。")
-        if merge_requested:
-            self.log("合并导出：所有串将保存到同一文件。")
         self._log_image_mode_note()
         if format_key == "pdf":
             if pdf_options.needs_cdp or not pdf_options.background:
@@ -233,11 +226,15 @@ class ExportController:
                 batch=len(urls) > 1,
             )
             if merge_export and not getattr(exporter, "supports_merge", False):
-                queue_log(f"提示：{format_key} 不支持合并导出，将为每个串单独保存文件。")
+                queue_log(f"{format_key.upper()} 不支持合并导出，将分别保存。")
                 merge_export = False
+            elif merge_export:
+                queue_log("合并导出：所有串将保存到同一文件。")
             merged_threads: list[ThreadData] = []
 
+            # 跳过的串计入处理进度，汇总时与本次写出的串分列。
             succeeded = 0
+            reused = 0
             failed: list[str] = []
             # 已保存但缺页的串需在导出结果中单独列出。
             incomplete: list[str] = []
@@ -301,6 +298,7 @@ class ExportController:
                         )
                         succeeded += 1
                         if getattr(exporter, "last_skipped", False):
+                            reused += 1
                             queue_log(f"[{index}/{len(urls)}] 跳过已有文件：{path.name}")
                             continue
                         report.output = path.name
@@ -355,6 +353,7 @@ class ExportController:
                     succeeded = len(merged_threads)
                     omitted = finish_merged_report(report_entries, exporter, merged_path)
                     if getattr(exporter, "last_skipped", False):
+                        reused = len(merged_threads)
                         incomplete.clear()
                         queue_log(f"跳过已有文件：{merged_path.name}")
                     else:
@@ -384,8 +383,8 @@ class ExportController:
             done = (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled)
             offer = suggest_login and succeeded == 1 and bool(incomplete) and not cancelled
             images = _image_warning(report_entries, report_path)
-            if omitted:
-                send(("done", (*done, offer, images, omitted)))
+            if omitted or reused:
+                send(("done", (*done, offer, images, omitted, reused)))
             elif images:
                 send(("done", (*done, offer, images)))
             else:
@@ -467,9 +466,7 @@ class ExportController:
                 # 沿用限流后调整的并发数。
                 self.settings.page_workers = int(payload)
                 self.persist_prefs()
-                self.log(
-                    f"站点限流，已将并行抓页调至 {payload} 路并保存设置。"
-                )
+                self.log(f"站点限流，已将「同时抓页数」调为 {payload}。")
             elif kind == "done":
                 self._finish(*payload)
                 return
@@ -487,6 +484,7 @@ class ExportController:
         suggest_login: bool = False,
         images: _ImageWarning | None = None,
         omitted: tuple[str, ...] = (),
+        reused: int = 0,
     ) -> None:
         from .. import gui
 
@@ -502,6 +500,7 @@ class ExportController:
         self.progress_bar.stop()
         self.progress_bar.set_value(complete, total)
         self._set_export_controls(running=False)
+        skipped_text = f"跳过已有成品 {reused} 个串"
         if notes or images or omitted:
             # 文件已写出，取消或同时有失败项时也要保留缺页、缺图提示。
             issues = "缺页" if notes else "缺图"
@@ -519,6 +518,8 @@ class ExportController:
             summary = f"{counted}，其中 {len(notes)} 个串缺页" if notes else counted
             if images:
                 summary += f"，{images.summary}"
+            if reused:
+                summary += f"，{skipped_text}"
             if failed:
                 summary += f"，失败 {len(failed)} 个"
                 self.log("失败清单：" + "、".join(failed))
@@ -560,39 +561,51 @@ class ExportController:
                     f"{summary}。\n\n{details}\n\n{retry}\n\n导出目录：\n{output_dir}",
                 )
             return
+        breakdown = ""
+        if reused:
+            breakdown = f"新导出 {succeeded - reused} 个串，{skipped_text}"
+            if failed:
+                breakdown += f"，失败 {len(failed)} 个"
         if cancelled:
-            self.progress_var.set(f"已取消：完成 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")
+            summary = (f"已处理 {succeeded + len(failed)} / {total} 个串，{breakdown}" if reused
+                       else f"完成 {succeeded} / {total} 个串")
+            self.progress_var.set(f"已取消：{summary}，用时 {elapsed:.0f} 秒")
             gui.App._present_activity(
-                self, "已取消", "已导出的文件仍在导出目录。", "warn", succeeded, total
+                self, "已取消", breakdown or "已导出的文件仍在导出目录。", "warn", succeeded, total
             )
-            self.log(f"已取消：完成 {succeeded} / {total} 个串，用时 {elapsed:.1f} 秒。")
-            self.log("已保留导出的文件，剩余的串未处理。")
+            self.log(f"已取消：{summary}，用时 {elapsed:.1f} 秒。")
+            if succeeded > reused:
+                self.log("已保留导出的文件，剩余的串未处理。")
             self.refresh_cache_info()
+            location = "已经导出的文件保存在" if succeeded > reused else "导出目录"
             messagebox.showinfo(
                 "已取消导出",
-                f"取消前完成 {succeeded} / {total} 个串。\n\n"
-                f"已经导出的文件保存在：\n{output_dir}\n\n"
+                f"取消前{summary}。\n\n"
+                f"{location}：\n{output_dir}\n\n"
                 "可重新导出未完成的串。启用缓存后可复用已保存的页面。",
             )
             return
-        self.progress_var.set(f"完成：成功 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")
-        self.log(f"全部处理完毕：成功 {succeeded} / {total} 个，用时 {elapsed:.1f} 秒。")
+        summary = breakdown or f"成功 {succeeded} / {total} 个串"
+        self.progress_var.set(f"完成：{summary}，用时 {elapsed:.0f} 秒")
+        self.log(f"全部处理完毕：{summary}，用时 {elapsed:.1f} 秒。")
         if failed:
             self.log("失败清单：" + "、".join(failed))
         self.refresh_cache_info()
         if failed:
             gui.App._present_activity(
                 self, "有失败项" if succeeded else "导出失败",
-                f"{len(failed)} 个串失败。查看日志后可点「重试失败项」。",
+                breakdown or f"{len(failed)} 个串失败。查看日志后可点「重试失败项」。",
                 "warn" if succeeded else "danger", succeeded, total,
             )
+            detail = breakdown or f"{summary}，失败 {len(failed)} 个"
             messagebox.showwarning(
                 "部分失败",
-                f"成功 {succeeded} / {total} 个串，失败 {len(failed)} 个。\n\n"
+                f"{detail}。\n\n"
                 f"请查看日志了解原因，再点击「重试失败项」。\n\n导出目录：\n{output_dir}",
             )
         else:
-            gui.App._present_activity(self, "已完成", "可在导出目录查看文件。", "ok", succeeded, total)
+            gui.App._present_activity(self, "已完成", breakdown or "可在导出目录查看文件。", "ok", succeeded, total)
+            detail = breakdown or f"成功导出 {succeeded} / {total} 个串"
             messagebox.showinfo(
-                "完成", f"成功导出 {succeeded} / {total} 个串。\n\n导出目录：\n{output_dir}"
+                "完成", f"{detail}。\n\n导出目录：\n{output_dir}"
             )

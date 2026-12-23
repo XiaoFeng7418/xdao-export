@@ -33,6 +33,83 @@ def partial_export(artifacts_dir, monkeypatch):
     return app, result
 
 
+@pytest.mark.parametrize("urls", [[], ["7001003"], ["7001003", "https://bog.ac/t/7001001"]])
+def test_classic_only_offers_login_for_remaining_xdao_threads(partial_export, urls):
+    app, _ = partial_export
+    app.settings.userhash = None
+    app.until_thread_id = lambda: 7001001
+    gui.App.start(app, urls)
+
+    gui.messagebox.askyesno.assert_not_called()
+    if len(urls) == 2:
+        gui.CachedThreadFetcher.return_value.fetch.assert_called_once_with(urls[1], max_pages=0)
+    else:
+        gui.messagebox.showwarning.assert_called_once()
+        gui.CachedThreadFetcher.assert_not_called()
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_classic_skips_only_existing_files_and_counts_threads_in_a_merge(partial_export, artifacts_dir, merge):
+    app, first = partial_export
+    app.settings.skip_existing = True
+    app.settings.merge_export = merge
+    first.truncated, first.failed_pages, first.retry_note = False, [], ""
+    second = SimpleNamespace(
+        meta=SimpleNamespace(thread_id=7001002, title="第二串", po_hash="PO"),
+        posts=[], reason="抓取完成", truncated=False,
+    )
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = [first, second, first, second]
+    urls = ["7001001", "7001002"]
+    gui.App.start(app, urls)
+    gui.App._poll_export(app)
+    assert "成功导出 2 / 2" in gui.messagebox.showinfo.call_args.args[1]
+    original = {p: p.read_bytes() for p in artifacts_dir.glob("*.txt")}
+    assert len(original) == (1 if merge else 2)
+    if not merge:
+        (artifacts_dir / "第二串.txt").write_bytes(b"")
+    app.logs.clear()
+    gui.App.start(app, urls)
+    gui.App._poll_export(app)
+
+    assert {p: p.read_bytes() for p in artifacts_dir.glob("*.txt")} == original
+    body = gui.messagebox.showinfo.call_args.args[1]
+    for text in (body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)):
+        assert f"新导出 {0 if merge else 1} 个串" in text
+        assert f"跳过已有成品 {2 if merge else 1} 个串" in text
+        assert "成功导出 2 / 2" not in text
+    assert app.progress_bar.calls[-1] == ("set_value", 2, 2)
+
+
+@pytest.mark.parametrize("outcome", ["partial", "failed", "cancelled"])
+def test_classic_preserves_skip_counts_with_other_outcomes(partial_export, artifacts_dir, outcome):
+    from xdao.cancel import ExportCancelled
+
+    app, partial = partial_export
+    app.settings.skip_existing = True
+    original = artifacts_dir / "已有.txt"
+    original.write_bytes(b"keep")
+    first = SimpleNamespace(meta=SimpleNamespace(thread_id=7001002, title="已有", po_hash="PO"),
+                            posts=[], reason="抓取完成", truncated=False)
+    second = {"partial": partial, "failed": OSError(), "cancelled": ExportCancelled()}[outcome]
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = [first, second]
+    gui.App.start(app, ["7001002", "7001001"])
+    gui.App._poll_export(app)
+
+    assert original.read_bytes() == b"keep"
+    assert app._last_failed == (["7001001"] if outcome == "failed" else [])
+    dialog = gui.messagebox.showinfo if outcome == "cancelled" else gui.messagebox.showwarning
+    body = dialog.call_args.args[1]
+    for text in (body, app.progress_var.get(), "\n".join(app.logs)):
+        assert "跳过已有成品 1 个串" in text
+        if outcome == "partial":
+            assert "1 个串缺页" in text
+        else:
+            assert "新导出 0 个串" in text
+    if outcome == "partial":
+        report, = artifacts_dir.glob("导出报告-*.txt")
+        assert "已有.txt" not in report.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("merge", [False, True])
 @pytest.mark.parametrize("accept", [False, True])
 def test_classic_offers_login_once_after_writing_a_partial_file(

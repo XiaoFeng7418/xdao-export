@@ -3224,7 +3224,7 @@ def test_start_offers_to_log_in_instead_of_blocking_export(app: gui.App, monkeyp
     monkeypatch.setattr(app, "open_login", lambda: opened.append(True))
     app.settings.userhash = ""
 
-    app.start()
+    app.start(["50000001"])
 
     assert asked and asked[0][0] == "还没登录"
     assert "公开串" in asked[0][1] and "可能受限" in asked[0][1] and "前 100 页" not in asked[0][1]
@@ -3240,14 +3240,15 @@ def test_start_exports_anyway_when_the_user_declines_to_log_in(
     monkeypatch.setattr(
         app, "open_login", lambda: pytest.fail("选了「否」就不该再开登录窗")
     )
-    monkeypatch.setattr(app, "_collect_urls", lambda: [])
+    prepared = []
+    monkeypatch.setattr(app, "prepare_export_dir", lambda: prepared.append(True))
     app.settings.userhash = ""
 
-    app.start()
+    app.start(["50000001"])
 
     log = app.log_text.get("1.0", "end")
     assert "未登录" in log and "可能受限" in log and "前 100 页" not in log
-    assert warned == [("提示", "请至少输入一个串网址或串号。")]
+    assert prepared == [True] and not warned
 
 
 def test_start_asks_for_at_least_one_url(app: gui.App, monkeypatch) -> None:

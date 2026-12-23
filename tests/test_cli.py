@@ -1473,7 +1473,7 @@ def test_skip_existing_flag_reaches_the_exporter(out_dir, monkeypatch):
 
 
 @pytest.mark.parametrize("merge", [False, True])
-def test_skipping_an_existing_file_does_not_label_it_incomplete(out_dir, monkeypatch, merge):
+def test_skipping_an_existing_file_does_not_label_it_incomplete(out_dir, monkeypatch, capsys, merge):
     _, cache = patch_offline(monkeypatch)
     monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note())
     args = ["50000001", "7001002", "--skip-existing", "-f", "txt", "-o", str(out_dir)]
@@ -1482,10 +1482,25 @@ def test_skipping_an_existing_file_does_not_label_it_incomplete(out_dir, monkeyp
     assert main(args) == 0
     old = {p.name: p.read_bytes() for p in out_dir.glob("*.txt")}
     assert len(old) == (1 if merge else 2)
+    assert "成功 2 / 2" in capsys.readouterr().out
     monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页"))
     assert main(args) == 0
     assert {p.name: p.read_bytes() for p in out_dir.glob("*.txt")} == old
-    assert "跳过已有成品" in (out_dir / "xdao-export.log").read_text(encoding="utf-8")
+    for text in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        assert "新导出 0 个串，跳过已有成品 2 个串" in text and "成功 2 / 2" not in text
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_cli_skip_counts_exclude_new_and_incomplete_threads(out_dir, monkeypatch, capsys, partial):
+    _, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页" if partial else ""))
+    original = out_dir / "测试串 50000001.txt"
+    original.write_bytes(b"keep")
+    assert main(["50000001", "7001002", "--skip-existing", "-f", "txt", "-o", str(out_dir)]) == 0
+    assert original.read_bytes() == b"keep"
+    for text in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        assert "跳过已有成品 1 个串" in text and "成功 2 / 2" not in text
+        assert ("1 个串缺页" if partial else "新导出 1 个串") in text
 
 
 def test_skip_existing_defaults_to_off(out_dir, monkeypatch):
@@ -2141,6 +2156,7 @@ def test_cli_failed_thread_never_overwrites_a_complete_merge(out_dir, monkeypatc
     assert "合并完成" not in output.out
     if skip:
         assert "跳过已有成品" in output.out and "不完整" not in output.out
+        assert f"新导出 0 个串，跳过已有成品 {len(survivors)} 个串，失败 1 个" in output.out
         assert list(out_dir.glob("*.txt")) == [original]
         return
     copy = out_dir / f"{stem}（未完整）.txt"

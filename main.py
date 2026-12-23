@@ -905,6 +905,7 @@ def run_cli(args: argparse.Namespace) -> int:
         merge_export = False
 
     succeeded = 0
+    reused = 0
     failed: list[str] = []
     # 终端输出可能被截断，日志保留完整的失败原因。
     log_lines: list[str] = [
@@ -990,11 +991,13 @@ def run_cli(args: argparse.Namespace) -> int:
                 continue
             path = exporter.save(thread, scope, output_dir, include_hashes=hashes)
             skipped = getattr(exporter, "last_skipped", False)
-            if not skipped:
+            if skipped:
+                reused += 1
+            else:
                 report.output = path.name
                 report.missing_images = take_missing_images(exporter)
                 report_entries.append(report)
-            succeeded += 1
+                succeeded += 1
             reason = missing_reason(bool(report.note), bool(report.missing_images))
             action = f"已保存部分内容（{reason}）" if reason else "完成"
             if skipped:
@@ -1029,7 +1032,6 @@ def run_cli(args: argparse.Namespace) -> int:
             print(f"    合并失败：{detail}", file=sys.stderr)
             log_lines.append(f"    合并失败：{detail}")
         else:
-            succeeded = len(merged_threads)
             omitted = finish_merged_report(report_entries, exporter, merged_path)
             merged_images = any(entry.merged_file and entry.missing_images for entry in report_entries)
             reason = missing_reason(any(entry.note for entry in report_entries), merged_images)
@@ -1039,7 +1041,10 @@ def run_cli(args: argparse.Namespace) -> int:
                 if reason:
                     action += f"，另有{reason}"
             if getattr(exporter, "last_skipped", False):
+                reused = len(merged_threads)
                 action = "跳过已有成品"
+            else:
+                succeeded = len(merged_threads)
             message = f"    {action}：{merged_path}{size_hint(merged_path)}"
             print(message)
             log_lines.append(message)
@@ -1070,14 +1075,17 @@ def run_cli(args: argparse.Namespace) -> int:
         missing_reason(bool(entry.note), bool(entry.missing_images))
         for entry in report_entries if entry.has_problem and not entry.merged_file
     )
-    if incomplete or merged_images or omitted:
-        summary = f"共 {len(export_urls)} 个串"
+    has_issues = bool(incomplete or merged_images or omitted)
+    if has_issues or reused:
+        summary = f"共 {len(export_urls)} 个串" if has_issues else f"新导出 {succeeded} 个串"
         if omitted:
             summary += "，合并文件不完整"
         if incomplete:
             summary += "，其中 " + "，".join(f"{n} 个串{reason}" for reason, n in incomplete.items())
         if merged_images:
             summary += "，合并文件有缺图"
+        if reused:
+            summary += f"，跳过已有成品 {reused} 个串"
         if failed:
             summary += f"，失败 {len(failed)} 个"
         summary += "。"

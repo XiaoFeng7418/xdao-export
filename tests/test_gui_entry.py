@@ -3229,8 +3229,9 @@ def test_gui_export_merges_when_the_setting_is_on(artifacts_dir, monkeypatch):
 
     assert exporter.merged == [2]
     assert exporter.saved == []
-    assert any("合并完成" in line for line in _drain_logs(app))
-    assert any("合并导出：所有串将保存到同一文件" in line for line in app.logs)
+    logs = app.logs + _drain_logs(app)
+    assert any("合并完成" in line for line in logs)
+    assert any("合并导出：所有串将保存到同一文件" in line for line in logs)
 
 
 @pytest.mark.parametrize("skip", [False, True])
@@ -3266,6 +3267,7 @@ def test_gui_failed_thread_keeps_old_output_and_retry_target(artifacts_dir, monk
     assert "合并完成" not in logs
     if skip:
         assert "跳过已有文件" in logs and "不完整" not in warnings[0][0]
+        assert "新导出 0 个串" in warnings[0][1] and "跳过已有成品 1 个串" in warnings[0][1]
         assert not list(artifacts_dir.glob("导出报告-*.txt"))
         return
     assert "合并文件不完整" in warnings[0][0] and "B岛 No.7001002" in warnings[0][1]
@@ -3337,9 +3339,12 @@ def test_gui_export_says_why_a_format_cannot_merge(artifacts_dir, monkeypatch):
     settings.merge_export = True
 
     app = _FakeApp(settings, artifacts_dir / "out")
+    app.current_format = lambda: "epub"
     gui.App.start(app, ["https://www.nmbxd1.com/t/50000001"])
 
-    assert any("不支持合并导出" in line for line in _drain_logs(app))
+    logs = app.logs + _drain_logs(app)
+    assert any("不支持合并导出" in line for line in logs)
+    assert not any("所有串将保存到同一文件" in line for line in logs)
 
 
 
@@ -4738,7 +4743,8 @@ def test_a_rate_limited_export_remembers_the_serial_fallback(artifacts_dir, monk
     assert settings.page_workers == 2
     # 开跑前会先存一次（里面还是 4），退回之后又存一次 —— 最后一次才是结果。
     assert persisted[-1] == 2
-    assert any("已将并行抓页调至 2 路" in line for line in app.logs)
+    assert any("同时抓页数" in line and "2" in line for line in app.logs)
+    assert not any("并保存设置" in line for line in app.logs)
 
 
 def test_gui_batch_collision_with_same_title(artifacts_dir, monkeypatch):
