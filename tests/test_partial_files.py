@@ -101,6 +101,109 @@ def test_partial_batch_reserves_both_names_even_after_truncation(title, artifact
     assert builder.save(thread, output_dir=artifacts_dir) == normal
 
 
+@pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "epub", "pdf"])
+def test_shorter_retry_keeps_the_previous_partial_and_its_namesakes(fmt, artifacts_dir, monkeypatch):
+    builder = create_exporter(fmt, FakeClient(), image_mode="drop")
+    if fmt == "pdf":
+        def render(html, work, output, **kwargs):
+            output.write_bytes(b"%PDF-offline")
+            return output
+
+        monkeypatch.setattr(builder, "render_pdf", render)
+    full = builder.save(sample_thread("记录（未完整）"), output_dir=artifacts_dir)
+    full.write_bytes(b"complete")
+    occupied = artifacts_dir / ("记录 (2)（未完整）" + builder.suffix)
+    occupied.mkdir()
+    thread = replace(sample_thread("记录"), has_failed_pages=True)
+    first = builder.save(thread, output_dir=artifacts_dir)
+    first.write_bytes(b"previous partial")
+    retry = builder.save(replace(thread, posts=thread.posts[:1]), output_dir=artifacts_dir)
+
+    assert full.read_bytes() == b"complete" and occupied.is_dir()
+    assert first.stem == "记录 (3)（未完整）" and first.read_bytes() == b"previous partial"
+    assert retry.stem == "记录 (4)（未完整）" and retry.stat().st_size
+    assert not builder.last_skipped
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown"])
+@pytest.mark.parametrize("merged", [False, True])
+def test_partial_images_avoid_occupied_folders_and_files(fmt, merged, artifacts_dir):
+    builder = create_exporter(fmt, FakeClient(), image_mode="folder")
+    thread = replace(sample_thread("图册"), has_failed_pages=True)
+    stem = "图册 等 2 个串" if merged else "图册"
+    folder = artifacts_dir / (stem + "（未完整）.files")
+    folder.mkdir()
+    (folder / "original.jpg").write_bytes(b"original")
+    occupied = artifacts_dir / (stem + " (2)（未完整）.files")
+    occupied.write_bytes(b"keep")
+
+    if merged:
+        path = builder.save_many([thread, ThreadData(2, "续", "", [])], output_dir=artifacts_dir)
+    else:
+        path = builder.save(thread, output_dir=artifacts_dir)
+
+    assert path.stem == stem + " (3)（未完整）"
+    assert [item.read_bytes() for item in folder.iterdir()] == [b"original"]
+    assert occupied.read_bytes() == b"keep" and not builder.missing_images
+    assert len(list(path.with_suffix(".files").iterdir())) == 2
+    assert path.with_suffix(".files").name in unquote(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("merged", [False, True])
+def test_partial_pdf_fallback_keeps_both_retries(skip, merged, artifacts_dir, monkeypatch):
+    builder = create_exporter("pdf", FakeClient(), skip_existing=skip, image_mode="drop")
+
+    def offline(*args, **kwargs):
+        raise PdfError("offline")
+
+    monkeypatch.setattr(builder, "render_pdf", offline)
+
+    def save(thread):
+        if merged:
+            return builder.save_many([thread, ThreadData(2, "续", "", [])], output_dir=artifacts_dir)
+        return builder.save(thread, output_dir=artifacts_dir)
+
+    thread = replace(sample_thread("记录"), has_failed_pages=True)
+    first = save(replace(thread, posts=thread.posts[:1]))
+    original = first.read_bytes()
+    second = save(thread)
+    assert not builder.last_skipped and first.read_bytes() == original
+    assert second.name.endswith(" (2)（未完整）.html") and "回复正文" in second.read_text(encoding="utf-8")
+    assert second.name in builder.fallback_note
+
+
+@pytest.mark.parametrize("title", ["CON", "日记."])
+def test_short_merged_title_can_still_skip_its_existing_file(title, artifacts_dir):
+    builder = create_exporter("txt", FakeClient(), skip_existing=True)
+    path = artifacts_dir / f"{title} 等 2 个串.txt"
+    path.write_bytes(b"original")
+    threads = [sample_thread(title), ThreadData(2, "续", "", [], has_failed_pages=True)]
+    assert builder.save_many(threads, output_dir=artifacts_dir) == path
+    assert builder.last_skipped and path.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("count", [2, 12])
+def test_long_merged_title_reserves_entire_suffix_on_every_retry(count, artifacts_dir):
+    builder = create_exporter("txt", FakeClient())
+    thread = sample_thread(" ." + "长" * 100)
+    single = builder.save(thread, output_dir=artifacts_dir)
+    single.write_bytes(b"single")
+    threads = [thread] + [ThreadData(i, "续", "", []) for i in range(1, count)]
+    full = builder.save_many(threads, output_dir=artifacts_dir)
+    full.write_bytes(b"merged")
+    threads[-1].has_failed_pages = True
+    first = builder.save_many(threads, output_dir=artifacts_dir)
+    first.write_bytes(b"first")
+    second = builder.save_many(threads, output_dir=artifacts_dir)
+
+    assert single.read_bytes() == b"single" and full.read_bytes() == b"merged"
+    assert first.read_bytes() == b"first" and second.stat().st_size
+    for path, tail in [(full, ""), (first, "（未完整）"), (second, " (2)（未完整）")]:
+        suffix = f" 等 {count} 个串" + tail
+        assert path.stem == "长" * (80 - len(suffix)) + suffix
+
+
 @pytest.mark.parametrize("classic", [False, True])
 @pytest.mark.parametrize("failed", [True, False])
 def test_complete_requested_range_keeps_the_output_name(artifacts_dir, monkeypatch, classic, failed):

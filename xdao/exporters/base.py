@@ -146,17 +146,25 @@ class Exporter:
         """查询路径，不占名。批内按安全化后的文件名判断冲突，首个串沿用原名。"""
         return self._thread_paths(thread, output_dir)[1]
 
-    def _protect_output(self, path: Path, has_failed_pages: bool) -> Path:
+    def _partial_targets(self, path: Path) -> Iterator[Path]:
+        """列出缺页导出会写入的位置，避免把旧配图目录当作新副本的一部分。"""
+        yield path
+        if getattr(self, "image_mode", None) == "folder":
+            yield path.with_suffix(".files")
+
+    def _protect_output(self, path: Path, has_failed_pages: bool, merge_suffix: str = "") -> Path:
         """跳过已有成品时沿用原名。新写的缺页文件另存，避免下次补齐时误跳。"""
         if not has_failed_pages or self._should_skip(path):
             return path
-        # 标题本身可能以标记结尾。开启「跳过已有」时既保留旧副本，也不能把它
-        # 当作成品，漏掉这次新补到的页面和缺页报告。
+        # 本次重试可能只抓到更短的一段。无论是否开启「跳过已有」，都保留
+        # 以前的副本，并避开目录、空文件和失效链接等同名项。
+        title = path.stem.removesuffix(merge_suffix)
         for index in count(1):
-            mark = _PARTIAL_MARK if index == 1 else f" ({index}){_PARTIAL_MARK}"
-            stem = path.stem[:MAX_STEM_LENGTH - len(mark)]
-            partial = path.with_name(stem + mark + self.suffix)
-            if partial != path and not self._should_skip(partial):
+            serial = "" if index == 1 else f" ({index})"
+            tail = merge_suffix + serial + _PARTIAL_MARK
+            stem = title[:MAX_STEM_LENGTH - len(tail)]
+            partial = path.with_name(stem + tail + self.suffix)
+            if partial != path and not any(os.path.lexists(item) for item in self._partial_targets(partial)):
                 return partial
 
     def _thread_paths(self, thread: ThreadData, output_dir: Path | str) -> tuple[Path, Path]:
@@ -186,19 +194,25 @@ class Exporter:
                 self._batch_owners[self._path_key(item)] = (thread.site, thread.thread_id)
         return path
 
+    @staticmethod
+    def _merge_suffix(size: int) -> str:
+        return f" 等 {size} 个串" if size > 1 else ""
+
     def merged_name(self, threads: list[ThreadData]) -> str:
         """合并产物的文件名主体：第一个串的名字 + 「等 N 个串」。"""
         if not threads:
             return "合并导出"
-        first = derive_filename(threads[0])
-        if len(threads) == 1:
-            return first
-        return f"{first} 等 {len(threads)} 个串"
+        return derive_filename(threads[0]) + self._merge_suffix(len(threads))
 
     def merged_path(self, threads: list[ThreadData], output_dir: Path | str) -> Path:
         """合并产物的路径：与单串产物同一个目录，文件名带「等 N 个串」。"""
-        path = Path(output_dir) / (sanitize_filename(self.merged_name(threads)) + self.suffix)
-        return self._protect_output(path, any(thread.has_failed_pages for thread in threads))
+        suffix = self._merge_suffix(len(threads))
+        name = sanitize_filename(self.merged_name(threads))
+        # 沿用旧版整体清理后的短文件名。长标题若截掉合订标记，则只缩短标题。
+        if suffix and name != suffix.lstrip() and not name.endswith(suffix):
+            name = name[:MAX_STEM_LENGTH - len(suffix)] + suffix
+        path = Path(output_dir) / (name + self.suffix)
+        return self._protect_output(path, any(thread.has_failed_pages for thread in threads), suffix)
 
     # ---------- 子类实现 ----------
 

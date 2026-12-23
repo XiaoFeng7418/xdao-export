@@ -547,6 +547,12 @@ class PdfBuilder(Exporter):
         self.fallback_note = ""
         super()._reset_save_state()
 
+    def _partial_targets(self, path: Path) -> Iterator[Path]:
+        # PDF 和回退网页都内嵌图片。旧网页也要占名，否则回退时会覆盖或误跳。
+        yield path
+        if self.fallback_html:
+            yield path.with_suffix(".html")
+
     def render_pdf(self, html: str | None, _work_dir: Path, output_pdf: Path, html_writer=None) -> Path:
         self.check_cancel()
         return render_html_to_pdf(
