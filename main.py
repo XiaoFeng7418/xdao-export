@@ -28,6 +28,7 @@ import argparse
 import os
 import sys
 import time
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -1029,8 +1030,14 @@ def run_cli(args: argparse.Namespace) -> int:
         except OSError:
             return ""
 
+    def missing_reason(pages: bool, images: bool) -> str:
+        if pages:
+            return "缺页且缺图" if images else "缺页"
+        return "缺图" if images else ""
+
     merged_threads: list[ThreadData] = []
     report_entries: list[ReportEntry] = []
+    merged_images = False
     started = time.time()
     for index, raw in enumerate(export_urls, start=1):
         print(f"[{index}/{len(export_urls)}] {raw}")
@@ -1093,7 +1100,8 @@ def run_cli(args: argparse.Namespace) -> int:
                 report.missing_images = take_missing_images(exporter)
                 report_entries.append(report)
             succeeded += 1
-            action = "已保存部分内容" if missing else "完成"
+            reason = missing_reason(bool(report.note), bool(report.missing_images))
+            action = f"已保存部分内容（{reason}）" if reason else "完成"
             if skipped:
                 action = "跳过已有成品"
             message = f"    {action}：{path}{size_hint(path)}"
@@ -1127,7 +1135,9 @@ def run_cli(args: argparse.Namespace) -> int:
         else:
             succeeded = len(merged_threads)
             finish_merged_report(report_entries, exporter, merged_path)
-            action = "合并文件有缺页" if any(entry.note for entry in report_entries) else "合并完成"
+            merged_images = any(entry.merged_file and entry.missing_images for entry in report_entries)
+            reason = missing_reason(any(entry.note for entry in report_entries), merged_images)
+            action = f"合并文件已保存（{reason}）" if reason else "合并完成"
             if getattr(exporter, "last_skipped", False):
                 action = "跳过已有成品"
             message = f"    {action}：{merged_path}{size_hint(merged_path)}"
@@ -1155,10 +1165,17 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"    提示：{hint}")
         log_lines.append(f"    提示：{hint}")
 
-    # 跳过已有文件、合并写入失败的记录已清除，按实际写出的串统计缺页。
-    incomplete = sum(bool(entry.note) for entry in report_entries)
-    if incomplete:
-        summary = f"共 {len(export_urls)} 个串，其中 {incomplete} 个串缺页"
+    # 每个串只归入一类。合并文件缺图时无法反推到具体串，单独提示。
+    incomplete = Counter(
+        missing_reason(bool(entry.note), bool(entry.missing_images))
+        for entry in report_entries if entry.has_problem and not entry.merged_file
+    )
+    if incomplete or merged_images:
+        summary = f"共 {len(export_urls)} 个串"
+        if incomplete:
+            summary += "，其中 " + "，".join(f"{n} 个串{reason}" for reason, n in incomplete.items())
+        if merged_images:
+            summary += "，合并文件有缺图"
         if failed:
             summary += f"，失败 {len(failed)} 个"
         summary += "。"

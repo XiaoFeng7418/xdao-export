@@ -1632,9 +1632,10 @@ def test_merge_flag_collects_every_thread_into_one_call(out_dir, monkeypatch) ->
     assert "合并完成" in log
 
 
-def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch):
+@pytest.mark.parametrize("missing_page", [False, True])
+def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch, capsys, missing_page):
     exporters, cache = patch_offline(monkeypatch)
-    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页"))
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页" if missing_page else ""))
     exporter = make_mergeable_exporter()[0]()
     save_many = exporter.save_many
 
@@ -1645,11 +1646,46 @@ def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch):
     monkeypatch.setattr(exporter, "save_many", save)
     monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
     assert main(["50000001", "7001002", "--merge", "-o", str(out_dir)]) == 0
+    for output in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        saved = next(line for line in output.splitlines() if "合并.html" in line)
+        assert "缺图" in saved and ("缺页" in saved) == missing_page
+        summary = output.splitlines()[-1]
+        assert "合并文件有缺图" in summary and "个串缺图" not in summary
+        assert ("2 个串缺页" in summary) == missing_page and "成功" not in summary
     report, = out_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
-    assert "这次有 2 个串没能完整导出。" in text and text.count("缺第 3 页") == 2
+    assert ("这次有 2 个串没能完整导出。" in text) == missing_page
+    assert text.count("缺第 3 页") == (2 if missing_page else 0)
     assert "── 合并文件" in text and text.count("https://cdn.example/lost.jpg") == 1
     assert exporter.missing_images == []
+
+
+@pytest.mark.parametrize("missing_page", [False, True])
+def test_cli_per_file_images_warn_once_per_thread(out_dir, monkeypatch, capsys, missing_page):
+    exporters, cache = patch_offline(monkeypatch)
+
+    class Fetcher(_fetcher_with_note()):
+        def fetch(self, url, **kwargs):
+            item = super().fetch(url, **kwargs)
+            if url == "50000001" and missing_page:
+                item.retry_note = "缺第 3 页"
+            return item
+
+    monkeypatch.setattr(cache, "CachedThreadFetcher", Fetcher)
+    exporter = make_mergeable_exporter()[0]()
+    exporter.missing_images = ["https://cdn.example/lost.jpg"] * 2
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
+    assert main(["50000001", "7001002", "-o", str(out_dir)]) == 0
+    issue = "缺页且缺图" if missing_page else "缺图"
+    for output in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        saved = next(line for line in output.splitlines() if "50000001.html" in line)
+        assert issue in saved and "已保存" in saved
+        assert "完成" in next(line for line in output.splitlines() if "7001002.html" in line)
+        assert output.splitlines()[-1] == f"共 2 个串，其中 1 个串{issue}。"
+    report, = out_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert "这次有 1 个串没能完整导出。" in text and "7001002.html" not in text
+    assert text.count("https://cdn.example/lost.jpg") == 1
 
 
 @pytest.mark.parametrize("io_error", [False, True])
@@ -1675,7 +1711,8 @@ def test_cli_failed_merge_logs_original_inputs_without_a_report(out_dir, monkeyp
 
 
 @pytest.mark.parametrize(("fmt", "mode", "suffix"), [("html", "embed", "html"), ("markdown", "folder", "md")])
-def test_cli_partial_merge_with_real_writer(out_dir, monkeypatch, capsys, fmt, mode, suffix):
+@pytest.mark.parametrize("merge", [False, True])
+def test_cli_missing_images_with_real_writer(out_dir, monkeypatch, capsys, fmt, mode, suffix, merge):
     from tests import make_post
     from xdao.client import XdaoError
 
@@ -1695,15 +1732,20 @@ def test_cli_partial_merge_with_real_writer(out_dir, monkeypatch, capsys, fmt, m
 
     monkeypatch.setattr(cache, "CachedThreadFetcher", Fetcher)
     monkeypatch.setattr(OfflineClient, "download_image", offline)
-    assert main(["50000001", "7001002", "7001003", "--merge", "-f", fmt,
-                 "--image-mode", mode, "-o", str(out_dir)]) == 1
+    inputs = ["50000001", "7001002", "7001003", "--merge"] if merge else ["50000001"]
+    assert main([*inputs, "-f", fmt, "--image-mode", mode, "-o", str(out_dir)]) == (1 if merge else 0)
     output = capsys.readouterr()
-    assert "成功 2 / 3" in output.out and "失败 1 个：7001002" in output.err
+    if merge:
+        assert "失败 1 个：7001002" in output.err
+        assert "合并文件有缺图，失败 1 个" in output.out and "成功 2 / 3" not in output.out
+    else:
+        assert "1 个串缺图" in output.out and "成功 1 / 1" not in output.out
     document, = out_dir.glob(f"*.{suffix}")
     assert image in document.read_text(encoding="utf-8")
     report, = out_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
-    assert document.name in text and text.count(image) == 1 and "合并文件有缺图" in text
+    assert document.name in text and text.count(image) == 1
+    assert ("合并文件有缺图" in text) == merge
 
 
 def test_failed_save_does_not_attach_image_errors_to_next_skipped_file(out_dir, monkeypatch):
