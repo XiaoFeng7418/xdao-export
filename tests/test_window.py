@@ -2349,6 +2349,36 @@ def test_cancelled_login_keeps_the_active_client(app, monkeypatch):
     assert app.settings.userhash == "saved"
 
 
+@pytest.mark.parametrize("busy", ["_exporting", "_watching", "_watch_stopping"])
+def test_busy_window_keeps_active_login(app, monkeypatch, busy):
+    setattr(app, busy, True)
+    current = app.client
+    notices = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, text: notices.append(text))
+    monkeypatch.setattr(gui, "LoginDialog", lambda *a, **kw: pytest.fail("任务运行期间不能切换登录"))
+    app.open_login()
+    assert app.client is current
+    assert len(notices) == 1 and "切换登录" in notices[0]
+
+
+def test_failed_login_save_does_not_leak_into_future_preferences(app, monkeypatch):
+    import json
+
+    app.settings.userhash = "previous"
+    app.persist_prefs()
+    original = app.client
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="unsaved",
+                 remember_var=tk.BooleanVar(app.root, True))
+    monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
+    monkeypatch.setattr(gui.messagebox, "showwarning", lambda *a, **kw: None)
+    with monkeypatch.context() as block:
+        block.setattr(app, "save_settings", lambda loud=False: False)
+        app.open_login()
+    assert app.client is not original and app.status_var.get() == "本次登录"
+    app.persist_prefs()
+    assert json.loads(app.settings.config_path.read_text(encoding="utf-8"))["userhash"] == "previous"
+
+
 def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypatch) -> None:
     """饼干能用但写不进配置：要明确警告，不能假装存好了。"""
     _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef",

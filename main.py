@@ -1307,9 +1307,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # 没有任何串号参数 → 启动图形界面。
+    from xdao.desktop import probe_marker
+
     mode = os.environ.get("XDAO_UI", "auto").strip().lower() or "auto"
     supported = sys.platform == "win32" and sys.version_info >= (3, 11)
-    if mode == "auto" and supported and not os.environ.get("XDAO_DESKTOP_PROBE"):
+    if mode == "auto" and supported and not probe_marker():
         from xdao.settings import AppSettings
 
         extra = AppSettings.load().extra

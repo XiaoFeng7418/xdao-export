@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import shutil
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from pathlib import Path
 
 from ..appinfo import WINDOW_TITLE
 from ..dwm import style_frame
+from . import probe_marker
 from .bridge import identify
 
 ASSETS = Path(__file__).resolve().parents[1] / "web"
@@ -231,9 +231,7 @@ def _open(webview, probe: str) -> bool:
 
 def run_desktop(*, automatic: bool = False) -> int:
     """Explicit WebView requests and diagnostic probes must never silently start Tk."""
-    probe = os.environ.get("XDAO_DESKTOP_PROBE", "")
-    if len(probe) != 32 or not probe.isalnum():
-        probe = ""
+    probe = probe_marker()
     try:
         if sys.platform != "win32" or sys.version_info < (3, 11):
             raise RuntimeError("WebView2 桌面端需要 Windows 和 Python 3.11 或更高版本。")
