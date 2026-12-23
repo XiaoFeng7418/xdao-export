@@ -147,7 +147,7 @@ class SelftestDialog(tk.Toplevel):
         try:
             checks = preflight.run_network_checks()
         except Exception as exc:  # noqa: BLE001
-            self._append(f"[不行] 联网检查出错：{type(exc).__name__}: {exc}")
+            self._append(f"[失败] 联网检查出错：{type(exc).__name__}: {exc}")
         else:
             self._append("")
             for check in checks:
@@ -217,7 +217,7 @@ class SelftestDialog(tk.Toplevel):
         self.browser_button.state(["!disabled"])
         self.status_var.set("")
         if kind == "error":
-            self._append(f"[不行] 浏览器测试出错：{payload}")
+            self._append(f"[失败] 浏览器测试出错：{payload}")
             self.app.log("环境自检：浏览器测试出错，详情见自检报告。")
             return
         report = payload

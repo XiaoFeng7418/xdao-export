@@ -1,12 +1,4 @@
-"""本机自检（``xdao/preflight.py``）的离线用例。
-
-这份检查是给「导出失败、用户手上只有一句报错」准备的，所以重点在两件事：
-
-1. 每一项都要**自己兜住异常**（坏配置、写不进去、没浏览器都不能把它带走）；
-2. 结论要**说清楚怎么办**，而不是只说「失败了」。
-
-运行环境跑出来的结论由 ``main.py --selftest`` 那条路核（``tests/test_cli.py`` 里另有用例）。
-"""
+"""离线验证自检各项状态、故障提示及报告兼容性。"""
 
 from __future__ import annotations
 
@@ -22,11 +14,7 @@ from xdao.browser_login import BrowserInfo
 
 @pytest.fixture(autouse=True)
 def _no_real_settings(monkeypatch) -> None:
-    """``browser_start_checks()`` 会读设置里的「PDF 浏览器」。
-
-    真去读就会碰到 ``tests/conftest.py`` 的守卫（禁止读用户真实配置），
-    而这个文件里多数用例根本不关心设置，所以这里统一换成一个空设置。
-    """
+    """隔离本机的浏览器、导出和缓存设置。"""
     monkeypatch.setattr(
         preflight,
         "_loaded_settings",
@@ -42,13 +30,13 @@ def _ok_browser() -> BrowserInfo:
 
 
 def test_check_line_shows_the_label_and_the_name() -> None:
-    check = preflight.Check(name="配置目录", status="fail", detail="写不进去")
-    assert check.line() == "[不行] 配置目录：写不进去"
+    check = preflight.Check(name="配置目录", status="fail", detail="无法写入")
+    assert check.line() == "[失败] 配置目录：无法写入"
 
 
 def test_check_line_puts_the_advice_on_its_own_line() -> None:
-    check = preflight.Check(name="浏览器", status="fail", detail="没找到", advice="装一个 Edge")
-    assert check.line() == "[不行] 浏览器：没找到\n        怎么办：装一个 Edge"
+    check = preflight.Check(name="浏览器", status="fail", detail="未找到", advice="请安装 Edge")
+    assert check.line() == "[失败] 浏览器：未找到\n        建议：请安装 Edge"
 
 
 def test_unknown_status_falls_back_to_the_raw_value() -> None:
@@ -73,29 +61,40 @@ def test_report_summary_counts_failures_and_warnings() -> None:
     report.add(name="b", status="warn", detail="")
     report.add(name="c", status="ok", detail="")
     text = report.summary()
-    assert "1 处走不通" in text
-    assert "1 处要注意" in text
+    assert "1 项失败" in text
+    assert "1 项需注意" in text
+
+
+def test_report_distinguishes_warnings_from_failures() -> None:
+    report = preflight.Report()
+    report.add(name="缓存目录", status="warn", detail="已使用备用目录")
+    assert report.summary() == "自检通过，1 项需注意。"
+    assert not report.failures
 
 
 def test_report_summary_says_all_clear_when_everything_is_ok() -> None:
     report = preflight.Report()
     report.add(name="a", status="ok", detail="")
-    assert report.summary() == "本机自检全部通过。"
+    assert report.summary() == "自检全部通过。"
 
 
 def test_report_render_has_a_blank_line_before_the_summary() -> None:
     report = preflight.Report()
     report.add(name="a", status="ok", detail="d")
-    assert report.render() == "[可以] a：d\n\n本机自检全部通过。"
+    assert report.render() == "[通过] a：d\n\n自检全部通过。"
 
 
-def test_report_json_is_readable_chinese() -> None:
+@pytest.mark.parametrize("status, label", [("ok", "通过"), ("warn", "注意"), ("fail", "失败")])
+def test_report_json_preserves_keys_and_status_codes(status, label) -> None:
     report = preflight.Report()
-    report.add(name="配置目录", status="ok", detail="能写")
+    report.add(name="配置目录", status=status, detail="权限检测", advice="检查目录权限")
     payload = json.loads(report.to_json())
+    assert list(payload) == ["程序版本", "检查结果"]
     assert payload["程序版本"]
-    assert payload["检查结果"][0]["项目"] == "配置目录"
-    assert payload["检查结果"][0]["结论"] == "可以"
+    assert payload["检查结果"] == [
+        {"项目": "配置目录", "结论": label, "状态": status, "说明": "权限检测", "怎么办": "检查目录权限"}
+    ]
+    assert report.render().startswith(f"[{label}] 配置目录：")
     assert "\\u" not in report.to_json()
 
 
@@ -158,7 +157,8 @@ def test_config_file_with_broken_json_fails_with_advice(tmp_path) -> None:
     check = preflight._check_config_file(path)
     assert check.status == "fail"
     assert "不是有效的 JSON" in check.detail
-    assert "删掉它" in check.advice
+    assert "备份" in check.advice and "重新登录" in check.advice
+    assert path.read_text(encoding="utf-8") == "{不是 json"
 
 
 def test_config_file_that_is_not_an_object_fails(tmp_path) -> None:
@@ -166,7 +166,7 @@ def test_config_file_that_is_not_an_object_fails(tmp_path) -> None:
     path.write_text("[1, 2, 3]", encoding="utf-8")
     check = preflight._check_config_file(path)
     assert check.status == "fail"
-    assert "不是一个对象" in check.detail
+    assert "JSON 对象" in check.detail
 
 
 def test_config_file_is_checked_before_it_is_parsed_as_json(tmp_path) -> None:
@@ -178,7 +178,7 @@ def test_config_file_is_checked_before_it_is_parsed_as_json(tmp_path) -> None:
 def test_export_dir_not_chosen_yet_is_ok() -> None:
     check = preflight._check_export_dir("")
     assert check.status == "ok"
-    assert "文档" in check.detail and "自动建" in check.detail
+    assert "文档" in check.detail and "自动创建" in check.detail
 
 
 def test_export_dir_that_cannot_be_written_is_a_failure(tmp_path, monkeypatch) -> None:
@@ -199,8 +199,20 @@ def test_cache_check_is_a_failure_when_nothing_is_writable(tmp_path, monkeypatch
     monkeypatch.setattr(preflight, "can_write_dir", lambda directory: False)
     check = preflight._check_cache_dir(str(tmp_path))
     assert check.status == "fail"
-    assert "没有一个能写" in check.detail
+    assert "均不可写" in check.detail
     assert check.advice
+
+
+def test_cache_fallback_explains_the_two_paths_without_repeating_the_note(tmp_path, monkeypatch) -> None:
+    primary, fallback = tmp_path / "primary", tmp_path / "fallback"
+    monkeypatch.setattr(preflight.cache, "cache_dir_candidates", lambda preferred: [primary, fallback])
+    monkeypatch.setattr(preflight.cache, "resolve_cache_dir", lambda preferred: (fallback, "旧提示"))
+    monkeypatch.setattr(preflight, "can_write_dir", lambda path: path == fallback)
+    check = preflight._check_cache_dir(str(primary))
+    assert check.status == "warn"
+    assert check.line().startswith("[注意] 缓存目录：")
+    assert str(primary) in check.detail and str(fallback) in check.detail
+    assert "旧提示" not in check.detail and "2 个候选目录中有 1 个可写" in check.detail
 
 
 def test_cache_check_survives_a_broken_candidate_list(tmp_path, monkeypatch) -> None:
@@ -222,8 +234,17 @@ def test_browser_check_reports_what_it_found(monkeypatch) -> None:
 
 def test_browser_check_marks_a_manual_path(monkeypatch) -> None:
     monkeypatch.setattr(preflight, "find_browser", lambda explicit, env: _ok_browser())
-    check = preflight._check_browser("C:/某处/msedge.exe")
+    check = preflight._check_browser(str(_ok_browser().path))
     assert "手动指定" in check.detail
+
+
+def test_browser_check_reports_auto_detection_after_an_invalid_manual_path(monkeypatch) -> None:
+    monkeypatch.setattr(preflight, "find_browser", lambda explicit, env: _ok_browser())
+    check = preflight._check_browser("C:/失效路径/browser.exe")
+    assert check.status == "ok"
+    assert "指定路径不可用，自动找到 Edge" in check.detail
+    assert str(_ok_browser().path) in check.detail
+    assert "手动指定" not in check.detail
 
 
 def test_browser_check_explains_what_still_works_without_one(monkeypatch) -> None:
@@ -288,8 +309,7 @@ def test_run_local_checks_uses_the_given_paths_without_loading_settings(
 def test_run_local_checks_reports_a_broken_config_file_without_raising(
     tmp_path, monkeypatch
 ) -> None:
-    # 浏览器那一项要盯住：CI 的 Linux 机器上没装 Edge / Chrome，不替换的话
-    # 失败清单里会多一条「浏览器」，断言在本机绿、在 CI 红。
+    # 限定浏览器候选，确保失败项只包含配置文件。
     monkeypatch.setattr(preflight, "find_browser", lambda explicit, env: _ok_browser())
     path = tmp_path / "config.json"
     path.write_text("{坏的", encoding="utf-8")
@@ -302,19 +322,21 @@ def test_run_local_checks_reports_a_broken_config_file_without_raising(
     assert [c.name for c in report.failures] == ["配置文件"]
 
 
-def test_run_network_checks_reports_a_reachable_interface(monkeypatch) -> None:
+@pytest.mark.parametrize("title, expected", [("示例串", "示例串"), (None, "无标题")])
+def test_run_network_checks_reports_a_reachable_interface(monkeypatch, title, expected) -> None:
     class FakeClient:
         def update_cdn_path(self):
             return "https://image.example/"
 
         def fetch_thread_page(self, thread_id, page):
-            return {"success": True, "title": "示例串"}
+            return {"success": True, "title": title}
 
     monkeypatch.setattr("xdao.client.XdaoClient", FakeClient)
     checks = preflight.run_network_checks()
     assert [c.name for c in checks] == ["联网·接口连接", "联网·取串接口"]
     assert all(c.status == "ok" for c in checks)
     assert "image.example" in checks[0].detail
+    assert f"标题：{expected}" in checks[1].detail
 
 
 def test_run_network_checks_stops_at_the_interface_when_it_is_unreachable(monkeypatch) -> None:
@@ -329,21 +351,22 @@ def test_run_network_checks_stops_at_the_interface_when_it_is_unreachable(monkey
     assert len(checks) == 1, "连不上接口就别再去取串了"
     assert checks[0].status == "fail"
     assert "连接超时" in checks[0].detail
-    assert checks[0].advice
+    assert "环境变量" in checks[0].advice
 
 
-def test_run_network_checks_reports_an_api_level_error(monkeypatch) -> None:
+@pytest.mark.parametrize("error, expected", [("该串不存在", "该串不存在"), (None, "未提供错误说明")])
+def test_run_network_checks_reports_an_api_level_error(monkeypatch, error, expected) -> None:
     class FakeClient:
         def update_cdn_path(self):
             return "https://image.example/"
 
         def fetch_thread_page(self, thread_id, page):
-            return {"success": False, "error": "该串不存在"}
+            return {"success": False, "error": error}
 
     monkeypatch.setattr("xdao.client.XdaoClient", FakeClient)
     checks = preflight.run_network_checks()
     assert checks[1].status == "fail"
-    assert "该串不存在" in checks[1].detail
+    assert expected in checks[1].detail
 
 
 def test_run_network_checks_reports_a_fetch_that_raises(monkeypatch) -> None:
@@ -362,7 +385,7 @@ def test_run_network_checks_reports_a_fetch_that_raises(monkeypatch) -> None:
     assert "网络断了" in checks[1].detail
 
 
-# ------------------------------------ 浏览器实际起不起得来（--selftest --check-browser）
+# ------------------------------------ 浏览器启动和响应测试
 
 
 def _browser_check(name: str, *, ok: bool, **kwargs):
@@ -386,7 +409,7 @@ def test_browser_start_checks_tell_the_exit_code_and_what_still_works(monkeypatc
                 _browser_check(
                     "Edge",
                     ok=False,
-                    detail="刚起来就退出了（退出码 21），端口写出来了进程却没留住。",
+                    detail="浏览器启动后立即退出（退出码 21）。",
                     exit_code=21,
                 )
             ]
@@ -401,7 +424,7 @@ def test_browser_start_checks_tell_the_exit_code_and_what_still_works(monkeypatc
 
 
 def test_browser_start_checks_say_which_one_to_use_instead(monkeypatch) -> None:
-    """一个起不来、另一个能用 —— 结论要落在「用能起来的那个」上。"""
+    """备用浏览器通过时，保留首项失败并注明可用浏览器。"""
     from xdao import browser_check
 
     monkeypatch.setattr(
@@ -409,14 +432,18 @@ def test_browser_start_checks_say_which_one_to_use_instead(monkeypatch) -> None:
         "check_all",
         lambda explicit="", **kwargs: browser_check.BrowserReport(
             [
-                _browser_check("Edge", ok=False, detail="刚起来就退出了（退出码 21）。"),
+                _browser_check("Edge", ok=False, detail="浏览器启动后立即退出（退出码 21）。"),
                 _browser_check("Chrome", ok=True, detail="Chrome/141.0", port=9222, seconds=0.7),
             ]
         ),
     )
     report = preflight.browser_start_checks()
     assert [check.status for check in report.checks] == ["fail", "ok", "ok"]
-    assert "起得来" in report.checks[2].detail
+    assert "已通过启动和响应测试" in report.checks[2].detail
+    assert "未验证登录状态" in report.checks[2].detail
+    assert report.checks[1].line().startswith("[通过] 浏览器启动·Chrome：启动成功")
+    assert "调试端口 9222 响应正常" in report.checks[1].detail
+    assert "[失败]" not in report.checks[0].detail
     assert "Chrome" in report.checks[2].detail
     assert report.failures and "Edge" in report.failures[0].name
 
@@ -437,7 +464,7 @@ def test_browser_start_checks_survive_having_no_browser(monkeypatch) -> None:
     )
     report = preflight.browser_start_checks()
     assert [check.status for check in report.checks] == ["fail", "fail"]
-    assert "装一个 Edge" in report.checks[0].advice
+    assert "安装 Edge" in report.checks[0].advice
 
 
 def test_the_default_browser_check_only_looks_for_the_file(monkeypatch) -> None:
@@ -445,5 +472,5 @@ def test_the_default_browser_check_only_looks_for_the_file(monkeypatch) -> None:
     monkeypatch.setattr(preflight, "find_browser", lambda explicit, env: _ok_browser())
     check = preflight._check_browser("")
     assert check.status == "ok"
-    assert "起不来" not in check.detail
+    assert "仅检查路径，未测试启动" in check.detail
     assert "退出码" not in check.detail

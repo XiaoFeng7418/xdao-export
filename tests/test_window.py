@@ -1700,7 +1700,7 @@ def test_run_network_does_not_hide_its_own_failure(
 
     dialog._run_network()
 
-    assert any("联网检查出错" in line and "探针自己炸了" in line for line in dialog.lines)
+    assert any("[失败] 联网检查出错" in line and "探针自己炸了" in line for line in dialog.lines)
 
 
 def test_offer_download_opens_the_page_when_the_user_agrees(
@@ -4454,7 +4454,7 @@ def test_selftest_reports_when_every_browser_fails(app: gui.App) -> None:
         ok = False
 
         def render(self) -> str:
-            return "[不行] 两扇都起不来"
+            return "[失败] 浏览器均未通过测试"
 
         def first_ok(self):
             return None
@@ -4473,7 +4473,7 @@ def test_selftest_reports_when_every_browser_fails(app: gui.App) -> None:
     dialog._poll_browser_check()
 
     assert dialog._browser_busy is False
-    assert lines and "[不行]" in lines[0]
+    assert lines and "[失败]" in lines[0]
     assert "没有浏览器通过测试" in app.log_text.get("1.0", "end-1c")
 
 

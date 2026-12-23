@@ -1631,7 +1631,7 @@ def _open_selftest(root, app) -> gui.SelftestDialog:
 def test_selftest_dialog_survives_a_broken_config(
     dialog_root, artifacts_dir, monkeypatch
 ):
-    """配置写不出来时，自检要给出「不行」而不是抛出来。"""
+    """配置目录不可写时仍应显示完整的自检报告。"""
     from xdao import preflight
 
     _isolate_settings(monkeypatch, artifacts_dir)
@@ -1644,8 +1644,8 @@ def test_selftest_dialog_survives_a_broken_config(
     finally:
         _close(dialog)
 
-    assert "[不行]" in content
-    assert "配置目录" in content, "自检报告没打出来"
+    assert "[失败] 配置目录" in content
+    assert "自检未通过" in content
     assert "程序版本" in content, "对话框没打抬头"
 
 
@@ -1689,7 +1689,7 @@ def test_selftest_dialog_copy_puts_the_report_on_the_clipboard(
         _close(dialog)
 
     assert "已复制" in status and "个人信息" in status
-    assert "本机自检" in expected
+    assert "自检" in expected and "配置文件" in expected
     assert clipboard == [expected]
     assert app.logged, "自检结果没有写进运行日志"
 
@@ -1755,7 +1755,7 @@ def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
         busy_text = dialog.browser_button.instate(["disabled"])
         busy_status = dialog.status_var.get()
         gate.set()
-        got = _wait_until(dialog_root, lambda: "答得上话" in dialog.text.get("1.0", "end"))
+        got = _wait_until(dialog_root, lambda: "响应正常" in dialog.text.get("1.0", "end"))
         content = dialog.text.get("1.0", "end")
         ready = dialog.browser_button.instate(["!disabled"])
     finally:
@@ -1769,7 +1769,7 @@ def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
     assert "正在测试浏览器" in busy_status
     assert "不会登录 X 岛" in content
     assert got, f"没等到浏览器结论：{content!r}"
-    assert "[可以]" in content
+    assert "[通过] 假浏览器" in content
     assert "假浏览器" in content
     assert ready, "跑完了按钮该恢复"
     assert any("假浏览器 已通过启动和响应测试" in line for line in app.logged), app.logged
@@ -1798,7 +1798,7 @@ def test_selftest_browser_check_says_so_when_the_probe_itself_blows_up(
         _close(dialog)
 
     assert got, f"没等到出错说明：{content!r}"
-    assert "[不行]" in content
+    assert "[失败] 浏览器测试出错" in content
     assert ready, "出错也要把按钮放开"
 
 
