@@ -4241,6 +4241,37 @@ def test_start_does_nothing_after_the_dialog_began_closing() -> None:
     assert dialog._thread is None
 
 
+@pytest.mark.parametrize("busy", [True, False], ids=["still_busy", "saved_during_join"])
+def test_cancel_does_not_compete_with_worker_diagnostics(monkeypatch, busy) -> None:
+    """等待超时或后台已写完摘要时，关闭窗口不再读取同一会话。"""
+    dialog = _bare_login_dialog()
+    dialog._browser = object()
+    dialog._session = object()
+    dialog._jar_dump_written = False
+    dialog._stamp = dialog._jar_path = ""
+    messages = []
+    dialog._log = messages.append
+
+    class Worker:
+        joined = False
+
+        def is_alive(self):
+            return not self.joined or busy
+
+        def join(self, timeout):
+            assert dialog._stop.is_set()
+            assert timeout == gui.BROWSER_CANCEL_DUMP_WAIT
+            self.joined = True
+            dialog._jar_dump_written = not busy
+
+    dialog._thread = Worker()
+    monkeypatch.setattr(gui, "_load_browser_login", lambda: pytest.fail("不应再次读取登录状态"))
+    dialog._dump_jar_before_close()
+    assert dialog._thread.joined
+    assert dialog._jar_dump_written is (not busy)
+    assert bool(messages) is busy
+
+
 def test_restart_cleans_up_before_starting_again() -> None:
     dialog = _bare_login_dialog()
     calls: list[str] = []

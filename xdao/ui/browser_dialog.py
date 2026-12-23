@@ -214,6 +214,7 @@ class BrowserDialogView(tk.Toplevel):
         self.failure = self._hint = self._browser_note = ""
         self._startup_notes.clear()
         self._paste_nudges = 0
+        self._jar_dump_written = False
         self._http_note = self._jar_note = ""
         for var in (self.hint_var, self.http_var, self.browser_note_var):
             var.set("")
@@ -330,6 +331,12 @@ class BrowserDialogView(tk.Toplevel):
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not gui.threading.current_thread():
             thread.join(timeout=gui.BROWSER_CANCEL_DUMP_WAIT)
+            if thread.is_alive():
+                self._say_log("登录任务仍在结束，已跳过本次诊断。")
+                return
+        # 后台可能恰好在关闭窗口时完成写入或释放会话。
+        if self._jar_dump_written or self._session is not session or self._browser is not browser:
+            return
         try:
             backend = gui._load_browser_login()
         except Exception:  # pragma: no cover - 组件不可用
