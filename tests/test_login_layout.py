@@ -69,6 +69,31 @@ def test_login_renders_account_fields_and_distinct_actions(large_root, tmp_path)
     assert dialog.userhash is None
 
 
+def test_login_fields_and_captcha_belong_to_the_dialog(monkeypatch, tmp_path):
+    monkeypatch.setattr(gui.LoginDialog, "_load_form", lambda self: None)
+    first = make_root()
+    first.withdraw()
+    try:
+        root = make_root()
+        root.withdraw()
+        try:
+            dialog = gui.LoginDialog(root, object(), AppSettings(_path=tmp_path / "config.json"))
+            fields = [w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Entry)]
+            for entry, variable in zip(fields, [dialog.email_var, dialog.password_var, dialog.verify_var], strict=True):
+                entry.insert(0, "sample")
+                assert variable.get() == "sample"
+            assert dialog.remember_var.get()
+            image = b"P6\n1 1\n255\nabc"
+            dialog._result_queue.put(("form", SimpleNamespace(captcha_bytes=image)))
+            dialog._poll_form()
+            assert dialog.captcha_button.cget("image")
+            assert dialog.verify_var.get() == ""
+        finally:
+            root.destroy()
+    finally:
+        first.destroy()
+
+
 def test_small_paste_window_keeps_input_and_actions_visible(large_root):
     dialog = gui.PasteCookieDialog(large_root)
     dialog.geometry("560x430+3000+3000")

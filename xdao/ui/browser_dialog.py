@@ -114,7 +114,7 @@ class BrowserDialogView(tk.Toplevel):
         # 「这次用哪个浏览器」：定下来之前这行是空的，定下来才填上（见 _set_browser_note）。
         # 把系统默认浏览器改成 Chrome、实际打开的却还是 Edge 时（改设置没落地、
         # 或者程序在用备用的那个），当场把名字写出来能省掉一轮来回。
-        self.browser_note_var = tk.StringVar(value="")
+        self.browser_note_var = tk.StringVar(master=self, value="")
         tk.Label(
             card.body,
             textvariable=self.browser_note_var,
@@ -126,7 +126,7 @@ class BrowserDialogView(tk.Toplevel):
             wraplength=theme.gap(112),
         ).pack(fill="x", pady=(theme.gap(1), 0))
 
-        self.status_var = tk.StringVar(value="正在准备…")
+        self.status_var = tk.StringVar(master=self, value="正在准备…")
         status = ttk.Label(
             card.body,
             textvariable=self.status_var,
@@ -144,7 +144,7 @@ class BrowserDialogView(tk.Toplevel):
         # 否则会越堆越长），于是「饼干没领到」这类结论一闪就没了 —— 用户截个图过来，
         # 上面只有秒数。这一行只在结论变化时被替换，不会被时间刷掉；没话说时它是空的，
         # 也不占地方（第一次有话说才 pack 上去）。
-        self.hint_var = tk.StringVar(value="")
+        self.hint_var = tk.StringVar(master=self, value="")
         self.hint_label = tk.Label(
             card.body,
             textvariable=self.hint_var,
@@ -163,7 +163,7 @@ class BrowserDialogView(tk.Toplevel):
         # 一个字都没有（复现现象：截图里只有饼干名单，日志里也没有一条 HTTP 记录）。
         # 它跟上面那行分工：上面那行说「浏览器里读到什么」，这行说「拿这罐饼干去问站点，
         # 站点回了什么」—— 两句话凑齐，才看得出卡在哪一步。
-        self.http_var = tk.StringVar(value="")
+        self.http_var = tk.StringVar(master=self, value="")
         self.http_label = tk.Label(
             card.body,
             textvariable=self.http_var,

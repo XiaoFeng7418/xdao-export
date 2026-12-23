@@ -277,7 +277,7 @@ class LoginDialog(tk.Toplevel):
         ttk.Label(form, text="邮箱", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", pady=theme.gap(1)
         )
-        self.email_var = tk.StringVar()
+        self.email_var = tk.StringVar(master=self)
         email_entry = ttk.Entry(form, textvariable=self.email_var, font=gui.BODY_FONT, width=28)
         email_entry.grid(
             row=0, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1)
@@ -286,7 +286,7 @@ class LoginDialog(tk.Toplevel):
         ttk.Label(form, text="密码", style="Card.TLabel").grid(
             row=1, column=0, sticky="w", pady=theme.gap(1)
         )
-        self.password_var = tk.StringVar()
+        self.password_var = tk.StringVar(master=self)
         password_entry = ttk.Entry(form, textvariable=self.password_var, show="*", font=gui.BODY_FONT)
         password_entry.grid(
             row=1, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1)
@@ -297,7 +297,7 @@ class LoginDialog(tk.Toplevel):
         )
         verify_row = ttk.Frame(form, style="Card.TFrame")
         verify_row.grid(row=2, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1))
-        self.verify_var = tk.StringVar()
+        self.verify_var = tk.StringVar(master=self)
         verify_entry = ttk.Entry(verify_row, textvariable=self.verify_var, font=gui.BODY_FONT, width=8)
         verify_entry.pack(side="left", fill="x", expand=True)
         self._captcha_image = None
@@ -317,7 +317,7 @@ class LoginDialog(tk.Toplevel):
         )
         self.login_button.pack(side="right")
 
-        self.remember_var = tk.BooleanVar(value=True)
+        self.remember_var = tk.BooleanVar(master=self, value=True)
         ttk.Checkbutton(
             outer,
             text="记住登录状态（本机保存 userhash）",
@@ -383,7 +383,7 @@ class LoginDialog(tk.Toplevel):
             return
         self.form = payload
         try:
-            self._captcha_image = tk.PhotoImage(data=self.form.captcha_bytes)
+            self._captcha_image = tk.PhotoImage(master=self, data=self.form.captcha_bytes)
             self.captcha_button.config(state="normal", image=self._captcha_image)
         except Exception:
             self.captcha_button.config(state="normal", text="刷新")

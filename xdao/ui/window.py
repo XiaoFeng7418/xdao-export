@@ -266,7 +266,7 @@ class WindowView:
         title_box = ttk.Frame(header)
         title_box.grid(row=0, column=0, sticky="w")
         ttk.Label(title_box, text=WINDOW_TITLE, style="Title.TLabel").pack(side="left")
-        self.status_var = tk.StringVar()
+        self.status_var = tk.StringVar(master=self.root)
         self.status_pill = StatusPill(title_box)
         self.show_login_state()
         self.status_pill.pack(side="left", padx=(theme.gap(2), 0))
@@ -294,8 +294,8 @@ class WindowView:
         ttk.Label(appearance, text="配色", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(1.5), theme.gap(1))
         )
-        self._theme_var = tk.StringVar(value=self._theme_name)
-        self._theme_label_var = tk.StringVar(value=gui.THEME_LABELS.get(self._theme_name, self._theme_name))
+        self._theme_var = tk.StringVar(master=self.root, value=self._theme_name)
+        self._theme_label_var = tk.StringVar(master=self.root, value=gui.THEME_LABELS.get(self._theme_name, self._theme_name))
         theme_box = ttk.Combobox(
             appearance,
             font=gui.SMALL_FONT,
@@ -312,7 +312,7 @@ class WindowView:
         ttk.Label(appearance, text="字号", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(2), theme.gap(1))
         )
-        self._font_scale_var = tk.StringVar(value=theme.font_scale_label())
+        self._font_scale_var = tk.StringVar(master=self.root, value=theme.font_scale_label())
         font_box = ttk.Combobox(
             appearance,
             font=gui.SMALL_FONT,
@@ -340,7 +340,7 @@ class WindowView:
             style="Muted.TLabel",
         ).pack(side="left")
 
-        self.watch_status_var = tk.StringVar(value="")
+        self.watch_status_var = tk.StringVar(master=self.root, value="")
         self.watch_pill = StatusPill(status_row, "", tone="accent")
         ttk.Label(status_row, textvariable=self.watch_status_var, style="Faint.TLabel").pack(
             side="right"

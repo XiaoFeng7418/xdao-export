@@ -83,7 +83,7 @@ class ExportForm:
         )
         self.load_list_button.pack(side="right")
         SectionHeading(heading, "输入串").pack(side="left")
-        self._input_hint = tk.StringVar(value="每行一个网址或串号")
+        self._input_hint = tk.StringVar(master=self.root, value="每行一个网址或串号")
         hint = ttk.Label(heading, textvariable=self._input_hint, style="CardMuted.TLabel")
         hint.pack(side="left", fill="x", expand=True, padx=theme.gap(2))
         gui.wrap_to_width(hint, minimum=80)
@@ -109,7 +109,7 @@ class ExportForm:
             return holder
 
         scope_row = field(fields, 0, "抓取范围")
-        self.scope_var = tk.StringVar(value=self.settings.scope or "all")
+        self.scope_var = tk.StringVar(master=self.root, value=self.settings.scope or "all")
         everyone = ttk.Radiobutton(
             scope_row, text="所有人发言", variable=self.scope_var, value="all",
             style="Segment.TRadiobutton",
@@ -162,14 +162,14 @@ class ExportForm:
 
         option_row = ttk.Frame(input_card.body, style="Card.TFrame")
         option_row.pack(fill="x", pady=(theme.gap(1), 0))
-        self.use_cache_var = tk.BooleanVar(value=self.settings.use_cache)
+        self.use_cache_var = tk.BooleanVar(master=self.root, value=self.settings.use_cache)
         cache_checkbox = ttk.Checkbutton(
             option_row,
             text="本地缓存（断点续传）",
             variable=self.use_cache_var,
             style="Card.TCheckbutton",
         )
-        self.notify_var = tk.BooleanVar(value=self.settings.notify)
+        self.notify_var = tk.BooleanVar(master=self.root, value=self.settings.notify)
         notify_checkbox = ttk.Checkbutton(
             option_row,
             text="监控通知",
@@ -178,7 +178,7 @@ class ExportForm:
         )
         _pair_fields(cache_checkbox, notify_checkbox)
 
-        self._advanced_toggle_var = tk.StringVar()
+        self._advanced_toggle_var = tk.StringVar(master=self.root)
         self._advanced_toggle = ttk.Button(
             fields,
             textvariable=self._advanced_toggle_var,
@@ -191,7 +191,7 @@ class ExportForm:
         advanced.columnconfigure(1, weight=1)
 
         cookie_row = field(advanced, 0, "指定饼干")
-        self.hashes_var = tk.StringVar(value=self.settings.include_hashes)
+        self.hashes_var = tk.StringVar(master=self.root, value=self.settings.include_hashes)
         cookie_entry = ttk.Entry(cookie_row, textvariable=self.hashes_var, font=gui.SMALL_FONT, width=10)
         self.pick_cookie_button = ttk.Button(
             cookie_row,
@@ -204,13 +204,13 @@ class ExportForm:
         range_row = field(advanced, 1, "最多页数")
         page_group = ttk.Frame(range_row, style="Card.TFrame")
         until_group = ttk.Frame(range_row, style="Card.TFrame")
-        self.max_pages_var = tk.StringVar(value=str(self.settings.max_pages or ""))
+        self.max_pages_var = tk.StringVar(master=self.root, value=str(self.settings.max_pages or ""))
         ttk.Entry(page_group, textvariable=self.max_pages_var, font=gui.SMALL_FONT, width=5).pack(
             side="left", fill="x", expand=True, padx=(0, theme.gap(0.5))
         )
         ttk.Label(page_group, text=gui.MAX_PAGES_UNIT, style="Card.TLabel").pack(side="left")
         until_label = ttk.Label(until_group, text="截止串号" + gui.UNTIL_THREAD_ID_UNIT, style="Card.TLabel")
-        self.until_thread_var = tk.StringVar(value=self.settings.until_thread_id or "")
+        self.until_thread_var = tk.StringVar(master=self.root, value=self.settings.until_thread_id or "")
         until_entry = ttk.Entry(until_group, textvariable=self.until_thread_var, font=gui.SMALL_FONT, width=9)
         _pair_fields(until_label, until_entry, spacing=0.5)
         _pair_fields(page_group, until_group)
@@ -232,7 +232,7 @@ class ExportForm:
         folder_card.grid(row=1, column=0, sticky="ew", pady=(theme.gap(2), 0))
         SectionHeading(folder_card.body, "导出目录").pack(fill="x")
         self.output_var = tk.StringVar(
-            value=self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
+            master=self.root, value=self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
         )
         folder_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         folder_row.pack(fill="x", pady=(theme.gap(1.25), 0))
@@ -244,7 +244,8 @@ class ExportForm:
 
         cache_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         cache_row.pack(fill="x", pady=(theme.gap(1), 0))
-        self.cache_info_var = tk.StringVar(value=self.cache_info_var.get() if hasattr(self, "cache_info_var") else "")
+        cache_info = self.cache_info_var.get() if hasattr(self, "cache_info_var") else ""
+        self.cache_info_var = tk.StringVar(master=self.root, value=cache_info)
         # 按钮先 pack：右边那块位置先占住。这一行在窄窗口里放不下「整句缓存信息
         # + 两个按钮」，要是先放标签，它会吃掉整行，把两个按钮挤到卡片外面
         # （实际运行环境 940 宽时就是这样，「打开目录」「清空缓存」都看不见、点不到）。

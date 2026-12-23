@@ -43,7 +43,7 @@ class WatchDialog(tk.Toplevel):
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(2)))
         outer.pack(fill="both", expand=True)
 
-        self._heading = tk.StringVar()
+        self._heading = tk.StringVar(master=self)
         ttk.Label(outer, textvariable=self._heading, style="Section.TLabel").pack(
             anchor="w", pady=(0, theme.gap(2))
         )
@@ -118,9 +118,9 @@ class WatchDialog(tk.Toplevel):
         ttk.Label(schedule, text="检查间隔（秒）", style="Muted.TLabel").pack(
             side="left", padx=(0, theme.gap(1))
         )
-        self.interval_var = tk.StringVar(value=str(int(self.app.settings.watch_interval)))
+        self.interval_var = tk.StringVar(master=self, value=str(int(self.app.settings.watch_interval)))
         ttk.Entry(schedule, textvariable=self.interval_var, width=7, font=gui.BODY_FONT).pack(side="left")
-        self.verify_var = tk.BooleanVar(value=self.app.settings.verify_cached)
+        self.verify_var = tk.BooleanVar(master=self, value=self.app.settings.verify_cached)
         ttk.Checkbutton(
             schedule,
             text="校验旧楼层（每轮多一次请求）",
@@ -132,7 +132,7 @@ class WatchDialog(tk.Toplevel):
         actions.pack(fill="x")
         self.toggle_button = ttk.Button(actions, text="开始监控", command=self._toggle)
         self.toggle_button.pack(side="left")
-        self.status_var = tk.StringVar()
+        self.status_var = tk.StringVar(master=self)
         self.status_label = ttk.Label(actions, textvariable=self.status_var, style="Muted.TLabel")
         ttk.Button(
             actions, text="立即检查一次", style="Secondary.TButton", command=self._check_now
@@ -493,7 +493,7 @@ class WatchEditDialog(tk.Toplevel):
         )
 
         label(3, "最多页数")
-        self.pages_var = tk.StringVar(value=str(target.max_pages) if target.max_pages else "")
+        self.pages_var = tk.StringVar(master=self, value=str(target.max_pages) if target.max_pages else "")
         pages_row = ttk.Frame(form, style="Card.TFrame")
         pages_row.grid(row=3, column=1, sticky="ew")
         ttk.Entry(pages_row, textvariable=self.pages_var, width=8, font=gui.BODY_FONT).pack(side="left")

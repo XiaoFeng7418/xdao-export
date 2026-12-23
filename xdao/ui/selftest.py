@@ -88,7 +88,7 @@ class SelftestDialog(tk.Toplevel):
             [copy_button, close_button],
         )
 
-        self.status_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(master=self, value="")
         # 状态那行也会写长句子（「已复制到剪贴板，可以直接贴给别人看。」、
         # 试浏览器的进度），同样跟着窗口宽度换行。
         self.status_label = ttk.Label(
