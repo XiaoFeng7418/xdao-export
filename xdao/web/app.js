@@ -35,7 +35,7 @@ function icon(key) {
 }
 all("[data-icon]").forEach(item => item.prepend(icon(item.dataset.icon)));
 
-// Build in a detached document. The child has an opaque origin and no script or network permission.
+// 在独立文档中排版。预览框使用隔离源，禁止执行脚本和加载外部资源。
 const readerCSS = {{reader.css}};
 let reading = null;
 function showPreview(data) {
@@ -44,7 +44,7 @@ function showPreview(data) {
   $(".paper").dataset.empty = String(!data);
   frame.hidden = !data;
   const badge = $("#readerInfo");
-  badge.replaceChildren(icon("shield"), data ? "隔离预览 · 仅展示首页文字，版式以导出为准" : "隔离预览 · 仅加载文字");
+  badge.replaceChildren(icon("shield"), data ? "隔离预览 · 仅显示第一页文字，版式以导出文件为准" : "隔离预览 · 不加载图片或脚本");
   if (!data) { frame.removeAttribute("srcdoc"); return; }
   const doc = document.implementation.createHTMLDocument("");
   doc.documentElement.dataset.theme = palette();
@@ -66,7 +66,7 @@ function showPreview(data) {
   if (data.matched > data.posts.length) {
     append(doc.body, "p", `本页有 ${data.matched} 层符合条件，仅预览前 ${data.posts.length} 层。`);
   }
-  if (!data.posts.length) append(doc.body, "p", "本页没有符合筛选条件的楼层。");
+  if (!data.posts.length) append(doc.body, "p", "本页没有符合条件的楼层，请检查导出范围和作者筛选。");
   for (const post of data.posts) {
     const article = append(doc.body, "article");
     const head = append(article, "header");
@@ -166,6 +166,6 @@ window.addEventListener("pywebviewready", async () => {
     $("#theme").disabled = false;
     requestAnimationFrame(() => requestAnimationFrame(() => api.rendered()));
   } catch {
-    notify("无法连接桌面服务，请检查 WebView2。");
+    notify("工作区加载失败，请重启程序。");
   }
 }, {once:true});

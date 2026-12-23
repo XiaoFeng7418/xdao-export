@@ -17,7 +17,7 @@
       </g>
     </svg>
     <button id="home" title="导出工作区" data-icon="layers" aria-current="page">导出</button>
-    <button id="watch" title="串监控管理" data-icon="pulse">监控</button>
+    <button id="watch" title="管理监控列表" data-icon="pulse">监控</button>
     <div class="spacer"></div>
     <button id="theme" title="切换配色" data-icon="moon" disabled>深色</button>
     <button id="settings" title="全局设置" data-icon="settings">设置</button>
@@ -25,17 +25,17 @@
   <main>
     <header class="row">
       <h1>新建导出</h1>
-      <button id="account" class="quiet" data-icon="person" title="打开本机登录窗口" disabled>登录 X 岛</button>
+      <button id="account" class="quiet" data-icon="person" title="打开 X 岛登录窗口" disabled>登录 X 岛</button>
     </header>
     <form id="export" autocomplete="off">
       <div class="scroll form-body">
         <div>
           <label for="thread">串地址或串号</label>
           <div class="entry">
-            <textarea id="thread" rows="3" maxlength="131072" spellcheck="false" placeholder="粘贴 X 岛、B 岛链接或串号，每行一个"></textarea>
+            <textarea id="thread" rows="3" maxlength="131072" spellcheck="false" placeholder="每行一条，支持 X 岛串号和 X 岛、B 岛链接"></textarea>
             <div class="row">
               <button type="button" data-icon="import" class="quiet" id="import">导入清单</button>
-              <button type="button" data-icon="eye" class="quiet tint" id="preview" title="加载截止范围内第一串的首页">预览</button>
+              <button type="button" data-icon="eye" class="quiet tint" id="preview" title="预览截止范围内第一个串的第一页">预览</button>
             </div>
           </div>
         </div>
@@ -57,7 +57,7 @@
           <div class="stack">
             <div class="pair">
               <label>每串最多页数<input type="number" min="0" name="max_pages" value="0" placeholder="0 表示不限" title="0 表示不限"></label>
-              <label>截止串号（含它）<input name="until_thread_id" maxlength="2048" placeholder="跳过更大的串号"></label>
+              <label>截止串号<input name="until_thread_id" maxlength="2048" placeholder="含该串，跳过更大串号"></label>
             </div>
             <label>作者筛选<input name="include_hashes" maxlength="4096" placeholder="饼干用空格或逗号分隔，优先于导出范围"></label>
             <label>文件名模板<input name="filename_template" maxlength="255" placeholder="例如 {id} - {title}"></label>
@@ -88,10 +88,10 @@
     <section id="reader">
       <div class="paper" data-empty="true">
         {{island.svg}}
-        <div id="empty"><h2>在这里预览串内容</h2><p>输入串号后点「预览」，即可阅读第一页。</p></div>
-        <iframe title="隔离的正文预览" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
+        <div id="empty"><h2>预览第一页</h2><p>输入串号或链接，点「预览」。</p></div>
+        <iframe title="正文预览（隔离模式）" sandbox="" referrerpolicy="no-referrer" hidden></iframe>
       </div>
-      <small data-icon="shield" id="readerInfo">隔离预览 · 仅加载文字</small>
+      <small data-icon="shield" id="readerInfo">隔离预览 · 不加载图片或脚本</small>
     </section>
     <section id="activity" hidden>
       <div class="row"><select id="level" aria-label="日志级别"><option value="all">全部日志</option><option value="warn">提醒和错误</option><option value="error">仅错误</option></select>
@@ -124,7 +124,7 @@
             <label>超时（秒）<input name="timeout" type="number" min="1" step="any" required></label>
             <label>重试次数<input name="retries" type="number" min="0" required></label>
             <label>请求间隔（秒）<input name="throttle" type="number" min="0.001" step="any" required></label>
-            <label>同时抓取页数<input name="page_workers" type="number" min="1" max="6" required></label>
+            <label>同时读取页数<input name="page_workers" type="number" min="1" max="6" required></label>
           </div>
         </details>
         <details><summary data-icon="file">PDF 版式<span class="spacer"></span><i data-icon="down"></i></summary>
@@ -155,7 +155,7 @@
         <div class="pair">
           <label>检查间隔（秒）<input name="watch_interval" type="number" min="15" required value="300"></label>
           <label>通知间隔（秒）<input name="notify_interval" type="number" min="1" required value="900"></label>
-          <label><input name="verify_cached" type="checkbox">复查已缓存的页</label>
+          <label><input name="verify_cached" type="checkbox">复查已缓存页面</label>
           <label><input name="notify" type="checkbox">桌面通知</label>
         </div>
       </div>

@@ -1,10 +1,9 @@
-// Only a small set of named commands ever crosses the native boundary.
 async function request(action, data = {}) {
   const reply = await window.pywebview.api.desktop(action, data);
   if (reply.error) throw Error(reply.error);
   return reply.result;
 }
-const report = error => notify(error.message || "桌面操作未完成。");
+const report = error => notify(error.message || "操作未完成，请重试。");
 function bind(id, handler) {
   $("#" + id).onclick = async event => {
     event.preventDefault();
@@ -93,7 +92,7 @@ let revision = 0;
 function showAccount() {
   const label = prefs.temporary_login ? "本次登录" : prefs.signed_in ? "已配置登录" : "登录 X 岛";
   $("#account").replaceChildren(icon("person"),label);
-  $("#account").title = prefs.signed_in ? "重新登录 X 岛" : "打开本机登录窗口";
+  $("#account").title = prefs.signed_in ? "重新登录 X 岛" : "打开 X 岛登录窗口";
   $("#login").replaceChildren(icon("person"),prefs.signed_in ? "重新登录 X 岛" : "登录 X 岛");
 }
 async function login() {
@@ -108,9 +107,9 @@ async function login() {
     invalidate();
     if (!$("#relogin").hidden) {
       $("#relogin").hidden = true;
-      $("output").textContent += "。登录配置已更新，请核对选项，在同一窗口点「开始导出」重试。";
+      $("output").textContent += "。请核对选项，在同一窗口点「开始导出」重试。";
     }
-    notify(status.temporary_login ? "登录信息仅在本次工作区有效" : "登录信息已保存");
+    notify(status.temporary_login ? "本次登录仅在当前窗口有效" : "饼干已用明文保存在本机");
   } finally {
     disableControls(false);
     $("#theme").disabled = false;
@@ -154,7 +153,7 @@ async function start(kind) {
         $("[name=page_workers]").value = state.workers;
       }
       $("output").textContent = state.running && $("#cancel").disabled
-        ? "正在停止，请等待当前操作结束…" : state.message;
+        ? "正在停止…" : state.message;
       if (state.total) {
         $("progress").max = state.total;
         $("progress").value = state.done;

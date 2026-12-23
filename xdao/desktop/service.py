@@ -1,4 +1,4 @@
-"""Small, explicit command surface for the trusted desktop document."""
+"""处理桌面工作区的操作请求。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _clean(text, private) -> str:
 
 
 class Task:
-    """One task per window. Retain bounded logs and give the view incremental snapshots."""
+    """每个窗口一次只运行一个任务。保留最近 500 条日志，按序号增量读取。"""
 
     def __init__(self, kind: str, settings: AppSettings, client=None, *, saved_login=None):
         self.kind = kind
@@ -57,7 +57,7 @@ class Task:
 
 class Service:
     def __init__(self, settings: AppSettings, choose, open_folder=None, *, login=None):
-        # Remember the first-run default before any action creates the settings file.
+        # 首次启动时，须在配置文件创建前确定默认外观。
         self.settings = options.set_mode(settings, options.appearance(settings))
         self.directory = Path(settings.output_dir or Path.home() / 'Documents' / 'X岛备份')
         self.pinned = False
@@ -83,7 +83,7 @@ class Service:
                 scope = '筛选作者' if target.include_hashes else '只看 PO' if target.scope == 'po' else '全部楼层'
                 labels.append(f'{target.label} · {target.format_key.upper()} · {scope}')
             except (watch_list.WatchListError, ValueError, TypeError):
-                labels.append('无效的监控条目，请移除或在经典版检查')
+                labels.append('此条目无效，请移除或在经典版中检查')
         public = options.public_settings(self.settings)
         public.update(self._login_status())
         return dict(version=VERSION, settings=public,
@@ -100,8 +100,7 @@ class Service:
     def _open_login(self, data):
         if data or not self.login:
             raise ValueError('登录操作不可用。')
-        # A cancelled dialog must not mutate the active client. Never expose native
-        # exceptions to the bridge, even when they include a value we haven't seen.
+        # 登录用独立客户端，取消后仍可沿用原会话。异常可能包含新饼干，不能原样返回界面。
         try:
             candidate = replace(self.settings, userhash=None)
             client = tasks.make_client(candidate)
@@ -112,7 +111,7 @@ class Service:
             if not isinstance(value, str) or not value.strip() or not isinstance(remember, bool):
                 raise ValueError
         except Exception:
-            raise ValueError('无法完成登录，请重试或检查本机窗口环境。') from None
+            raise ValueError('登录未完成，请重新打开登录窗口。') from None
         if remember:
             try:
                 self._save(replace(self.settings, userhash=value))
@@ -172,13 +171,12 @@ class Service:
             if not targets:
                 raise ValueError('请先添加要监控的串。')
             settings = options.validated(settings, data.get('options'), options.WATCH)
-        # Keep temporary credentials out of every settings save, including future
-        # preference changes, task defaults and automatic worker-count adjustments.
+        # 临时饼干只传给当前任务，避免保存偏好或自动调整并发时写入配置文件。
         active = replace(settings, userhash=self._temporary_login) if self._temporary_login else settings
         task = Task(kind, active, self._client, saved_login=settings.userhash)
         if kind != 'preview':
             if not settings.save():
-                task.log('偏好未能保存，本次仍使用所选设置。', 'warn')
+                task.log('设置未能保存，本次仍然生效。', 'warn')
             self.settings = settings
         settings = active
         directory, pinned = self.directory, self.pinned
@@ -218,7 +216,7 @@ class Service:
                     if task.state.get('workers'):
                         self.settings.page_workers = task.state['workers']
                         if not self.settings.save():
-                            task.log('未能保存并发调整。', 'warn')
+                            task.log('未能保存调整后的「同时读取页数」。', 'warn')
                     if task.state.get('directory'):
                         self.directory = Path(task.state['directory'])
                     task.update(running=False)
@@ -238,7 +236,7 @@ class Service:
         if action == 'poll':
             after = data.get('after', 0)
             if not self.task or type(after) is not int or after < 0:
-                raise ValueError('没有可查询的任务。')
+                raise ValueError('当前没有任务。')
             return self.task.snapshot(after)
         if action == 'cancel':
             if self.busy:
@@ -278,7 +276,7 @@ class Service:
             return '\n'.join(options.parse_entries(text))
         if action == 'open':
             if not self.directory.is_dir():
-                raise ValueError('导出目录尚未创建。')
+                raise ValueError('导出目录不存在，请先导出或另选目录。')
             (self.open_folder or os.startfile)(str(self.directory.resolve()))
             return None
         if action == 'classic':
@@ -296,4 +294,4 @@ class Service:
         except (ValueError, ThreadListError, watch_list.WatchListError, pdf_opts.PdfOptionsError, OSError) as exc:
             return dict(error=_clean(exc, (self._temporary_login, self.settings.userhash, self.settings.proxy))[:512])
         except Exception:
-            return dict(error='桌面操作失败，请检查输入与本机环境。')
+            return dict(error='操作失败，请重试。')

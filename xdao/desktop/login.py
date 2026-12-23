@@ -1,4 +1,4 @@
-"""Run the existing native sign-in dialog on the Windows host's UI thread."""
+"""在 Windows 界面线程打开原生登录窗口。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def _show_dialog(client, settings, palette):
         gui.apply_theme(root, theme.palette(palette))
         gui.refresh_colors()
         dialog = gui.LoginDialog(root, client, settings)
-        # The normal dialog follows its Tk owner. Here that owner stays hidden.
+        # Tk 主窗口始终隐藏，登录窗口须单独显示。
         dialog.transient('')
         dialog.update_idletasks()
         dialog.deiconify()
@@ -32,7 +32,7 @@ def _show_dialog(client, settings, palette):
 
 
 def open_login(owner, client, settings, palette):
-    """Keep Tk creation, its nested event loop and cleanup on the same UI thread."""
+    """Tk 窗口的创建、事件循环和清理须在同一线程完成。"""
     from System import Action
 
     result = None
@@ -44,11 +44,10 @@ def open_login(owner, client, settings, palette):
         try:
             result = _show_dialog(client, settings, palette)
         except Exception:
-            # Do not carry a traceback containing Tk widgets onto the bridge thread.
+            # 异常回溯可能引用 Tk 控件，不能传给桥接线程。
             failed = True
         finally:
-            # Release Tk widget cycles on their owning thread, before the next
-            # export or bridge worker can trigger collection.
+            # 在界面线程回收循环引用的 Tk 控件，避免其他线程触发清理。
             try:
                 gc.collect()
             finally:

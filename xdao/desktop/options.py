@@ -1,4 +1,4 @@
-"""Validated settings and explicit public fields shared by the desktop forms."""
+"""桌面表单可读写的设置项及校验规则。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,11 @@ LIMITS = {
     'max_pages': (0, 1000000), 'timeout': (1, 3600), 'retries': (0, 100), 'throttle': (0.001, 3600),
     'watch_interval': (15, 365 * 24 * 60 * 60), 'notify_interval': (1, 365 * 24 * 60 * 60),
 }
+FIELD_LABELS = {
+    'export_font_size': '正文字号（px）', 'page_workers': '同时读取页数', 'max_pages': '每串最多页数',
+    'timeout': '超时（秒）', 'retries': '重试次数', 'throttle': '请求间隔（秒）',
+    'watch_interval': '检查间隔（秒）', 'notify_interval': '通知间隔（秒）',
+}
 CHOICES = {'format_key': tuple(EXPORTERS), 'scope': ('all', 'po'), 'image_mode': ('embed', 'url', 'drop', 'folder')}
 MAX_INPUT = 131072
 
@@ -33,7 +38,7 @@ def parse_entries(text: str) -> list[str]:
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if line and not line.startswith(('#', '//')) and not identify(line):
-            raise ValueError(f'第 {number} 行无法识别，请检查串号或网址。')
+            raise ValueError(f'无法识别第 {number} 行的串号或链接。')
     try:
         entries = parse_thread_list(text)
     except ThreadListError as exc:
@@ -73,9 +78,9 @@ def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppS
         if key in LIMITS:
             low, high = LIMITS[key]
             if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
-                raise ValueError(f'{key} 应在 {low} 到 {high} 之间。')
+                raise ValueError(f'「{FIELD_LABELS[key]}」应在 {low} 到 {high} 之间。')
             if key in ('export_font_size', 'page_workers', 'max_pages', 'retries') and not isinstance(value, int):
-                raise ValueError(f'{key} 必须是整数。')
+                raise ValueError(f'「{FIELD_LABELS[key]}」必须是整数。')
         elif isinstance(getattr(current, key), bool):
             if not isinstance(value, bool):
                 raise ValueError('开关值无效。')
@@ -91,7 +96,7 @@ def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppS
         if settings.until_thread_id and not parse_thread_id(settings.until_thread_id):
             raise ValueError('截止串号无效。')
         if settings.image_mode == 'folder' and settings.format_key not in ('html', 'markdown'):
-            raise ValueError('仅 HTML 或 Markdown 能将图片保存到同名目录。')
+            raise ValueError('只有 HTML 和 Markdown 支持将图片保存到同名目录。')
     if fields == PREFERENCES:
         pdf_opts.require_valid_pdf_options(settings.pdf_paper, settings.pdf_orientation, settings.pdf_margin,
                                            settings.pdf_margin_mm, settings.pdf_scale, settings.pdf_page_ranges)

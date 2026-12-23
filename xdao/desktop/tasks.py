@@ -1,4 +1,4 @@
-"""Desktop task orchestration. All network and export operations run off the UI thread."""
+"""在后台线程中执行预览、导出和监控。"""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def make_client(settings: AppSettings) -> XdaoClient:
 
 
 def _task_client(settings: AppSettings, client: XdaoClient | None) -> XdaoClient:
-    """Keep the native login client for this window, including after preference changes."""
+    """设置变更后，沿用当前窗口登录时的客户端。"""
     if client is None:
         return make_client(settings)
     client.apply_config(settings)
@@ -37,7 +37,7 @@ def _task_client(settings: AppSettings, client: XdaoClient | None) -> XdaoClient
 
 
 def preview(settings: AppSettings, entry: str, *, client: XdaoClient | None = None) -> dict:
-    """Read page one only. Never request attachments or return HTML or image URLs."""
+    """预览只读第一页，不下载附件，也不向界面传递 HTML 或图片地址。"""
     ref = resolve_thread_ref(entry)
     if not ref:
         raise ValueError("无法识别串号。")
@@ -87,7 +87,7 @@ def in_range(settings: AppSettings, entries: list[str], task) -> list[str]:
 
 
 def _page_warning(last: int, missing: list[int] | None, limit: int) -> str:
-    """Use the retained range, never the selected cap, to describe a failed page."""
+    """缺页时按实际保存的页码提示，设置的页数上限可能更大。"""
     from ..cache import SAFETY_MAX_PAGES
 
     if missing:
@@ -108,7 +108,7 @@ def _page_warning(last: int, missing: list[int] | None, limit: int) -> str:
 def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
     entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
-        task.log("未登录，X 岛长串可能只能读取前 100 页。若后续页重复，请在应用内登录后重试。", "warn")
+        task.log("未登录时，X 岛长串可能只能读取前 100 页。如遇重复页面，请在程序内登录后重试。", "warn")
     output, cache = destinations(settings, output, pinned, task)
     client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
@@ -123,7 +123,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     )
     merge = settings.merge_export and getattr(exporter, "supports_merge", False)
     if settings.merge_export and not merge:
-        task.log("此格式不支持合并，将按每串一份保存。", "warn")
+        task.log("此格式不支持合并，每个串将单独保存。", "warn")
     hashes = settings.parse_hashes()
     reports: list[ReportEntry] = []
     pending: list[ThreadData] = []
@@ -149,7 +149,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                                     has_failed_pages=bool(note))
                 task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
                 if limited:
-                    task.log(f"已按设置抓取前 {settings.max_pages} 页。")
+                    task.log(f"已按设置读取前 {settings.max_pages} 页。")
                 elif note:
                     if total == 1:
                         page_warning = _page_warning(meta.pages, missing, settings.max_pages)
@@ -172,7 +172,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     report.output = path.name
                     report.missing_images = take_missing_images(exporter)
                     if report.has_problem:
-                        task.log(f"已保存，不完整 · {path.name}", "warn")
+                        task.log(f"已保存不完整文件 · {path.name}", "warn")
                     else:
                         task.log(f"已保存 · {path.name}", "ok")
                 reports.append(report)
@@ -196,8 +196,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             else:
                 task.log(f"合并完成 · {path.name}", "ok")
     finally:
-        # Cancellation can bypass the final summary. Record only files actually
-        # written, before even the report writer gets a chance to fail.
+        # 取消任务或报告写入失败时仍要提示缺页和缺图，只统计已写入的文件。
         affected = [item for item in reports if item.output and item.has_problem]
         partial = sum(not item.merged_file for item in affected)
         merged_images = any(item.merged_file and item.missing_images for item in affected)
@@ -227,11 +226,11 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     label = "合并导出报告" if omitted else "缺页或缺图清单"
                     task.log(f"{label} · {report_path.name}", "warn")
             except OSError as exc:
-                task.log(f"报告写入失败，首个不完整的文件为 {affected[0].output} · {exc}", "warn")
+                task.log(f"报告写入失败，首个不完整文件：{affected[0].output} · {exc}", "warn")
     errors = len(failed)
     incomplete = bool(affected)
     if total == 1 and incomplete:
-        # 图片较多时早先的缺页说明可能已经移出活动日志。
+        # 下载图片时可能超出日志条数上限，结束时再次显示缺页提示。
         if reports[0].note:
             task.log(reports[0].note, "warn")
     elif total == 1 and limited and not (errors or reused):
@@ -257,7 +256,7 @@ def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) ->
                    font_size=settings.export_font_size, page_workers=settings.page_workers)
     notifier = Notifier(min_interval=settings.notify_interval) if settings.notify else None
     if notifier and not notifier.available():
-        task.log("此环境无法发送桌面通知，更新会写入日志。", "warn")
+        task.log("桌面通知不可用，请在任务日志中查看更新。", "warn")
     errors = 0
 
     def on_result(result):
