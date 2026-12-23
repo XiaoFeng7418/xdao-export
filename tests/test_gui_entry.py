@@ -3755,9 +3755,11 @@ def test_refresh_cache_info_counts_threads_and_images(tmp_path, monkeypatch) -> 
     (cache_dir / "threads").mkdir(parents=True)
     (cache_dir / "threads" / "50000001.json").write_text("{}", encoding="utf-8")
     (cache_dir / "threads" / "12345678.json").write_text("{}", encoding="utf-8")
-    (cache_dir / "images" / "sub").mkdir(parents=True)
-    (cache_dir / "images" / "sub" / "a.jpg").write_bytes(b"x" * 1024)
-    (cache_dir / "images" / "b.jpg").write_bytes(b"x" * 1024)
+    (cache_dir / "pages" / "12345678").mkdir(parents=True)
+    (cache_dir / "pages" / "12345678" / "1.json").write_bytes(b"x" * 1024 * 1024)
+    (cache_dir / "images" / "aa").mkdir(parents=True)
+    (cache_dir / "images" / "aa" / ("a" * 40 + ".jpg")).write_bytes(b"x" * 1024)
+    (cache_dir / "images" / "b.jpg").write_bytes(b"x" * 1024 * 1024)
 
     from types import SimpleNamespace
 
@@ -3772,7 +3774,7 @@ def test_refresh_cache_info_counts_threads_and_images(tmp_path, monkeypatch) -> 
     app.refresh_cache_info()
 
     text = info.get()
-    assert text.startswith("缓存：2 个串 · 2 张图片 · ")
+    assert text.startswith("缓存估算：2 个串 · 1 页 · 1 张图片 · 1.0 MB")
     assert str(cache_dir) in text
     assert "已自动切换目录" not in text
 
@@ -4352,29 +4354,21 @@ def test_update_button_text_survives_a_missing_or_dead_button(monkeypatch):
 
 
 def test_refresh_cache_info_survives_unreadable_files(tmp_path, monkeypatch):
-    """统计缓存大小时个别文件 stat 失败（被占用/权限）：跳过它，别让整行消失。"""
-    import pathlib as _pathlib
+    """某个缓存目录被占用时仍显示剩余的统计并注明有跳过。"""
+    import os
 
     cache_dir = tmp_path / "cache"
     (cache_dir / "threads").mkdir(parents=True)
     (cache_dir / "threads" / "50000001.json").write_text("{}", encoding="utf-8")
     (cache_dir / "images").mkdir()
-    (cache_dir / "images" / "a.jpg").write_bytes(b"x")
+    real_scandir = os.scandir
 
-    real_stat = _pathlib.Path.stat
-    seen: dict[str, int] = {}
-
-    def flaky(self, *args, **kwargs):
-        key = str(self)
-        seen[key] = seen.get(key, 0) + 1
-        # .json 只被显式 stat 一次（统计大小）→ 直接失败；
-        # .jpg 先被 is_file() 问一次（必须成功，否则连图片都数不出来），
-        # 第二次（统计大小）再失败 —— 正好走到两个 except OSError 分支。
-        if self.suffix == ".json" or (self.suffix == ".jpg" and seen[key] > 1):
+    def flaky(path):
+        if path == cache_dir / "images":
             raise OSError("读不了")
-        return real_stat(self, *args, **kwargs)
+        return real_scandir(path)
 
-    monkeypatch.setattr(_pathlib.Path, "stat", flaky)
+    monkeypatch.setattr(os, "scandir", flaky)
     info = _Var()
     app = _bare_app(
         cache_info_var=info,
@@ -4385,7 +4379,8 @@ def test_refresh_cache_info_survives_unreadable_files(tmp_path, monkeypatch):
 
     app.refresh_cache_info()
 
-    assert info.get().startswith("缓存：1 个串 · 1 张图片 · 0.0 MB")
+    assert info.get().startswith("缓存估算：1 个串 · 0 页 · 0 张图片 · 0.0 MB")
+    assert "部分路径已跳过" in info.get()
 
 
 def test_refresh_cache_info_explains_a_fallback_directory(tmp_path, monkeypatch):

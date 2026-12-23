@@ -1291,6 +1291,7 @@ class App(
 
         self._export_queue: queue.Queue = queue.Queue()
         self._exporting = False
+        self._clearing_cache = False
         #: 关窗已经开始了吗（v0.17.3，见 on_close）：防止连点两下 × 重复收尾。
         self._closing = False
         # 主窗口关闭前依次取消仍在运行的登录窗口。
@@ -1518,10 +1519,15 @@ class App(
 
     # 导出与监控共享缓存和文件名。必须等后台任务结束后才能启动下一项任务。
     def is_busy(self) -> bool:
-        """检查导出、监控和停止中的监控任务。"""
-        return self._exporting or self._watching or getattr(self, "_watch_stopping", False)
+        """导出、监控和缓存清理互斥，监控完全退出后再放行。"""
+        return (
+            self._exporting or self._watching or getattr(self, "_watch_stopping", False)
+            or getattr(self, "_clearing_cache", False)
+        )
 
     def _busy_reason(self) -> str:
+        if getattr(self, "_clearing_cache", False):
+            return "清理缓存"
         return "导出" if self._exporting else "监控"
 
     def _refuse_when_busy(self, doing: str) -> bool:
@@ -1531,8 +1537,7 @@ class App(
         what = self._busy_reason()
         messagebox.showinfo(
             "任务进行中",
-            f"正在{what}，请先停止当前任务，再{doing}。\n"
-            "导出和监控会写入同一份缓存和导出目录，无法同时运行。",
+            f"正在{what}，请等任务结束后再{doing}，以免同时读写缓存。",
         )
         return True
 

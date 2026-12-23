@@ -20,6 +20,7 @@ from tkinter import ttk
 import pytest
 
 from xdao import gui, theme
+from xdao.cache import ThreadCache
 from xdao.settings import AppSettings
 
 from tests import make_post
@@ -1566,7 +1567,7 @@ def test_clear_cache_says_there_is_nothing_to_clear(
     monkeypatch.setattr(
         gui.messagebox, "showinfo", lambda title, body, **kw: said.append((title, body))
     )
-    monkeypatch.setattr(app, "current_cache_dir", lambda: tmp_path / "missing")
+    app.settings.cache_dir = str(tmp_path / "missing")
 
     app.clear_cache()
 
@@ -1579,7 +1580,9 @@ def test_clear_cache_does_nothing_when_the_user_says_no(
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     (cache_dir / "keep.txt").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
+    app.settings.cache_dir = str(cache_dir)
+    cache = ThreadCache(cache_dir, 123)
+    cache.save()
     prompts = []
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, text: prompts.append(text) or False)
     refreshed: list[int] = []
@@ -1587,35 +1590,106 @@ def test_clear_cache_does_nothing_when_the_user_says_no(
 
     app.clear_cache()
 
-    assert "目录及其中的所有文件" in prompts[0]
+    assert "可识别的串信息、分页" in prompts[0]
+    assert "保留导出文件、监控记录" in prompts[0]
     assert str(cache_dir) in prompts[0]
     assert "重新下载" in prompts[0]
     assert (cache_dir / "keep.txt").exists()
+    assert cache.path.exists()
     assert refreshed == []
 
 
-def test_clear_cache_removes_the_directory_and_logs_it(
+def _wait_cache_cleanup(app: gui.App) -> None:
+    deadline = time.monotonic() + 5
+    while app.is_busy() and time.monotonic() < deadline:
+        app.root.update()
+        time.sleep(0.01)
+    assert not app.is_busy()
+
+
+@pytest.mark.parametrize("flag", ["_exporting", "_watching", "_watch_stopping", "_clearing_cache"])
+def test_clear_cache_is_refused_while_busy(app, monkeypatch, flag):
+    notices = []
+    monkeypatch.setattr(app, flag, True)
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: notices.append(title))
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a: pytest.fail("任务中不应再弹确认"))
+    app.clear_cache()
+    assert notices == ["任务进行中"]
+
+
+def test_clear_cache_rechecks_busy_after_confirmation(app, artifacts_dir, monkeypatch):
+    app.settings.cache_dir = str(artifacts_dir)
+    cache = ThreadCache(artifacts_dir, 123)
+    cache.save()
+    notices = []
+
+    def confirm(*args):
+        monkeypatch.setattr(app, "_watching", True)
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", confirm)
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: notices.append(title))
+    app.clear_cache()
+    assert notices == ["任务进行中"]
+    assert not app._clearing_cache and cache.path.exists()
+
+
+def test_clear_cache_uses_only_the_displayed_fallback(app, artifacts_dir, monkeypatch):
+    original = ThreadCache(artifacts_dir / "original", 123)
+    fallback = ThreadCache(artifacts_dir / "fallback", 123)
+    original.save()
+    fallback.save()
+    app.settings.cache_dir = str(original.cache_dir)
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: (fallback.cache_dir, "写入失败"))
+    app.refresh_cache_info()
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: (original.cache_dir, ""))
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, body: str(fallback.cache_dir) in body)
+    app.clear_cache()
+    _wait_cache_cleanup(app)
+    assert original.path.exists() and not fallback.path.exists()
+    assert "0 个串" in app.cache_info_var.get() and str(fallback.cache_dir) in app.cache_info_var.get()
+
+
+def test_clear_cache_preserves_the_directory_and_logs_removed_count(
     app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache_dir = tmp_path / "cache"
     (cache_dir / "images").mkdir(parents=True)
     (cache_dir / "images" / "a.bin").write_bytes(b"x")
-    monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
-    monkeypatch.setattr(app, "refresh_cache_info", lambda: None)
+    cache = ThreadCache(cache_dir, 123)
+    cache.save()
+    app.settings.cache_dir = str(cache_dir)
+    app.refresh_cache_info()
+    assert "1 个串" in app.cache_info_var.get()
+    prompts = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, body: not prompts.append(body))
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("清理时不能重新探测目录"))
 
     app.clear_cache()
+    assert app.is_busy() and "清理缓存" in app._busy_reason()
+    refusals = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: refusals.append(body))
+    app.start()
+    app.check_watch_once()
+    assert len(refusals) == 2 and all("正在清理缓存" in body for body in refusals)
+    _wait_cache_cleanup(app)
 
-    assert not cache_dir.exists()
-    assert "缓存已清空" in app.log_text.get("1.0", "end-1c")
+    assert "监控记录" in prompts[0] and str(cache_dir) in prompts[0]
+    assert (cache_dir / "images" / "a.bin").read_bytes() == b"x"
+    assert not cache.path.exists()
+    assert "已清理 1 个缓存文件" in app.log_text.get("1.0", "end-1c")
+    assert "0 个串" in app.cache_info_var.get()
 
 
 def test_clear_cache_reports_a_failure_instead_of_pretending(
     app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache_dir = tmp_path / "cache"
-    cache_dir.mkdir()
-    monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
+    app.settings.cache_dir = str(cache_dir)
+    blocked = ThreadCache(cache_dir, 123)
+    blocked.save()
+    other = ThreadCache(cache_dir, 456)
+    other.save()
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
     monkeypatch.setattr(app, "refresh_cache_info", lambda: None)
     shown: list[tuple[str, str]] = []
@@ -1623,14 +1697,20 @@ def test_clear_cache_reports_a_failure_instead_of_pretending(
         gui.messagebox, "showerror", lambda title, body, **kw: shown.append((title, body))
     )
 
-    def boom(path: object) -> None:
-        raise OSError("文件被占用")
+    unlink = Path.unlink
 
-    monkeypatch.setattr("shutil.rmtree", boom)
+    def boom(path: Path, *args, **kwargs) -> None:
+        if path == blocked.path:
+            raise OSError("文件被占用")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", boom)
 
     app.clear_cache()
+    _wait_cache_cleanup(app)
 
-    assert shown == [("清空失败", "文件被占用")]
+    assert blocked.path.exists() and not other.path.exists()
+    assert shown == [("未能完成清理", "已清理 1 个缓存文件。\n文件被占用")]
 
 
 class _FakeCheck:

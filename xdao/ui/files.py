@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox
 
 from ..cache import parse_thread_id
 from ..client import XdaoError
+from .cache_files import CacheReport, check_cache_dir, clear_download_cache, estimate_cache
 
 
 class FileActions:
@@ -80,51 +81,93 @@ class FileActions:
         from .. import gui
 
         requested = self.settings.resolved_cache_dir(self.output_var.get().strip())
+        try:
+            check_cache_dir(requested)
+        except OSError as exc:
+            self._cache_location = None
+            self.cache_info_var.set(f"无法统计缓存：{exc}")
+            return
         cache_dir, note = gui.resolve_cache_dir(requested)
-        threads = 0
-        size = 0
-        threads_dir = cache_dir / "threads"
-        if threads_dir.exists():
-            for path in threads_dir.glob("*.json"):
-                threads += 1
-                try:
-                    size += path.stat().st_size
-                except OSError:
-                    pass
-        images_dir = cache_dir / "images"
-        images = 0
-        if images_dir.exists():
-            for path in images_dir.rglob("*"):
-                if path.is_file():
-                    images += 1
-                    try:
-                        size += path.stat().st_size
-                    except OSError:
-                        pass
-        text = f"缓存：{threads} 个串 · {images} 张图片 · {size / 1024 / 1024:.1f} MB · {cache_dir}"
+        self._cache_location = (requested, cache_dir, note)
+        self._show_cache_info(requested, cache_dir, note)
+
+    def _show_cache_info(self, requested: Path, cache_dir: Path, note: str) -> None:
+        report = estimate_cache(cache_dir)
+        text = (
+            f"缓存估算：{report.threads} 个串 · {report.pages} 页 · {report.images} 张图片 · "
+            f"{report.size / 1024 / 1024:.1f} MB · {cache_dir}"
+        )
+        if report.error or report.skipped:
+            text += "（部分路径已跳过）"
         if note:
             text += f"（原目录 {requested} 不可写，已自动切换目录）"
         self.cache_info_var.set(text)
 
     def clear_cache(self) -> None:
-        cache_dir = self.current_cache_dir()
-        if not cache_dir.exists():
-            messagebox.showinfo("提示", "当前没有缓存。")
+        from .. import gui
+
+        if self._refuse_when_busy("清空缓存"):
             return
+        # 只清理界面展示的位置。再次探测可写性可能创建目录或悄悄切换到别处。
+        requested = self.settings.resolved_cache_dir(self.output_var.get().strip())
+        location = getattr(self, "_cache_location", None)
+        if not location or location[0] != requested:
+            location = (requested, requested, "")
+        _, cache_dir, _ = location
+        try:
+            if not check_cache_dir(cache_dir):
+                messagebox.showinfo("提示", "当前没有缓存。")
+                return
+        except OSError as exc:
+            messagebox.showerror("无法清空缓存", str(exc))
+            return
+        if location != getattr(self, "_cache_location", None):
+            self._cache_location = location
+            self._show_cache_info(*location)
         if not messagebox.askyesno(
             "清空缓存",
-            f"将删除以下目录及其中的所有文件：\n{cache_dir}\n\n"
-            "下次导出时需要重新下载缓存内容。确定清空吗？",
-        ):
+            f"将清理以下目录中可识别的串信息、分页和这些页面引用的图片：\n{cache_dir}\n\n"
+            "保留导出文件、监控记录和其他文件。无法确认来源的缓存也会保留。\n"
+            "下次导出或监控检查时可能需要重新下载。确定继续吗？",
+        ) or self._refuse_when_busy("清空缓存"):
             return
-        import shutil
 
+        results = queue.SimpleQueue()
+        cdn_path = self.client.cdn_path
+
+        def work() -> None:
+            try:
+                results.put(clear_download_cache(cache_dir, cdn_path))
+            except Exception as exc:
+                results.put(CacheReport(error=str(exc)))
+
+        def poll() -> None:
+            try:
+                report = results.get_nowait()
+            except queue.Empty:
+                self.root.after(80, poll)
+                return
+            self._clearing_cache = False
+            if location == getattr(self, "_cache_location", None):
+                self._show_cache_info(*location)
+            message = f"已清理 {report.removed} 个缓存文件。"
+            if report.skipped:
+                message += f"已保留 {report.skipped} 项链接或无法确认来源的文件。"
+            self.log(f"{message}目录：{cache_dir}")
+            if report.error:
+                messagebox.showerror("未能完成清理", f"{message}\n{report.error}")
+            elif report.skipped or not report.removed:
+                messagebox.showinfo("清理结果", message)
+
+        self._clearing_cache = True
+        self.log(f"正在核对并清理缓存：{cache_dir}")
         try:
-            shutil.rmtree(cache_dir)
-            self.log(f"缓存已清空：{cache_dir}")
-        except OSError as exc:
-            messagebox.showerror("清空失败", str(exc))
-        self.refresh_cache_info()
+            gui.threading.Thread(target=work, daemon=True).start()
+        except RuntimeError as exc:
+            self._clearing_cache = False
+            messagebox.showerror("无法清空缓存", str(exc))
+            return
+        self.root.after(80, poll)
 
     # ---------- 饼干挑选 ----------
 

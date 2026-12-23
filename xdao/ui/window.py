@@ -135,7 +135,7 @@ class WindowView:
         if self.is_busy():
             messagebox.showinfo(
                 "任务进行中",
-                "请在导出或监控结束后更改配色。",
+                f"请在{self._busy_reason()}结束后更改配色。",
             )
             self.sync_theme_selector()
             return
@@ -217,7 +217,7 @@ class WindowView:
         if self.is_busy():
             messagebox.showinfo(
                 "任务进行中",
-                "请在导出或监控结束后更改字号。",
+                f"请在{self._busy_reason()}结束后更改字号。",
             )
             self.sync_font_selector()
             return
