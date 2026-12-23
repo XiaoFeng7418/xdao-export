@@ -4664,3 +4664,24 @@ def test_a_rate_limited_export_remembers_the_serial_fallback(artifacts_dir, monk
     # 开跑前会先存一次（里面还是 4），退回之后又存一次 —— 最后一次才是结果。
     assert persisted[-1] == 2
     assert any("并行抓页已退回 2 路" in line for line in app.logs)
+
+
+def test_gui_batch_collision_with_same_title(artifacts_dir, monkeypatch):
+    class Fetcher:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch(self, entry, **kwargs):
+            return SimpleNamespace(
+                meta=SimpleNamespace(thread_id=int(entry), title="同名", po_hash="PO"),
+                posts=[], reason="测试", retry_note="", cache_warning="",
+            )
+
+    monkeypatch.setattr(gui, "CachedThreadFetcher", Fetcher)
+    monkeypatch.setattr(gui.threading, "Thread", _SyncThread)
+    settings = AppSettings(_path=artifacts_dir / "config.json")
+    settings.userhash = "TESTHASH"
+    app = _FakeApp(settings, artifacts_dir / "out")
+    app.current_format = lambda: "txt"
+    gui.App.start(app, ["50000001", "7001002"])
+    assert {p.stem for p in app._output.glob("*.txt")} == {"同名", "No.7001002 同名"}, _drain(app)

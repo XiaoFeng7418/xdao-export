@@ -648,12 +648,11 @@ class HtmlBuilder(Exporter):
     ) -> Path:
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        existing = self.existing_output(thread, output_dir)
-        if existing is not None:
-            return self.reuse_existing(existing)
+        path = self._save_path(thread, output_dir)
+        if self._should_skip(path):
+            return self.reuse_existing(path)
         if self.save_message:
             self._notify(self.save_message)
-        path = self.target_path(thread, output_dir)
         self.prepare_output(path)
         try:
             return self.write_document(thread, scope, include_hashes, path)

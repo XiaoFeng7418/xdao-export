@@ -357,3 +357,33 @@ def test_bad_preferences_cannot_replace_an_existing_file(desktop):
     old._path = Path(old.output_dir)
     assert 'error' in desktop.command('theme', {'mode': 'dark'})
     assert desktop.settings is old and old.theme_name == 'light'
+
+
+@pytest.mark.parametrize(('fmt', 'extension'), [('html', 'html'), ('txt', 'txt'), ('markdown', 'md'), ('epub', 'epub')])
+@pytest.mark.parametrize('skip', [False, True])
+def test_batch_collision_keeps_both_documents(desktop, monkeypatch, fmt, extension, skip):
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    result(desktop, 'export', text='1000\n1001', options={
+        'format_key': fmt, 'filename_template': '同名', 'image_mode': 'drop', 'skip_existing': skip,
+    })
+    state = join(desktop)
+    assert state['done'] == state['total'] == 2, state
+    docs = list(desktop.directory.glob('*.' + extension))
+    assert len(docs) == 2 and all(p.stat().st_size for p in docs)
+    assert {p.stem for p in docs} == {'同名', 'No.1001 同名'}
+
+
+def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):
+    def partial(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        if entry == '1001':
+            item.retry_note = '达到页数上限'
+        return item
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'html', 'filename_template': '同名'})
+    state = join(desktop)
+    assert '不完整' in state['message'], state
+    report, = desktop.directory.glob('导出报告-*.txt')
+    assert 'No.1001 同名.html' in report.read_text(encoding='utf-8')
+    assert any('No.1001 同名.html' in event[3] for event in state['events'])

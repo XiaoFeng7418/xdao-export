@@ -2,6 +2,11 @@
 
 [简体中文](README.md) · [English](README.en.md) · [下载已发布版本](https://github.com/XiaoFeng7418/xdao-export/releases)
 
+## [v0.25.11](docs/releases/RELEASE_NOTES_v0.25.11.md) · 修复批量导出同名串时的覆盖和误跳过
+
+- 同一批逐串导出时，重名文件加串号区分；图片目录、PDF 转存和缺页报告使用对应名称。
+- 续跑按最终文件名检查已有成品。需补导旧版遗漏的同名串时，建议重新导出到空目录。
+
 ## [v0.25.10](docs/releases/RELEASE_NOTES_v0.25.10.md) · 修复监控重复导出，补回丢失的成品并保留同名文件
 
 - 按监控规则核对已导出的楼层、排版与主文件，避免重复写入或遗漏编辑；发生同名冲突时另存。

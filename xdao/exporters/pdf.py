@@ -627,11 +627,10 @@ class PdfBuilder(Exporter):
         # PDF 与 HTML 一样，先确认目录可写，别等渲染完才失败。
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        existing = self.existing_output(thread, output_dir)
-        if existing is not None:
-            return self.reuse_existing(existing)
+        path = self._save_path(thread, output_dir)
+        if self._should_skip(path):
+            return self.reuse_existing(path)
         self._notify(self.save_message)
-        path = self.target_path(thread, output_dir)
         return self._save_pdf(
             path, lambda target: self._html.write_document(thread, scope, include_hashes, target)
         )

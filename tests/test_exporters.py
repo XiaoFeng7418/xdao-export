@@ -2125,3 +2125,99 @@ def test_pdf_build_streams_the_html_into_staging(tmp_path: Path) -> None:
     assert len(seen) == 1
     assert '<article class="post' in seen[0]
     assert path.read_bytes().startswith(b"%PDF")
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("a:b", "a?b"), ("日记", "日记. "), ("NOTE", "note"),
+    ("长" * 80 + "甲", "长" * 80 + "乙"), ("CON", "CON_"), ("é", "e\u0301"),
+])
+def test_batch_collision_after_sanitizing(first, second, tmp_path):
+    exporter = create_exporter("txt", FakeClient(), batch=True)
+    a, b = ThreadData(1, first, "", []), ThreadData(2, second, "", [])
+    # 只查询路径不会占用文件名。
+    assert exporter.target_path(b, tmp_path).stem == sanitize_filename(second)
+    one = exporter.save(a, output_dir=tmp_path)
+    before = one.read_bytes()
+    two = exporter.save(b, output_dir=tmp_path)
+    assert one.stem == sanitize_filename(first) and one.read_bytes() == before
+    assert two.stem.startswith("No.2 ") and len(two.stem) <= 80
+    assert exporter.save(b, output_dir=tmp_path) == two
+    assert exporter.save(b, output_dir=tmp_path / "other").stem == sanitize_filename(second)
+
+
+def test_batch_collision_cross_site_and_preoccupied_prefix(tmp_path):
+    exporter = create_exporter("txt", FakeClient(), batch=True, skip_existing=True)
+    threads = [ThreadData(1, "B.No.2 同名", "", []), ThreadData(2, "同名", "", []),
+               ThreadData(2, "同名", "", [], site="bog")]
+    paths = [exporter.save(t, output_dir=tmp_path) for t in threads]
+    assert len(set(paths)) == 3 and "B.No.2" in paths[-1].stem
+    assert not exporter.last_skipped
+    assert exporter.save(threads[-1], output_dir=tmp_path) == paths[-1]
+    assert exporter.last_skipped
+
+
+def test_batch_collision_reserves_name_even_when_write_fails(tmp_path, monkeypatch):
+    exporter = create_exporter("txt", FakeClient(), batch=True)
+    first, second = (ThreadData(i, "同名", "", []) for i in (1, 2))
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("disk full")
+
+        patch.setattr(exporter, "write_text", fail)
+        with pytest.raises(OSError, match="disk full"):
+            exporter.save(first, output_dir=tmp_path)
+    assert exporter.save(second, output_dir=tmp_path).stem == "No.2 同名"
+    assert exporter.save(first, output_dir=tmp_path).stem == "同名"
+
+
+@pytest.mark.parametrize("key", ["html", "markdown"])
+def test_batch_collision_folder_images_follow_their_document(key, tmp_path):
+    exporter = create_exporter(key, FakeClient(), batch=True, image_mode="folder")
+    first, second = sample_thread("同名"), sample_thread("同名")
+    second.thread_id = first.thread_id + 1
+    docs = [exporter.save(thread, output_dir=tmp_path) for thread in (first, second)]
+    assert docs[0] != docs[1]
+    for doc in docs:
+        images = _folder_images(doc)
+        assert len(images) == 2
+        assert all(p.parent == doc.with_suffix(".files") and p.read_bytes() == SAMPLE_JPEG for p in images)
+
+
+def test_batch_collision_pdf_fallback_uses_its_own_html(tmp_path, monkeypatch):
+    from xdao.exporters import PdfError
+
+    def fail(*args, **kwargs):
+        raise PdfError("offline")
+
+    exporter = create_exporter("pdf", FakeClient(), batch=True, skip_existing=True, fallback_html=True)
+    monkeypatch.setattr(exporter, "render_pdf", fail)
+    first, second = (ThreadData(i, "同名", "", []) for i in (1, 2))
+    original = exporter.save(first, output_dir=tmp_path)
+    original.write_bytes(b"keep")
+    assert exporter.save(second, output_dir=tmp_path).name == "No.2 同名.html"
+    assert not exporter.last_skipped and original.read_bytes() == b"keep"
+
+
+def test_batch_collision_protection_does_not_change_standalone_saves(tmp_path):
+    exporter = create_exporter("txt", FakeClient())
+    first, second = (ThreadData(i, "同名", "", []) for i in (1, 2))
+    assert exporter.save(first, output_dir=tmp_path) == exporter.save(second, output_dir=tmp_path)
+
+
+def test_batch_collision_checks_actual_pdf_before_rendering(tmp_path, monkeypatch):
+    exporter = create_exporter("pdf", FakeClient(), batch=True, skip_existing=True)
+    original = tmp_path / "同名.pdf"
+    original.write_bytes(b"%PDF-old")
+    rendered = []
+
+    def render(html, work_dir, output_pdf, **kwargs):
+        rendered.append(output_pdf)
+        output_pdf.write_bytes(b"%PDF-new")
+        return output_pdf
+
+    monkeypatch.setattr(exporter, "render_pdf", render)
+    first, second = (ThreadData(i, "同名", "", []) for i in (1, 2))
+    assert exporter.save(first, output_dir=tmp_path) == original and exporter.last_skipped
+    target = exporter.save(second, output_dir=tmp_path)
+    assert rendered == [target] and target.name == "No.2 同名.pdf"
+    assert original.read_bytes() == b"%PDF-old" and not exporter.last_skipped
