@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 from xdao.cache import CachedThread, ThreadMeta  # noqa: E402
 from xdao.client import Post  # noqa: E402
 from xdao.desktop import launcher, tasks  # noqa: E402
+from xdao.exporters import PdfBuilder, PdfError  # noqa: E402
 from xdao.settings import AppSettings  # noqa: E402
 
 SAMPLE = {
@@ -158,6 +159,27 @@ def exercise_relogin(window, attempts, exports) -> None:
     print("PASS: incomplete export, cancel login, sign in and retain options without automatic retry", flush=True)
 
 
+def exercise_export_warnings(window, output: Path) -> None:
+    """核对 PDF 回退、混合失败和正常重试时的状态栏与日志筛选。"""
+    run, read = window.run_js, window.evaluate_js
+    run('$("[value=pdf]").click(); $("#start").click()')
+    wait_for(window, '!$("#start").disabled && $("output").textContent.includes("改存 HTML 1 份")')
+    assert read('$("output").dataset.level === "warn"')
+    assert len(list(output.glob("*.html"))) == 1 and not list(output.glob("*.pdf"))
+    run('$("#level").value="warn"; $("#level").dispatchEvent(new Event("change"))')
+    assert read('all("#logs li").some(li => !li.hidden && li.textContent.includes("改存 HTML"))')
+    run('$("#level").value="all"; $("#level").dispatchEvent(new Event("change"))')
+    run('$("[value=txt]").click(); $("[name=skip_existing]").checked=true; '
+        '$("#thread").value="1000\\n1002"; $("#thread").dispatchEvent(new Event("input")); $("#start").click()')
+    wait_for(window, '!$("#start").disabled && $("output").textContent.includes("跳过已有成品 1 个串")')
+    assert read('$("output").dataset.level === "warn" && $("output").textContent.includes("失败 1 个")')
+    run('$("[name=skip_existing]").checked=false; $("#thread").value="1000"; '
+        '$("#thread").dispatchEvent(new Event("input")); $("#start").click()')
+    wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
+    assert read('!$("output").dataset.level')
+    print("PASS: PDF fallback, skipped output, partial failure and successful retry", flush=True)
+
+
 def exercise_controls(window, output: Path, watching: threading.Event, attempts, exports) -> None:
     run = window.run_js
     run('$("#save").click()')
@@ -169,6 +191,7 @@ def exercise_controls(window, output: Path, watching: threading.Event, attempts,
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
     assert len(list(output.glob("*.txt"))) == 1
     exercise_relogin(window, attempts, exports)
+    exercise_export_warnings(window, output)
     run('$("#watch").click(); $("#add").click()')
     wait_for(window, '!$("#loop").disabled && $("#targets").children.length === 1')
     run('$("[name=notify]").checked=false; $("#loop").click()')
@@ -230,6 +253,8 @@ def main() -> int:
     class SampleFetcher(tasks.CachedThreadFetcher):
         def fetch(self, entry, **kwargs):
             exports.append(entry)
+            if entry == "1002":
+                raise OSError("离线模拟单串读取失败")
             post = Post(int(entry), "Alpha", "", "", "离线导出样本", "", "", "", 0, is_po=True)
             if entry == "1001":
                 return CachedThread(ThreadMeta(1001, "测试", "Alpha", 2000, pages=100), [post],
@@ -282,6 +307,7 @@ def main() -> int:
     original_app = gui.App
     with tempfile.TemporaryDirectory() as appdata, patch.dict(os.environ, APPDATA=appdata), \
             patch.object(webview, "create_window", create_test_window), patch.object(gui, "App", classic_app), \
+            patch.object(PdfBuilder, "render_pdf", side_effect=PdfError("离线模拟 PDF 失败")), \
             patch.object(gui.LoginDialog, "_load_form", offline_dialog), \
             patch.object(tasks, "preview", preview), patch.object(tasks, "CachedThreadFetcher", SampleFetcher), \
             patch.object(tasks.watcher, "CachedThreadFetcher", WatchFetcher):
