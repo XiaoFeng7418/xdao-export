@@ -1,13 +1,8 @@
-"""浏览器登录库的测试（全部离线）。
+"""浏览器登录模块测试，默认离线运行。
 
-帧层用 ``socket.socketpair()`` 造一对假连接：一端由测试手工拼字节，另一端交给实现解析；
-反方向也做一遍（实现发出去的帧由测试手工拆开核对）。握手同样用假连接跑：
-假服务端回一个 101，就能把「余包不能丢」这条规则也钉住。
-
-不启动真浏览器、不联网。只有末尾那条集成用例例外：Chrome 或 Edge 可用且设置 ``XDAO_BROWSER_TEST=1`` 时才运行，默认跳过。
-
-产物目录用 ``artifacts_dir``（工作区内已提交的 ``.test-artifacts``），
-和仓库其它测试保持一致。
+使用 socket.socketpair() 模拟双向通信，独立构造和解析帧，检查握手后剩余数据的处理。
+测试产物由 artifacts_dir 隔离。仅在显式设置 XDAO_BROWSER_TEST=1 且 Chrome 或 Edge
+可用时，集成用例才启动浏览器。
 """
 
 from __future__ import annotations
@@ -36,10 +31,10 @@ import pytest
 from xdao import browser_login as bl
 from xdao import cdp as cdp
 
-# 抓一份**还没被下面 autouse fixture 换掉的**原实现，给「专测探测本身」的用例还原用。
+# 在自动夹具替换依赖前保存原实现，供探测逻辑的专项测试使用。
 _REAL_LIVE_BROWSER_DIRS = bl.live_browser_dirs
 
-# 测试自己写一遍握手魔术串，不引用实现里的常量：两边一起写错就测不出来了。
+# 握手常量独立定义，避免与实现共享相同的错误。
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -47,7 +42,7 @@ _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def _touch(root: Path, relative: str) -> Path:
-    """在假目录里造一个「浏览器可执行文件」（内容无所谓，只看它在不在）。"""
+    """在隔离目录创建占位文件，仅用于检查浏览器路径。"""
     path = root / Path(relative)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"MZ")
@@ -55,7 +50,7 @@ def _touch(root: Path, relative: str) -> Path:
 
 
 def _no_browsers_env(root: Path) -> dict[str, str]:
-    """一个「当前环境什么都没装」的环境：显式给空串，测试就不受实际安装环境影响。"""
+    """显式清空安装路径，避免测试依赖本机环境。"""
     return {
         "PROGRAMFILES": str(root / "nope"),
         "PROGRAMFILES(X86)": "",
@@ -74,7 +69,7 @@ def _socket_pair() -> Iterator[tuple[socket.socket, socket.socket]]:
 
 
 def _exact_reader(sock: socket.socket) -> Callable[[int], bytes]:
-    """把 socket 包成「读满 n 个字节」的函数，喂给实现里的帧解析。"""
+    """返回从套接字读取指定字节数的函数，供帧解析器调用。"""
 
     def read_exact(count: int) -> bytes:
         data = b""
@@ -94,7 +89,7 @@ def _manual_frame(
     opcode: int = 0x1,
     fin: bool = True,
 ) -> bytes:
-    """测试自己拼一个帧（服务端方向 mask 传空串）。"""
+    """独立构造测试帧。服务端发送的帧使用空掩码参数。"""
     header = bytearray([(0x80 if fin else 0x00) | opcode])
     length = len(payload)
     if length < 126:
@@ -114,7 +109,7 @@ def _manual_frame(
 
 
 def _manual_split(raw: bytes) -> tuple[bool, int, bytes, bytes]:
-    """测试自己拆一个帧，返回 (fin, opcode, mask, 明文载荷)。"""
+    """独立解析帧，返回结束标志、操作码、掩码和解码后的载荷。"""
     fin = bool(raw[0] & 0x80)
     opcode = raw[0] & 0x0F
     masked = bool(raw[1] & 0x80)
@@ -140,7 +135,7 @@ def _accept_key(key: str) -> str:
 
 
 def _switching_protocols(request: str, extra: bytes = b"", accept: str | None = None) -> bytes:
-    """按收到的请求头算一个 101 应答；``extra`` 追加在应答之后一起发出去。"""
+    """根据请求头构造 101 响应，附加数据与响应一同发送。"""
     key = _header_value(request, "sec-websocket-key")
     value = _accept_key(key) if accept is None else accept
     return (
@@ -154,10 +149,7 @@ def _switching_protocols(request: str, extra: bytes = b"", accept: str | None = 
 def _serve_handshake(
     server: socket.socket, respond: Callable[[str], bytes]
 ) -> list[str]:
-    """假服务端：读一个握手请求，把 ``respond(请求头)`` 的结果回过去。
-
-    返回收到的请求头列表（线程回填，调用方在读完之后再看）。
-    """
+    """模拟服务端处理一次握手。收到的请求头由后台线程写入，读取结束后再检查。"""
 
     def run() -> None:
         data = b""
@@ -221,7 +213,7 @@ def test_known_paths_skips_paths_that_are_not_files(artifacts_dir: Path) -> None
 
 
 def test_known_paths_treats_empty_env_value_as_absent(artifacts_dir: Path) -> None:
-    """显式空串表示「没有这个变量」，不许回落到真实环境。"""
+    """显式空串表示变量缺失，禁止回退到真实环境。"""
     env = {
         "PROGRAMFILES": "",
         "PROGRAMFILES(X86)": "",
@@ -263,7 +255,7 @@ def test_find_browser_uses_the_explicit_path(
 def test_find_browser_falls_back_when_the_explicit_path_is_missing(
     artifacts_dir: Path,
 ) -> None:
-    """用户填错路径不该让整条路走不下去，退回自动找。"""
+    """手动指定的路径无效时恢复自动查找。"""
     pf = artifacts_dir / "pf"
     edge = _touch(pf, r"Microsoft\Edge\Application\msedge.exe")
     env = _no_browsers_env(artifacts_dir)
@@ -276,8 +268,7 @@ def test_find_browser_falls_back_when_the_explicit_path_is_missing(
 @pytest.mark.parametrize(
     "path,expected",
     [
-        # 反斜杠在 Linux 上不是分隔符：只取「文件名」不能依赖宿主平台，
-        # 否则界面上会给用户显示一整段路径当浏览器名（Linux CI 上真红过一次）。
+        # 不同系统的路径分隔符不同，在 Linux 上也应正确提取 Windows 文件名。
         (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", "Edge"),
         (r"C:\Users\me\AppData\Local\Google\Chrome\Application\chrome.exe", "Chrome"),
         (r"C:\x\Chromium\Application\chrome.exe", "Chromium"),
@@ -298,15 +289,11 @@ def test_find_browser_returns_none_when_nothing_is_installed(
     assert bl.find_browser(env=_no_browsers_env(artifacts_dir)) is None
 
 
-# ------------------------------------------------- 默认浏览器优先（真实期望差）
+# ------------------------------------------------- 默认浏览器优先级
 
 
 class _FakeRegistry:
-    """够用的假 ``winreg``：只要 ``OpenKey`` / ``QueryValueEx`` 与两个 hive 常量。
-
-    使用替身的原因是：Windows 上不能为了测试去改用户的默认浏览器；Linux 上压根没有
-    ``winreg``，那段逻辑就会在 CI 上没人看着。两个地方都用它，测的是同一件事。
-    """
+    """模拟所需的 winreg 接口和注册表根键，避免依赖系统平台或更改用户默认浏览器。"""
 
     HKEY_CURRENT_USER = "HKCU"
     HKEY_LOCAL_MACHINE = "HKLM"
@@ -351,13 +338,13 @@ def _fake_registry(monkeypatch: pytest.MonkeyPatch, keys: dict) -> None:
             '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --single-argument %1',
             "Edge",
         ),
-        # 实际运行环境上 Chrome 的 ProgId 命令行就长这样
+        # 模拟 Chrome 注册表命令行。
         (
             '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --single-argument %1',
             "Chrome",
         ),
         (r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe", "Brave"),
-        # 认不出就别硬认：宁可回到固定顺序，也不要挑一个别的浏览器
+        # 无法识别时保留固定候选顺序。
         ('"C:\\Program Files\\Mozilla Firefox\\firefox.exe" -osint -url "%1"', ""),
         ("", ""),
     ],
@@ -390,7 +377,7 @@ def test_windows_default_exe_reads_the_user_choice_and_the_command(
 def test_windows_default_exe_ignores_a_broken_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """注册表里没有这个键（或读不动）时，当没有默认浏览器处理，不许抛出来。"""
+    """注册表项缺失或不可读时按未设置默认浏览器处理。"""
     _fake_registry(monkeypatch, {})
     assert bl._windows_default_exe() == ""
     assert bl._default_browser_label() == ""
@@ -413,7 +400,7 @@ def test_windows_default_exe_gives_up_when_the_prog_id_is_unknown(
 def test_find_browser_prefers_the_windows_default_browser(
     artifacts_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """用户把默认浏览器改成 Chrome，就不该先拿 Edge 去试（实际运行中量到的期望差）。"""
+    """系统默认浏览器为 Chrome 时优先尝试 Chrome。"""
     pf = artifacts_dir / "pf"
     edge = _touch(pf, r"Microsoft\Edge\Application\msedge.exe")
     chrome = _touch(pf, r"Google\Chrome\Application\chrome.exe")
@@ -435,7 +422,7 @@ def test_find_browser_prefers_the_windows_default_browser(
     chosen = bl.find_browser(env=env)
     assert chosen is not None
     assert (chosen.name, chosen.path) == ("Chrome", str(chrome))
-    # 认不出默认浏览器时，原来的固定顺序（Edge 先）要原样保留
+    # 未识别默认浏览器时保留 Edge 优先的顺序。
     _fake_registry(monkeypatch, {})
     assert [info.name for info in bl.ordered_browsers(env)] == ["Edge", "Chrome"]
     assert bl.find_browser(env=env).path == str(edge)  # type: ignore[union-attr]
@@ -444,18 +431,18 @@ def test_find_browser_prefers_the_windows_default_browser(
 def test_browser_candidates_puts_the_current_one_first_and_dedupes(
     artifacts_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """重试时要先试「此前那个」，再换别的；重复的不许试两遍。"""
+    """重试优先使用上次的浏览器，候选项去重。"""
     pf = artifacts_dir / "pf"
     edge = _touch(pf, r"Microsoft\Edge\Application\msedge.exe")
     chrome = _touch(pf, r"Google\Chrome\Application\chrome.exe")
     env = _no_browsers_env(artifacts_dir)
     env["PROGRAMFILES"] = str(pf)
-    # 认不出默认浏览器，才能断言「固定顺序 Edge 先」；否则本机默认浏览器一换，这条就跟着红
+    # 隔离本机默认浏览器配置，验证固定候选顺序。
     _fake_registry(monkeypatch, {})
     current = bl.BrowserInfo(name="Chrome", path=str(chrome))
     got = bl.browser_candidates(current, env=env)
     assert [info.path for info in got] == [str(chrome), str(edge)]
-    # 传一个不在候选表里的（用户手动指定的路径）也要排最前
+    # 手动路径即使不在候选表中也应排在首位。
     custom = _touch(artifacts_dir, r"Custom\msedge.exe")
     got = bl.browser_candidates(bl.BrowserInfo(name="Edge", path=str(custom)), env=env)
     assert [info.path for info in got] == [str(custom), str(edge), str(chrome)]
@@ -479,13 +466,12 @@ def test_build_args_has_the_required_flags() -> None:
     assert "--no-first-run" in args
     assert "--no-default-browser-check" in args
     assert f"--disable-features={bl._DISABLE_FEATURES}" in args
-    # v0.17.7：窗口必须是一次性的干净窗 —— 不许拿Windows 登录账号登进 Edge，
-    # 也不许同步云端数据（不然自动填充里会出现云端保存的密码）。
+    # 独立窗口应禁用 Edge 隐式登录和云同步，避免导入 Windows 账号及自动填充数据。
     assert "--disable-sync" in args
     assert "msImplicitSignin" in " ".join(args)
     assert "Translate" in " ".join(args)
     assert args[-1] == bl.LOGIN_URL
-    # 不留登录态的几项一个都不能出现。
+    # 不能使用会丢弃登录状态的参数。
     for forbidden in ("headless", "guest", "incognito"):
         assert not any(forbidden in arg for arg in args), forbidden
 
@@ -500,22 +486,18 @@ def test_build_args_adds_proxy_only_when_asked() -> None:
 
 
 def test_build_args_carries_the_frozen_launch_flags(monkeypatch: pytest.MonkeyPatch) -> None:
-    """打包版必须补 ``--no-sandbox``：不补的话浏览器在冻结进程里根本起不来。
-
-    这条守的是「接线」—— ``build_args`` 得真的去问 ``browser_flags``，
-    开关本身的值由 ``tests/test_browser_flags.py`` 守。
-    """
+    """验证打包环境下 build_args 会采用 browser_flags 提供的启动参数。开关取值由专门测试覆盖。"""
     info = bl.BrowserInfo(name="Edge", path=r"C:\somewhere\msedge.exe")
     monkeypatch.setattr(bl, "launch_flags", lambda: ["--no-sandbox"])
     args = bl.build_args(info, Path("p"))
     assert "--no-sandbox" in args
-    # 开关必须落在 URL 之前，否则会被浏览器当成网址而不是参数。
+    # 启动参数必须放在网址之前，以免被解释为网址。
     assert args.index("--no-sandbox") < args.index(bl.LOGIN_URL)
     assert args[-1] == bl.LOGIN_URL
 
 
 def test_build_args_stays_clean_when_flags_are_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    """源码运行（``python main.py``）不该多出任何开关，也不该多出空串。"""
+    """源码运行时不附加打包参数或空字符串。"""
     info = bl.BrowserInfo(name="Edge", path=r"C:\somewhere\msedge.exe")
     monkeypatch.setattr(bl, "launch_flags", lambda: [])
     args = bl.build_args(info, Path("p"))
@@ -570,7 +552,7 @@ def test_read_frame_parses_an_unmasked_server_frame() -> None:
 
 
 def test_read_frame_reassembles_a_frame_split_across_reads() -> None:
-    """真网络上一帧可能被拆成好几段到，读满再解析才不会错位。"""
+    """网络传输可能拆分帧，必须读满后再解析。"""
     payload = b"split-me"
     raw = _manual_frame(payload)
     source = iter(raw)
@@ -593,7 +575,7 @@ def test_read_frame_handles_every_length_form(size: int) -> None:
 
 @pytest.mark.parametrize("size", [0, 1, 125, 126, 65535, 65536, 70000])
 def test_build_frame_round_trips_through_a_hand_written_parser(size: int) -> None:
-    """反方向：实现发出去的帧，由测试自己拆。"""
+    """独立解析实现发出的帧。"""
     payload = bytes(index % 251 for index in range(size))
     fin, opcode, mask, body = _manual_split(bl.build_frame(payload, mask=b"\xaa\xbb\xcc\xdd"))
     assert fin is True
@@ -630,8 +612,7 @@ def test_accept_key_matches_the_rfc6455_example() -> None:
 
 def test_ws_handshake_sends_a_valid_request_and_keeps_leftover() -> None:
     with _socket_pair() as (client, server):
-        # 假服务端故意把第一帧和 101 应答拼在一起发：余包丢了这个测试就会卡住。
-        # 应答里的校验值必须按「收到的 key」算，因为客户端的 key 每次都是随机的。
+        # 首帧与 101 响应合并发送，验证剩余数据被保留。握手校验值需根据客户端随机请求生成。
         requests = _serve_handshake(
             server,
             lambda request: _switching_protocols(
@@ -660,7 +641,7 @@ def test_ws_handshake_rejects_a_non_switching_response() -> None:
 
 
 def test_ws_handshake_rejects_a_wrong_accept_key() -> None:
-    """应答里的校验值不对，说明对面不是 CDP，别继续说话。"""
+    """握手校验失败时必须终止连接。"""
     with _socket_pair() as (client, server):
         _serve_handshake(
             server,
@@ -688,7 +669,7 @@ def test_split_ws_url_rejects_a_non_websocket_address() -> None:
 def test_cdp_session_accepts_both_ws_and_http_addresses(
     monkeypatch: pytest.MonkeyPatch, given: str, expected_list_url: str
 ) -> None:
-    """界面层自己启动浏览器时会拼 ``http://127.0.0.1:<端口>/json/list``，这条路也要认。"""
+    """兼容界面传入的本地页面列表 HTTP 地址。"""
     seen: list[str] = []
 
     def fake_list(url: str, timeout: float = 5.0) -> object:
@@ -715,10 +696,7 @@ def test_cdp_session_reports_a_browser_without_page_targets(
 def test_page_ws_url_prefers_our_site_over_browser_dialogs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """实际运行中量到过：Edge 自带的 ``edge://sync-confirmation-dialog/`` 排在登录页前面。
-
-    连到那种页面上，读饼干脚本里的 fetch 属于别的源，会一律读空。
-    """
+    """浏览器内部页面可能先于登录页出现，连接时应优先选择站内页面，确保请求的同源上下文正确。"""
     monkeypatch.setattr(
         bl,
         "_http_json",
@@ -769,7 +747,7 @@ def test_page_ws_url_prefers_a_real_web_page_over_a_blank_tab(
 
 
 def test_page_ws_url_falls_back_to_a_blank_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    """只剩空标签时也要交出地址：导航那一步由 ensure_login_page 补上。"""
+    """仅有空白标签时仍返回地址，由 ensure_login_page 负责导航。"""
     monkeypatch.setattr(
         bl,
         "_http_json",
@@ -786,11 +764,7 @@ def test_page_ws_url_falls_back_to_a_blank_tab(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_resolve_page_url_waits_for_the_site_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    """端口刚写出来就连时，页面列表里可能还没有登录页（实际运行中见过 sync 对话框）。
-
-    挂到别的页面上，读饼干脚本里的 ``fetch`` 属于别的源，会一律读空 ——
-    所以 connect 要等站点页面开出来，而不是「第一个就算」。
-    """
+    """端口文件可能先于站内标签就绪，连接时应在限定时间内等待站内页面。"""
     dialog = {
         "type": "page",
         "url": "edge://sync-confirmation-dialog/",
@@ -817,7 +791,7 @@ def test_resolve_page_url_waits_for_the_site_page(monkeypatch: pytest.MonkeyPatc
 def test_resolve_page_url_gives_up_and_uses_what_is_there(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """等到预算用完也要交出一个能用的连接：界面层靠它去读，读不到自然是空。"""
+    """等待超时后仍应返回可用连接。"""
     monkeypatch.setattr(
         bl,
         "_http_json",
@@ -833,7 +807,7 @@ def test_resolve_page_url_gives_up_and_uses_what_is_there(
     assert session._resolve_page_url().endswith("/devtools/page/BLANK")
 
 
-# ---------- retarget()：每轮重挑标签（v0.13.31，实际运行时复现） ----------
+# ------------------------------------------------- 轮询时重新选择标签页
 
 _STALE_TAB = {
     "type": "page",
@@ -845,7 +819,7 @@ _SITE_TAB = {
     "url": bl.LOGIN_URL,
     "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/SITE",
 }
-# v0.13.36：第二条站点标签 —— 用户登进去之后停着的「饼干列表」页。
+# 模拟登录后显示列表的第二个站内标签。
 _COOKIE_TAB = {
     "type": "page",
     "url": bl.COOKIE_SITE + "/Member/User/Cookie/index.html",
@@ -860,7 +834,7 @@ def _retarget_session(
     attached_ws: str,
     alive: bool = True,
 ) -> tuple[object, list[str]]:
-    """造一条「已经挂着某个标签」的会话；返回（会话, 后来挂上去的地址表）。"""
+    """返回已连接的模拟会话及后续连接地址记录。"""
     monkeypatch.setattr(bl, "_http_json", lambda url, timeout=5.0: pages)
     session = bl._new_session("http://127.0.0.1:9222/json/list")
     session._ws_url = attached_ws  # type: ignore[attr-defined]
@@ -874,11 +848,7 @@ def _retarget_session(
 
 
 def test_retarget_moves_onto_the_site_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    """用户把挂着的那个标签关掉另开一个去登录：下一轮就得换过去。
-
-    复现过程中的误判正是这里 —— connect 那一刻挂的标签此后永不更换，程序一路盯着
-    旧标签报「页面停在登录页」，用户在新的饼干页里登录成功它也不看。
-    """
+    """原标签关闭后，下一轮应连接到新开的站内标签。"""
     session, attached = _retarget_session(
         monkeypatch, [_STALE_TAB, _SITE_TAB], attached_ws=_STALE_TAB["webSocketDebuggerUrl"]
     )
@@ -889,7 +859,7 @@ def test_retarget_moves_onto_the_site_tab(monkeypatch: pytest.MonkeyPatch) -> No
 def test_retarget_leaves_a_correct_attachment_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """已经挂在站点页上：什么都不做，别把好好的连接拆了重连。"""
+    """已连接目标页面时保留现有连接。"""
     session, attached = _retarget_session(
         monkeypatch, [_STALE_TAB, _SITE_TAB], attached_ws=_SITE_TAB["webSocketDebuggerUrl"]
     )
@@ -900,11 +870,7 @@ def test_retarget_leaves_a_correct_attachment_alone(
 def test_retarget_does_not_chase_the_user_off_their_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """浏览器里还没有本站点的页面、手头的连接又活着：按兵不动。
-
-    用户可能正停在别处看（甚至刚把登录页关了在想要不要登），连接没断就不该
-    把他的页面换来换去。
-    """
+    """站点标签尚未出现且连接有效时保留当前页面。"""
     other = {
         "type": "page",
         "url": "https://example.com/",
@@ -918,10 +884,7 @@ def test_retarget_does_not_chase_the_user_off_their_page(
 
 
 def test_retarget_revives_a_dead_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """连接已经断了（标签被关、进程重启）：哪怕没有站点页也先重挂回第一个页面。
-
-    这是「读挂一下不算挂」能缓过来的底气：下一轮 retarget 自己把连接救回来。
-    """
+    """连接断开后，若无站内标签则恢复到第一个可用页面。"""
     session, attached = _retarget_session(
         monkeypatch,
         [_STALE_TAB],
@@ -933,7 +896,7 @@ def test_retarget_revives_a_dead_connection(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_retarget_reports_no_tabs_at_all(monkeypatch: pytest.MonkeyPatch) -> None:
-    """一个页面标签都不剩：照抛，让界面层数着次数决定收场。"""
+    """无可用标签时抛出异常，由界面决定是否继续重试。"""
     monkeypatch.setattr(bl, "_http_json", lambda url, timeout=5.0: [])
     session = bl._new_session("http://127.0.0.1:9222/json/list")
     with pytest.raises(cdp.CdpError, match="没有可用的页面标签"):
@@ -941,12 +904,7 @@ def test_retarget_reports_no_tabs_at_all(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_retarget_settles_on_a_live_non_login_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    """两页站点标签（没关掉的旧登录页 + 现在的饼干页）：已经挂在饼干页上就稳住。
-
-    v0.13.36（实际运行中）：以前「挑列表里第一个站点页」，而 ``/json/list`` 的顺序
-    没有稳定定义 —— 两页会被轮着挑中，``挂=`` 在 login.html 和饼干页之间来回跳，
-    横幅跟着换、读数跟着换上下文，一屏日志自相矛盾，永远定不了案。
-    """
+    """多个站内标签的排列顺序可能变化，当前已连接列表页时不应切回旧登录页。"""
     session, attached = _retarget_session(
         monkeypatch,
         [_SITE_TAB, _COOKIE_TAB],
@@ -959,11 +917,7 @@ def test_retarget_settles_on_a_live_non_login_tab(monkeypatch: pytest.MonkeyPatc
 def test_retarget_steps_off_a_zombie_login_page_onto_the_live_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """当前挂着的是登录页、浏览器里另有一页非登录站点页：挪到那一页去。
-
-    复现过程中的教训不能丢：用户早就登进去停在饼干页，程序死守僵尸登录页就会一路
-    报「页面停在登录页」。只挪这一次 —— 后续轮询时当前页已是非登录页，由上一条用例稳住。
-    """
+    """从登录页切换到已打开的其他站内页面后，后续轮询应保持连接。"""
     session, attached = _retarget_session(
         monkeypatch,
         [_SITE_TAB, _COOKIE_TAB],
@@ -976,7 +930,7 @@ def test_retarget_steps_off_a_zombie_login_page_onto_the_live_page(
 def test_list_page_targets_only_keeps_attachable_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """「读罐对账」的 页= 段用的公开读法：只留 type=page 且带调试地址的标签。"""
+    """页面诊断仅列出有调试地址的页面标签。"""
     pages = [
         _STALE_TAB,
         {
@@ -998,7 +952,7 @@ def test_list_page_targets_only_keeps_attachable_pages(
 
 
 class _FakePageSession:
-    """只实现 current_url/call 的假会话：导航决策不必真连浏览器。"""
+    """仅模拟导航决策依赖的 current_url 和 call 方法。"""
 
     def __init__(self, url: str) -> None:
         self.url = url
@@ -1027,7 +981,7 @@ def test_ensure_login_page_navigates_only_when_needed() -> None:
 
 
 def test_ensure_login_page_passes_a_real_failure_on() -> None:
-    """会话坏了就如实报错：调用方（界面层）要拿它换一句人话。"""
+    """会话异常应传递给界面层，以便显示失败原因。"""
 
     class Broken:
         def current_url(self) -> str:
@@ -1048,7 +1002,7 @@ def test_cdp_session_rejects_an_address_that_is_neither_ws_nor_http() -> None:
 def test_cdp_session_connect_resolves_an_http_address_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """给 HTTP 地址时，connect 要先去问 /json/list，而不是拿它当 ws 地址去连。"""
+    """收到 HTTP 地址时先查询页面列表，避免将其用作 WebSocket 地址。"""
     calls: list[str] = []
 
     def fake_list(url: str, timeout: float = 5.0) -> object:
@@ -1071,12 +1025,7 @@ def test_cdp_session_connect_resolves_an_http_address_first(
 def test_browser_level_session_keeps_the_browser_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``browser_level=True`` 时 connect 不许把浏览器端点换成页面标签（v0.13.47）。
-
-    换了的后果是实测过的（探针 ``诊断探针``）：页面级连接问
-    ``Target.getBrowserContexts`` 当场被拒，于是「同一只浏览器里的别的罐」永远读空 ——
-    功能不报错、只是静默失效，实际运行中看不出来。
-    """
+    """浏览器级连接必须保留原始端点，切换到页面级连接会使浏览器级命令不可用。"""
     attached: list[str] = []
 
     def fake_attach(self: object, url: str) -> None:
@@ -1091,27 +1040,20 @@ def test_browser_level_session_keeps_the_browser_endpoint(
     session = bl.CDPSession(ws, timeout=2.0, browser_level=True)
     session.connect()
     assert attached == [ws]
-    # 换挂到页面标签上也等于把这一问废掉：这条连接一动不动。
+    # 重新选择标签时保持浏览器级连接。
     assert session.retarget() is False
-    # 默认那条路照旧：给浏览器端点还是去挑页面标签（页面级才有 Runtime.evaluate）。
+    # 默认连接选择页面标签，以支持页面脚本求值。
     plain = bl.CDPSession(ws, timeout=2.0)
     assert plain._browser_level is False
 
 
-# ------------------------------------------------- 调试接口：端口在、口还不通
+# ------------------------------------------------- 调试服务启动延迟
 
-#: 实际运行中那条报错：端口文件已经出现，调试服务却还没开始收连接。
-#:
-#: 两个平台的真实形状不一样，这里按平台各造一份，让用例在哪儿跑都测同一件事：
-#: * Windows：``OSError(10061, …)`` 自己就是 ``WinError``，``winerror=10061``；
-#: * POSIX：``OSError(10061, …)`` 只是个 ``errno=10061`` 的怪码（``errno`` 里
-#:   没有 10061），实际运行中这份错是 ``winerror=10061`` / ``errno=ECONNREFUSED``。
-#: 之前只有前一种写法，于是 CI 的两条 ubuntu 矩阵把「该重试的失败」判成
-#: 「再等也没用」（2026-10-01 的 run 36822858995：3 failed）。
+#: 端口文件可能先于调试服务就绪。按平台构造拒绝连接错误，避免在 POSIX 上使用 Windows 错误码。
 if os.name == "nt":  # pragma: no cover - 平台分支，两边各在一边机器上跑
     _REFUSED: OSError = OSError(10061, "由于目标计算机积极拒绝，无法连接。")
 else:  # pragma: no cover - 同上
-    # POSIX 上实际运行环境抛的是 ConnectionRefusedError：别让用例测一个实际运行中见不到的类型
+    # 使用 POSIX 系统对应的异常类型。
     _REFUSED = ConnectionRefusedError(
         errno.ECONNREFUSED, "由于目标计算机积极拒绝，无法连接。"
     )
@@ -1119,13 +1061,7 @@ else:  # pragma: no cover - 同上
 
 
 def _refuse_then_succeed(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[float]:
-    """让 ``_http_json_once`` 先连不上 ``failures`` 次，之后返回一份页面列表。
-
-    抛的是 ``_REFUSED`` 那个**真实的连接被拒**异常，外面按真代码的写法包成
-    ``CdpError``（``_http_json_once`` 就是这么抛的），让用例测到的错误链跟运行环境一致。
-
-    返回调用时刻清单，供用例核对「确实重试了、而且很快就回来了」。
-    """
+    """模拟指定次数的连接拒绝，保持实际异常包装方式，随后返回页面列表。"""
     moments: list[float] = []
 
     def fake_once(url: str, timeout: float = 5.0) -> object:
@@ -1134,8 +1070,7 @@ def _refuse_then_succeed(monkeypatch: pytest.MonkeyPatch, failures: int) -> list
             raise bl.CdpError(f"读取浏览器的调试接口失败：{_REFUSED}") from _REFUSED
         return [{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/x"}]
 
-    # ``bl._http_json`` 是 ``cdp._http_json`` 的同一个函数对象，它调的是本模块
-    # 名字表里的 ``_http_json_once``，所以要替换的是 ``cdp`` 这一边。
+    # 函数在 cdp 模块内解析依赖，应替换定义模块中的名称。
     monkeypatch.setattr(cdp, "_http_json_once", fake_once)
     return moments
 
@@ -1143,7 +1078,7 @@ def _refuse_then_succeed(monkeypatch: pytest.MonkeyPatch, failures: int) -> list
 def test_http_json_retries_the_window_between_the_port_file_and_a_live_port(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """端口文件刚出现的那几百毫秒里读不通，要自己等过去，而不是当场报失败。"""
+    """端口文件出现后调试服务可能尚未就绪，应允许短暂重试。"""
     moments = _refuse_then_succeed(monkeypatch, failures=3)
     started = time.monotonic()
     targets = bl._http_json("http://127.0.0.1:9222/json/list", budget=3.0)
@@ -1156,14 +1091,13 @@ def test_http_json_retries_the_window_between_the_port_file_and_a_live_port(
 def test_http_json_gives_up_when_the_budget_runs_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """一直连不上就别无限等：预算用完就把原始错误抛上去。"""
+    """重试时间耗尽时抛出原始异常。"""
     moments = _refuse_then_succeed(monkeypatch, failures=10_000)
     started = time.monotonic()
     with pytest.raises(bl.CdpError):
         bl._http_json("http://127.0.0.1:9222/json/list", budget=0.4)
     elapsed = time.monotonic() - started
-    # 预算是 0.4s：循环在「下一次等待会超预算」时就收手，所以实际用时略短于预算，
-    # 只钉住「确实等过、也没等到预算之外」。
+    # 下一次等待会超时时应提前结束，只检查确实等待且未超过时限。
     assert 0.1 <= elapsed < 1.0, f"预算没起作用：{elapsed:.2f}s"
     assert len(moments) >= 2
 
@@ -1171,7 +1105,7 @@ def test_http_json_gives_up_when_the_budget_runs_out(
 def test_http_json_stops_early_when_the_hint_has_something_to_say(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """浏览器当场死了就别耗满预算：hint 一有话说就按它报错。"""
+    """进程退出后按回调提示立即报告错误。"""
     _refuse_then_succeed(monkeypatch, failures=10_000)
     started = time.monotonic()
     with pytest.raises(bl.CdpError) as caught:
@@ -1187,7 +1121,7 @@ def test_http_json_stops_early_when_the_hint_has_something_to_say(
 def test_http_json_does_not_retry_a_failure_that_waiting_cannot_fix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """路径写错之类的错重试也没用：一次就抛，别白等几秒。"""
+    """无法通过重试恢复的错误应立即抛出。"""
     calls: list[str] = []
 
     def fake_once(url: str, timeout: float = 5.0) -> object:
@@ -1205,16 +1139,7 @@ def test_http_json_does_not_retry_a_failure_that_waiting_cannot_fix(
 def test_retryable_read_failure_looks_at_both_the_windows_code_and_errno(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """同一个「连不上」在 Windows 上是 winerror、在 POSIX 上是 errno，两边都得认。
-
-    这条钉的是 CI：``OSError(10061, …)`` 在 Linux 上只是个 errno=10061 的怪码
-    （``errno`` 里没有它），在 Windows 上才是 ``winerror=10061``。少认一边，
-    就会在某条矩阵上把「该重试的失败」判成「再等也没用」（2026-10-01 的
-    run 36822858995：ubuntu 两条矩阵 3 failed，就是栽在这里）。
-
-    下面先把 errno 表清空，好把「只靠 winerror 也认得出」这件事单独钉住 ——
-    否则在 Windows 上跑时它总是先被 ``winerror`` 命中，这行断言就形同虚设。
-    """
+    """同时支持 Windows 的 winerror 和 POSIX 的 errno。清空 errno 集合，单独验证 winerror 分支。"""
     refused = _win_error(10061, "由于目标计算机积极拒绝，无法连接。")
     assert cdp._retryable_read_failure(refused)
     assert cdp._retryable_read_failure(ConnectionRefusedError(errno.ECONNREFUSED, "连接被拒"))
@@ -1224,15 +1149,11 @@ def test_retryable_read_failure_looks_at_both_the_windows_code_and_errno(
     assert cdp._retryable_read_failure(refused), "只认 errno 的话，Linux 上这条会漏"
 
 
-# ---------------------------------------------------------------- 报错文案
-#
-# 覆盖率体检（2026-10-18）：``_describe_exception`` 一行都没走过。它把
-# ``Runtime.evaluate`` 的 exceptionDetails 挖成一句话 —— 页面里那段 JS 出错时，
-# 用户看到的就是这句，所以三种常见形状都钉住。
+# ------------------------------------------------- 页面脚本异常的提示文本
 
 
 def test_describe_exception_prefers_the_javascript_description() -> None:
-    """正常情况：Chrome 给的是 ``exception.description``（带 JS 栈）。"""
+    """浏览器通常通过 exception.description 提供包含脚本调用栈的错误信息。"""
     details = {
         "exception": {"description": "TypeError: 读不到 title", "value": "坏值"},
         "text": "Uncaught",
@@ -1242,22 +1163,21 @@ def test_describe_exception_prefers_the_javascript_description() -> None:
 
 
 def test_describe_exception_falls_back_to_the_thrown_value() -> None:
-    """抛的是字符串时只有 ``value``，没有 description。"""
+    """抛出字符串时可能仅有 value 字段。"""
     assert cdp._describe_exception({"exception": {"value": "boom"}}) == "boom"
-    # 0 是假值，会被当成「没给」而退到 str(details)。真实协议里很少见，但把它钉住，
-    # 免得哪天同时改成 `is not None` 却没想过这一支。
+    # 值为 0 时沿用当前回退行为，返回完整异常详情。
     assert cdp._describe_exception({"exception": {"value": 0}}) == str(
         {"exception": {"value": 0}}
     )
 
 
 def test_describe_exception_falls_back_to_the_protocol_text() -> None:
-    """连 exception 都没有（比如「执行超时」）时，用报文自带的 text。"""
+    """没有 exception 时使用报文中的 text。"""
     assert cdp._describe_exception({"text": "执行被中断"}) == "执行被中断"
 
 
 def test_describe_exception_handles_shapes_it_cannot_parse() -> None:
-    """拿到的不是字典（或字典里什么也没有）也不能把异常变成另一处崩溃。"""
+    """缺失字段或意外类型不应触发新的异常。"""
     assert cdp._describe_exception("直接就是字符串") == "直接就是字符串"
     assert cdp._describe_exception(None) == "None"
     assert cdp._describe_exception({}) == "{}"
@@ -1266,11 +1186,7 @@ def test_describe_exception_handles_shapes_it_cannot_parse() -> None:
 def test_session_passes_the_hint_through_to_the_reader(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """界面层给的那句「浏览器还在不在」要一路交到读接口的实现里。
-
-    ``_new_session`` 在**调用时**从本模块名字表里取 ``_http_json``，所以替换
-    这个名字就能换掉会话的读法（界面层建会话走的就是这条路）。
-    """
+    """创建会话时解析当前模块的读取函数，并将界面提供的进程状态回调传入。"""
     seen: list[object] = []
 
     def reader(url: str, timeout: float = 5.0, hint=None) -> object:
@@ -1289,7 +1205,7 @@ def test_session_passes_the_hint_through_to_the_reader(
 def test_page_targets_still_works_with_a_reader_that_does_not_take_a_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """只吃 (url, timeout) 的替身/旧调用方照旧能用（不认识 hint 就退回老读法）。"""
+    """兼容仅接收 url 和 timeout 的旧调用方。"""
     calls: list[tuple[str, float]] = []
 
     def two_arg_reader(url: str, timeout: float) -> object:
@@ -1317,14 +1233,14 @@ def test_frame_reader_keeps_the_leftover_bytes() -> None:
 
 
 def test_session_demuxes_replies_by_id() -> None:
-    """按报文 id 分发是收帧线程的核心规则，这里绕开 socket 直接验它。"""
+    """直接检查按报文编号分发的行为，避免套接字影响。"""
     session = bl._new_session("ws://127.0.0.1:9222/devtools/browser/x")
     waiter: queue.Queue[dict | None] = queue.Queue(maxsize=1)
     session._waiters[7] = waiter  # 直接放一个假等待者：这条规则不依赖网络
     session._dispatch(json.dumps({"id": 7, "result": {"ok": 1}}).encode("utf-8"))
     assert waiter.get_nowait() == {"id": 7, "result": {"ok": 1}}
     assert session._waiters == {}, "应答取走后不该留下残渣"
-    # 事件通知没有 id：本模块不订阅，直接忽略，不许崩也不许发给谁。
+    # 忽略没有编号且未订阅的事件，避免误发给请求等待方。
     session._dispatch(b'{"method": "Network.loadingFinished", "params": {}}')
     session._dispatch(b"not json at all")
     session._dispatch(b'["not", "an", "object"]')
@@ -1340,7 +1256,7 @@ def test_session_close_is_safe_before_connect() -> None:
 
 
 def test_login_browser_devtools_http_returns_a_full_url() -> None:
-    """契约写的是「完整 http URL」，界面层会直接拿它去读 /json/list。"""
+    """返回完整 HTTP 地址，供界面查询页面列表。"""
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), Path("profile"))
     browser.port = 9222
     assert browser.devtools_http("/json/list") == "http://127.0.0.1:9222/json/list"
@@ -1356,13 +1272,7 @@ def test_login_browser_tolerates_being_stopped_before_start() -> None:
 
 
 def test_start_reuses_a_window_the_program_left_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """正是要修的那个现场（v0.13.33）：上次程序开的窗口还开着 —— 直接接上它。
-
-    手动应用 cookie 后仍可能读取失败：若每次
-    启动都开一扇新窗、一个新罐，用户操作着的永远是登录过的那扇旧窗，程序盯着的
-    永远是当前批次的空罐，两边永远对不上。复用之后同一时刻只有一个罐。
-    复用窗口不是当前实例启动的：``process`` 为 None，收尾不碰它（见下一条）。
-    """
+    """上次由程序启动的窗口仍可用时应优先复用，避免创建独立的新会话。"""
     live = tmp_path / "xdao-export-browser-profile-4321-1727000000123-0"
     live.mkdir()
     (live / "DevToolsActivePort").write_text("9333\n/devtools/browser/guid-old\n", encoding="utf-8")
@@ -1376,18 +1286,14 @@ def test_start_reuses_a_window_the_program_left_open(tmp_path: Path, monkeypatch
     assert result.port == 9333
     assert result.browser_ws_url == "ws://127.0.0.1:9333/devtools/browser/guid-old"
     assert "接到之前开着的程序窗口" in result.profile_note
-    # v0.13.35：接了谁也要写进普查句，并让「真正在用的目录」可查（对账行的罐名用它）。
+    # 诊断应指明复用的窗口，并保留实际使用的资料目录。
     assert f"接手了「{live.name}」这一扇" in result.census_note
     assert "探到 1 扇" in result.census_note
     assert result.used_profile == live
 
 
 def test_census_note_says_a_plain_new_window_was_all_there_was(tmp_path: Path) -> None:
-    """没探到任何活窗（autouse 把普查钉成空）：普查句要**明说**没探到（v0.13.35）。
-
-    这句和「探到了但没接上」必须分得开 —— 实际运行中 若日志写着「探到 2 扇」，
-    用户登录的窗多半就是另一扇；写着「没探到」才轮到别的原因。
-    """
+    """未发现可用窗口与发现窗口后连接失败需分别报告。"""
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), tmp_path / "profile")
     assert browser._try_attach_live() is None
     assert browser.census_note == "开窗前普查：没探到活着的程序窗口，这次是全新开的一扇。"
@@ -1395,7 +1301,7 @@ def test_census_note_says_a_plain_new_window_was_all_there_was(tmp_path: Path) -
 
 
 def test_census_note_records_windows_it_could_not_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """探到了、挨个问却没接上：普查句要报数、也要认账「照常新开」（v0.13.35）。"""
+    """发现窗口但均无法连接时，报告数量和新开窗口的决定。"""
     dead = tmp_path / "xdao-export-browser-profile-9-9-0"
     dead.mkdir()  # 没有 DevToolsActivePort —— 读文件就 OSError，逐个跳过
     monkeypatch.setattr(bl, "live_browser_dirs", lambda profile: [dead])
@@ -1419,7 +1325,7 @@ def test_stop_leaves_a_reused_window_alone(tmp_path: Path, monkeypatch: pytest.M
 
 
 def _live_dir(root: Path, name: str, port: int) -> Path:
-    """造一扇「还开着的窗」：目录里有端口文件（内容真假不重要，探测那一层会被替身拦下）。"""
+    """用端口文件模拟已有窗口，实际探测由测试替身处理。"""
     live = root / name
     live.mkdir()
     (live / "DevToolsActivePort").write_text(
@@ -1431,12 +1337,7 @@ def _live_dir(root: Path, name: str, port: int) -> Path:
 def test_reuse_prefers_the_window_whose_jar_has_a_userhash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """v0.13.38（实际运行中）：两扇窗时接**罐里有饼干**的那扇，不再按谁先开的挑。
-
-    现场：用户在 A 窗里登录着（罐里有 userhash），程序却接上了 B 窗（空罐），
-    于是「F12 里明明有饼干、程序说没有」，怎么点「应用」都对不上。谁最后开的窗
-    跟「谁登录过」毫无关系，能回答这个问题的只有罐本身。
-    """
+    """存在多个窗口时优先复用已有登录状态的窗口，不能仅依据启动顺序。"""
     first = _live_dir(tmp_path, "xdao-export-browser-profile-1-1-0", 9333)
     second = _live_dir(tmp_path, "xdao-export-browser-profile-2-2-0", 9444)
     monkeypatch.setattr(bl, "live_browser_dirs", lambda profile: [first, second])
@@ -1483,7 +1384,7 @@ def test_reuse_keeps_the_candidate_order_when_no_jar_has_a_userhash(
 def test_reuse_does_not_ask_about_the_jar_when_only_one_window_is_alive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """只有一扇窗时不问罐：那一问要连一次调试端口，最多的情形没必要为它加开销。"""
+    """仅有一个候选窗口时跳过额外的登录状态检查。"""
     only = _live_dir(tmp_path, "xdao-export-browser-profile-5-5-0", 9777)
     monkeypatch.setattr(bl, "live_browser_dirs", lambda profile: [only])
 
@@ -1519,22 +1420,16 @@ def test_window_userhash_returns_empty_when_the_window_cannot_be_reached(
 
 
 class _JarWindow:
-    """假窗口会话（v0.13.45）：按 WebSocket 地址回一份罐，够演 ``window_jar`` 那一族。
-
-    v0.13.47 起还兼职**浏览器级**那份活：``browser_context_ids`` /
-    ``read_storage_cookies(browser_context_id)`` —— 同一只浏览器内部也会分出好几份罐
-    （无痕窗、Edge 的「工作区」各一份），复现时的死结就卡在这里。
-    """
+    """按地址模拟窗口会话，同时提供默认和额外浏览器上下文的测试结果。"""
 
     jars: dict[str, list[dict]] = {}
     mute: set[str] = set()
-    # v0.13.47：浏览器级那一问回什么
+    # 浏览器级检查的模拟结果。
     default_jar: list[dict] = []
     contexts: list[str] = []
     context_jars: dict[str, list[dict]] = {}
     no_contexts: bool = False  # True = 页面级连接，问上下文就被拒
-    # v0.13.47：记下每次开连接时带的构造参数（``browser_level`` 是这次的命门：
-    # 会话默认会把 ``/devtools/browser/…`` 换成页面标签，页面级问上下文必被拒）。
+    # 记录构造参数，验证浏览器级连接不会自动切换到页面标签。
     opened: list[dict] = []
 
     def __init__(self, ws_url: str, **kwargs: object) -> None:
@@ -1577,7 +1472,7 @@ def _live_window(
 
 
 def _site_cookies(*names: str) -> list[dict]:
-    """一份「域沾 nmbxd1」的假罐：名字给全，值无所谓。"""
+    """按给定名称构造站点测试条目。"""
     return [
         {"name": name, "value": f"v-{name}", "domain": ".nmbxd1.com", "path": "/"}
         for name in names
@@ -1587,7 +1482,7 @@ def _site_cookies(*names: str) -> list[dict]:
 def test_window_jar_keeps_only_the_site_cookies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """别家的饼干一律不进程序的手（v0.13.45）：逐窗读也守着这条老规矩。"""
+    """逐窗检查也应过滤其他域的条目。"""
     ws = "ws://127.0.0.1:7001/devtools/page/AB"
     _JarWindow.mute = set()
     _JarWindow.opened = []
@@ -1597,8 +1492,7 @@ def test_window_jar_keeps_only_the_site_cookies(
     }
     monkeypatch.setattr(bl, "CDPSession", _JarWindow)
     assert [item["name"] for item in bl.window_jar(ws)] == ["PHPSESSID"]
-    # 读某一扇窗走的是**页面级**连接（要 Runtime.evaluate / Network.getCookies）：
-    # browser_level 只给「问同一只浏览器里的别的罐」用，别同时带上。
+    # 单窗口检查使用页面级连接，浏览器级连接仅用于跨上下文查询。
     assert [item.get("browser_level") for item in _JarWindow.opened] == [False]
 
 
@@ -1616,7 +1510,7 @@ def test_window_jar_returns_empty_when_the_window_cannot_be_reached(
 def test_live_window_jars_skips_the_window_we_are_already_reading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """已经把着的那一扇不再问第二遍（v0.13.45）：逐窗是补刀，不是重读自己。"""
+    """跳过当前窗口，避免重复查询。"""
     profile = tmp_path / "browser-profile"
     first = _live_window(tmp_path, "browser-profile", 7001)
     second = _live_window(tmp_path, "browser-profile-8-9", 7002)
@@ -1634,11 +1528,7 @@ def test_live_window_jars_skips_the_window_we_are_already_reading(
 def test_userhash_across_windows_finds_the_cookie_in_another_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """复现时的形状（v0.13.45）：这一罐只有匿名会话号，userhash 在隔壁那扇窗的罐里。
-
-    这就是「同一扇挂着程序横幅的窗、F12 里有三条饼干，程序却一路只报 PHPSESSID」的
-    唯一剩余解释，逐窗读是冲它去的：谁的罐里有就用谁的，并点名是哪一扇。
-    """
+    """当前窗口仅有匿名状态时，验证其他窗口的结果与诊断摘要一致。"""
     profile = tmp_path / "browser-profile"
     other = _live_window(tmp_path, "browser-profile-8-9", 7002)
     _JarWindow.mute = set()
@@ -1665,7 +1555,7 @@ def test_userhash_across_windows_finds_the_cookie_in_another_window(
 def test_userhash_across_windows_keeps_going_when_one_window_is_mute(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """问不动的那一扇不影响别的扇，名单里也老实写「空」（v0.13.45）。"""
+    """单个窗口不可用时保留其他窗口的结果，失败项标为空。"""
     profile = tmp_path / "browser-profile"
     mute = _live_window(tmp_path, "browser-profile-8-9", 7002)
     good = _live_window(tmp_path, "browser-profile-8-10", 7003)
@@ -1693,7 +1583,7 @@ def test_userhash_across_windows_keeps_going_when_one_window_is_mute(
 def test_userhash_across_windows_stays_quiet_when_the_census_blows_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """普查自己出问题也只是回「没探到」，绝不把异常甩给界面层（v0.13.45）。"""
+    """窗口枚举失败时返回空结果，不向界面抛出异常。"""
 
     def boom(_profile: Path) -> list[Path]:
         raise bl.CdpError("普查炸了")
@@ -1705,12 +1595,7 @@ def test_userhash_across_windows_stays_quiet_when_the_census_blows_up(
 def test_browser_level_jars_reads_the_default_and_every_extra_jar(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """浏览器级那一问（v0.13.47）：默认那份 + 每一个额外的罐，各读一遍。
-
-    复现时的死结是「同一扇窗、同一个端口，F12 有 userhash、程序四条读法
-    一条都没有」，而四路读法与 F12 同源同全已被两轮探针钉死 ⇒ 只剩「读的不是同一份罐」。
-    这一手就是去问同一只浏览器里**别的罐**。
-    """
+    """浏览器级检查覆盖默认和额外上下文，验证各上下文相互隔离。"""
     ws = "ws://127.0.0.1:53051/devtools/browser/XY"
     _JarWindow.mute = set()
     _JarWindow.no_contexts = False
@@ -1724,23 +1609,14 @@ def test_browser_level_jars_reads_the_default_and_every_extra_jar(
         ("默认", ["PHPSESSID"]),
         ("上下文3f2a1b", ["userhash"]),
     ]
-    # 命门：这一问必须**挂在浏览器端点上**（browser_level=True）。少了这个开关，
-    # connect() 会把 /devtools/browser/… 换成页面标签，Target.getBrowserContexts
-    # 当场被拒、额外那份罐永远读空 —— 功能静默失效（实际运行环境探针 probe_context_jars.py
-    # 就是这么抓出来的）。
+    # 浏览器级命令依赖原始端点，不能自动切换到页面级连接。
     assert [item.get("browser_level") for item in _JarWindow.opened] == [True]
 
 
 def test_browser_level_jars_finds_the_browser_endpoint_from_a_page_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """界面层给过来的常常是**页面**地址，这一问要自己去问出浏览器端点（v0.13.47）。
-
-    实际运行中 ``LoginBrowser.browser_ws_url`` 是从 ``DevToolsActivePort`` 第二行拼的，
-    那是**页面**的调试路径；拿它直接当浏览器端点连，``Target.getBrowserContexts``
-    会被拒 —— 功能不报错，只是永远读不到别的罐。探针 ``诊断探针``
-    把该问题实测钉死过。
-    """
+    """调用方可能传入页面地址，需转换为浏览器级端点。"""
     asked: list[str] = []
 
     def fake_version(url: str, timeout: float = 5.0) -> object:
@@ -1801,7 +1677,7 @@ def test_browser_level_jars_gives_up_when_no_context_list_answers(
 def test_userhash_across_contexts_names_only_the_extra_jars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """「别路=」只写默认之外的罐（v0.13.47）：默认那份调用方自己刚读过，重复只是噪音。"""
+    """上下文摘要仅列出默认上下文之外的结果。"""
     ws = "ws://127.0.0.1:53051/devtools/browser/XY"
     _JarWindow.mute = set()
     _JarWindow.no_contexts = False
@@ -1818,13 +1694,13 @@ def test_userhash_across_contexts_names_only_the_extra_jars(
         "上下文3f2a1b：PHPSESSID、userhash（userhash 在这一份里）",
         "上下文9c0d5e：空",
     ]
-    # 一份额外的罐都没有 ⇒ 名单是空的（对账行里「别路=」整段不写）
+    # 没有额外上下文时摘要应为空。
     _JarWindow.contexts = []
     assert bl.userhash_across_contexts(ws) == ("", [])
 
 
 def test_jar_forensics_names_the_other_jars() -> None:
-    """对账行的「别路=」段（v0.13.47）：有额外的罐才写，没写就是不写。"""
+    """仅在存在额外上下文时添加对应的诊断字段。"""
     session = _ScriptedSession(cookies=[], url=bl.LOGIN_URL)
     line = bl.jar_forensics(
         session,  # type: ignore[arg-type]
@@ -1950,11 +1826,7 @@ def test_write_jar_dump_filters_untrusted_summary_fields(
 
 
 class _ContextSession:
-    """只答上下文那两问的假会话（v0.13.48）。
-
-    ``Target.getBrowserContexts`` 与 ``Target.getTargets``：哪一问给的是异常对象就
-    让那一问抛出来 —— 用例要钉的正是「一问成一问败」时怎么办。
-    """
+    """分别模拟两种上下文查询，允许其中任意一种抛出异常。"""
 
     def __init__(self, contexts: object, targets: object) -> None:
         self._answers = {
@@ -1972,13 +1844,7 @@ class _ContextSession:
 
 
 def test_browser_context_ids_reads_the_ids_off_the_targets_too() -> None:
-    """上下文名单要从**两处**并起来（v0.13.48）：无痕窗那份罐只挂在目标身上。
-
-    探针 ``诊断探针`` 实测：``msedge.exe --incognito`` 起浏览器时
-    ``Target.getBrowserContexts`` 回的是 ``[]``，而那个页面目标身上明明挂着
-    ``browserContextId=2199AF8D…``。少了目标这一问，用户在无痕窗里登录挣来的
-    userhash 一辈子读不到 —— v0.13.47 的「别路=」就是在这里空的。
-    """
+    """部分上下文仅在页面目标中可见，应合并两种查询的结果。"""
     session = _ContextSession(
         {"browserContextIds": ["", "3f2a1b77"]},
         {
@@ -1995,11 +1861,7 @@ def test_browser_context_ids_reads_the_ids_off_the_targets_too() -> None:
 
 
 def test_browser_context_ids_survives_one_failing_question() -> None:
-    """一问成一问败就按成的那一问报；**两问都败才认输**（v0.13.48）。
-
-    页面级连接、老浏览器都可能只认其中一问 —— 少报一份罐顶多读不到，报错却会把
-    整条「别路=」掐断；反过来，两问都败还硬说「没有别的罐」就等于骗用户。
-    """
+    """旧浏览器可能只支持一种查询，仅在两种查询均失败时报告异常。"""
     only_targets = _ContextSession(
         bl.CdpError("页面级连接问不了这一句"),
         {"targetInfos": [{"type": "page", "browserContextId": "2199AF8D"}]},
@@ -2026,11 +1888,7 @@ def _page_target_session(infos: object) -> object:
 def test_browser_page_targets_lists_the_pages_and_their_jars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """「窗口=」那一手的取数（v0.13.48）：只留页面标签，带上它所属的罐与调试地址。
-
-    复现时的僵局是「程序读的是 login.html（罐里只有 PHPSESSID）、用户眼前那扇
-    是已登录的 index.html，而 ``页=1``」—— 哪扇挂在哪个上下文里，只有目标表答得出来。
-    """
+    """仅保留页面目标及所属上下文和调试地址，以区分不同页面的登录状态。"""
     opened: list[dict] = []
     infos = [
         {
@@ -2076,7 +1934,7 @@ def test_browser_page_targets_lists_the_pages_and_their_jars(
 
 
 def test_browser_page_targets_gives_up_quietly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """问不出来（空地址 / 换不出端点 / 命令被拒）一律回空表，绝不往外抛（v0.13.48）。"""
+    """空地址、端点转换失败或命令被拒时均返回空列表。"""
     assert bl.browser_page_targets("") == []
     monkeypatch.setattr(
         bl, "_probe_http_json", lambda url, timeout=5.0: (_ for _ in ()).throw(bl.CdpError("哑"))
@@ -2093,7 +1951,7 @@ def test_browser_page_targets_gives_up_quietly(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_describe_page_targets_names_each_window_and_its_jar() -> None:
-    """「窗口=」那一句的写法（v0.13.48）：第几扇、在哪份罐（前 6 位，跟「别路=」同名）。"""
+    """窗口摘要包含序号和上下文缩写，缩写应与其他诊断字段一致。"""
     notes = bl.describe_page_targets(
         [
             {"url": "https://www.nmbxd1.com/Member/User/Index/index.html", "context": ""},
@@ -2109,7 +1967,7 @@ def test_describe_page_targets_names_each_window_and_its_jar() -> None:
 
 
 def test_jar_forensics_names_the_windows_and_the_jar_path() -> None:
-    """对账行末尾再加两段（v0.13.48）：``窗口=`` 与 ``罐路径=``，有才写。"""
+    """仅在提供了窗口或资料目录信息时写入对应字段。"""
     session = _ScriptedSession(cookies=[], url=bl.LOGIN_URL)
     line = bl.jar_forensics(
         session,  # type: ignore[arg-type]
@@ -2142,11 +2000,7 @@ def test_jar_dump_counts_targets_without_identifiers(
 
 
 def test_program_profile_lines_only_name_our_own_dirs(tmp_path: Path) -> None:
-    """进程侧普查的认门规矩（v0.13.37）：自家两族全认，别人家的一个不沾。
-
-    铁律写在 :func:`_parse_program_profile_lines` 的 docstring 里——用户自己浏览器的
-    ``User Data`` 目录永远不进名单。这一条用例就是给那条铁律上的锁。
-    """
+    """进程检查只接受本程序管理的两类资料目录，避免影响其他浏览器实例。"""
     profile = tmp_path / "browser-profile"
     own = str(profile)
     alt = str(tmp_path / "browser-profile-4321-1727000000")
@@ -2167,19 +2021,14 @@ def test_program_profile_lines_only_name_our_own_dirs(tmp_path: Path) -> None:
         ]
     )
     found = bl._parse_program_profile_lines(text, profile)
-    # 去重保序：777 的 own 与 111 重复，只剩一份；用户浏览器、别人家的目录都不在。
+    # 按原顺序去重，排除用户浏览器和非本程序目录。
     assert [str(p) for p in found] == [own, alt, new, temp], found
 
 
 def test_process_side_census_adopts_a_live_window_the_port_census_missed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """端口文件被删但进程还活着且端口答话：进程侧把它补回复用候选名单（v0.13.37）。
-
-    备用目录的名字带着当时进程的 PID 和时间戳，新一轮进程猜不到——
-    ``live_browser_dirs`` 因此瞎掉（复现时的一半）。补回来的窗照常复用，
-    绝应避免再次开第二扇。
-    """
+    """端口文件缺失时，进程检查可补充名称含进程号和时间戳的可用窗口。"""
     live = tmp_path / "browser-profile-4321-1727000000"
     live.mkdir()
     (live / "DevToolsActivePort").write_text("9666\n/devtools/browser/guid-p\n", encoding="utf-8")
@@ -2201,12 +2050,7 @@ def test_process_side_census_adopts_a_live_window_the_port_census_missed(
 def test_process_side_census_reaps_zombie_windows_before_opening_a_new_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """端口失联的僵尸窗：先收掉、写进普查句，再照常新开（v0.13.37）。
-
-    复现时的另一半：饼干窗硬刷新都不弹回登录页（进程罐里有效 userhash），
-    程序对账却只见登录页与 PHPSESSID —— 两个进程各拿一个罐。收掉端口失联的旧进程，
-    世界上重新只有一扇程序窗口、一个罐；普查句把收掉的目录名字点名写出来。
-    """
+    """调试端口失联时清理对应程序窗口，记录处理结果后重新启动。"""
     zombie = tmp_path / "browser-profile-9-9"
     zombie.mkdir()  # 没有 DevToolsActivePort：真 _profile_in_use 读到文件缺失即 False
     monkeypatch.setattr(bl, "program_profile_dirs", lambda profile: [zombie])
@@ -2248,13 +2092,7 @@ def test_live_browser_dirs_lists_only_live_windows_newest_first(
 def test_stale_window_dirs_names_the_mute_ones_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """哑窗那一段（v0.13.46）：有端口文件、端口却不答话的自家目录名，按端口文件时间倒序。
-
-    复现时的僵局里「逐窗=一句都没有」看不出实际有没有另一扇窗：调试端口已经死了的
-    那扇窗，端口普查看不见它、进程还在 —— 名字出现在这里就是那张图。只报**目录名**
-    （这行会被界面截图贴到公开版面，盘上路径不写）。答话的、没端口文件的、别人家的目录
-    都不许混进来。
-    """
+    """仅列出有端口文件但端口无响应的程序目录，按端口文件修改时间倒序排列。"""
     root = tmp_path / "temp"
     root.mkdir()
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(root))
@@ -2282,19 +2120,14 @@ def test_stale_window_dirs_names_the_mute_ones_only(
 def test_profile_process_pids_counts_holders_of_the_jar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """同罐进程那一段（v0.13.46）：命令行里正拿着这只罐的浏览器进程有几个（只读）。
-
-    实际运行中：「同一只罐一条也读不到」只有两种形状 —— 还有第二个实例在共用这只罐
-    （pid 多于一个），或者用户在自己平时的浏览器里登录（pid 只有一个）。这一手只查、
-    不杀；普查被用例关掉（``_PROCESS_CENSUS``）时连 powershell 都不许起。
-    """
+    """只读统计使用指定资料目录的浏览器进程，便于区分多个实例共用目录的情况。"""
     profile = tmp_path / "browser-profile"
     profile.mkdir()
     lines = "\n".join(
         [
             f"1111\t\"msedge.exe\" --user-data-dir=\"{profile}\" --remote-debugging-port=0",
             f"2222\t\"msedge.exe\" --user-data-dir=\"{profile}\" --remote-debugging-port=0",
-            # 别人家浏览器（占位符写法，公开材料里不许出现本机用户名）。
+            # 其他浏览器路径使用占位符，避免暴露本机用户名。
             "3333\t\"chrome.exe\" --user-data-dir=\"C:\\Users\\你\\AppData\\Local\\Google\\Chrome\\User Data\"",
             f"4444\t\"msedge.exe\" --user-data-dir=\"{profile}\\browser-profile-8-9\"",
             "",
@@ -2325,18 +2158,14 @@ def test_watch_banner_script_carries_the_identity_line() -> None:
     assert "nmbxd1" in script, "站外的页面不该出现横幅"
     assert "getElementById" in script, "重复注入时应识别已有横幅"
     assert "label.textContent = text" in script, "已有横幅应更新为最新状态文案。"
-    # v0.13.46：横条在窗底（bottom:0，不再 top:0），可收起，且只有那个「×」收得到点击
+    # 横幅固定在窗口底部，仅关闭按钮接收点击。
     assert "bottom:0" in script and "top:0;" not in script, "别再把页面顶上的操作区压住"
     assert "close" in script and "bar.remove()" in script, "横幅应提供关闭操作。"
     assert "pointer-events:auto" in script, "横条本体不吃点击，只有那个「×」吃"
 
 
 def test_watch_banner_script_carries_the_window_stamp() -> None:
-    """横幅末尾的【窗口号】（v0.13.35）：界面话术报同一个号，直接比较识破冻横幅。
-
-    v0.13.46 起传了端口就一起报「窗口号 · 端口」：日志里的「接=端口…」与眼前的窗
-    从此对得上号（复现时的两只罐现场就是靠这个分出来的）。
-    """
+    """横幅显示窗口号和可选端口，供用户与界面提示核对。"""
     script = bl.build_watch_banner_script("3F7A")
     assert "【窗口号 3F7A】" in script
     assert "【窗口号 】" not in script
@@ -2346,7 +2175,7 @@ def test_watch_banner_script_carries_the_window_stamp() -> None:
 
 
 def test_remove_watch_banner_script_takes_the_bar_off() -> None:
-    """摘横幅的脚本（v0.13.46）：认得出、删掉、没有也不报错，全程吞异常。"""
+    """移除横幅应兼容元素缺失和脚本异常。"""
     script = bl.build_remove_watch_banner_script()
     assert bl.WATCH_BANNER_ID in script
     assert "remove()" in script
@@ -2381,7 +2210,7 @@ def test_ensure_watch_banner_passes_the_stamp_into_the_page() -> None:
 
 
 def test_ensure_watch_banner_swallows_every_failure() -> None:
-    """横幅是辅助说明：注入失败不许把登录带崩，也不许不试就跳过。"""
+    """应尝试显示登录横幅，失败时仍继续登录。"""
     calls: list[str] = []
 
     class _Session:
@@ -2403,21 +2232,16 @@ def test_ensure_watch_banner_reports_what_the_page_said() -> None:
 
 @pytest.fixture(autouse=True)
 def _no_reuse_of_live_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """默认让「接上之前开着的程序窗口」这一探（v0.13.33）永远扑空。
+    """默认禁用真实窗口和进程探测，避免访问本机临时目录或启动 PowerShell。
 
-    真去探测会读运行测试时实际的 %TEMP%：恰好留着一扇没关的程序登录窗时，
-    下面所有「启动」用例都会变成「接上它」，结果不再确定。
-    v0.13.37 起进程侧普查（问操作系统谁在用自家目录）也要钉住——它在
-    Windows 测试环境中默认是真起 powershell 的，不钉就等于每个用例跑一遍 CIM。
-    专测复用路的用例在自己的函数体里重新 monkeypatch —— fixture 先跑、
-    函数体后跑，后写的赢。
+    窗口复用测试在用例内替换探测结果，确保启动行为与本机现有窗口无关。
     """
     monkeypatch.setattr(bl, "live_browser_dirs", lambda profile: [])
     monkeypatch.setattr(bl, "program_profile_dirs", lambda profile: [])
 
 
 def test_start_reports_a_browser_that_cannot_run(artifacts_dir: Path) -> None:
-    """路径不存在时给一句人话，不是把 traceback 丢到界面上。"""
+    """路径不存在时返回可直接显示的错误说明。"""
     info = bl.BrowserInfo("Edge", str(artifacts_dir / "nope" / "msedge.exe"))
     browser = bl.LoginBrowser(info, artifacts_dir / "profile", timeout=5.0)
     with pytest.raises(bl.BrowserLoginError):
@@ -2469,11 +2293,7 @@ class _PortWritingPopen:
 
 
 class _SilentPopen:
-    """假 Popen：进程活着，但永远不写 DevToolsActivePort。
-
-    实际运行中「目录里那份端口文件是上一扇窗留下的」就是这个样子：新进程起得来、
-    可它（或者安全软件）没写出自己的端口，于是文件只剩旧的那一份。
-    """
+    """模拟进程正常运行但未写入新端口文件的情况，检查旧文件不会误导启动判断。"""
 
     def __init__(self, args: list[str], **kwargs: object) -> None:
         self.args = list(args)
@@ -2495,7 +2315,7 @@ class _SilentPopen:
 
 
 def test_port_file_fresh_recognises_only_a_new_file() -> None:
-    """v0.13.38：认不认这份端口文件，只看它有没有在这次启动之后被动过。"""
+    """仅接受本次启动后更新的端口文件。"""
     assert bl._port_file_fresh("1\n/x\n", 10.0, None, None), "启动前没这个文件：写出来就是新的"
     assert not bl._port_file_fresh(
         "60105\n/old\n", 10.0, "60105\n/old\n", 10.0
@@ -3094,10 +2914,7 @@ def _temp_profile(root: Path, name: str, *, age: float | None = None) -> Path:
 def test_sweep_removes_old_temp_profiles_and_leaves_the_rest(
     artifacts_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """启动时清扫：旧的删掉，别的（刚建的、不是项目的、不是目录的）一概不碰。
-
-    「程序被强杀」这条路没人收尾 —— v0.13.10 只盖住了程序自己收尾的那几种失败。
-    """
+    """启动时清理异常退出后遗留的过期程序目录，保留新建目录、其他目录和普通文件。"""
     root = artifacts_dir / "temp-root"
     root.mkdir(parents=True, exist_ok=True)
     old_login = _temp_profile(
@@ -4011,8 +3828,7 @@ class _ScriptedSession:
         self.navigations: list[str] = []
         self.cookie_reads: list[list[str] | None] = []
         self.evaluations: list[str] = []
-        # v0.13.29：整罐读（不问地址那一读）的替身答案，默认空罐 —— 老用例里
-        # 「按地址读」就是全部答案，行为不变。
+        # 不按地址过滤的模拟结果默认为空，避免影响仅指定按地址查询结果的用例。
         self.all_cookies: list[dict] = []
         self.read_all_error: Exception | None = None
         self.all_cookie_reads: int = 0
@@ -4431,7 +4247,7 @@ def test_fetch_leaf_cookie_keeps_trying_after_the_page_was_bounced_to_login() ->
 
 
 def test_fetch_leaf_cookie_with_navigate_false_only_relooks_at_the_jar() -> None:
-    """界面层固定走这条路（v0.13.23）：只看页面和饼干罐，绝不动用户的标签页。"""
+    """只读模式检查页面和本地状态，保留当前标签页。"""
     on_login = _ScriptedSession(
         {bl.LOGIN_URL: _login_page_state()}, url=bl.LOGIN_URL
     )
@@ -4493,11 +4309,7 @@ def test_fetch_leaf_cookie_reports_a_broken_session_instead_of_raising() -> None
 
 
 def test_read_site_cookies_hands_back_the_whole_jar() -> None:
-    """v0.13.22：界面层要的不是 userhash，而是**整罐**会话饼干。
-
-    HTTP 那条路（``XdaoClient.apply_cookie``）认站点会话，光有 userhash 跑不动
-    「应用饼干」那一串跳转。
-    """
+    """界面需保留完整的站点会话条目，供 HTTP 客户端使用。"""
     session = _ScriptedSession(
         cookies=[
             {"name": "PHPSESSID", "value": "abc123", "domain": ".nmbxd1.com"},
@@ -4514,11 +4326,7 @@ def test_read_site_cookies_hands_back_the_whole_jar() -> None:
 
 
 def test_read_site_cookies_raises_so_the_caller_can_say_what_happened() -> None:
-    """会话断了就抛（v0.13.23）：界面层要把这句话原样写进提示和运行日志。
-
-    以前这里吞成空列表，界面层把「读不出来」和「罐里没登录」当成同一件事，
-    HTTP 那条路一声不响地被跳过 —— 界面截图里只剩 CDP 那句「还没登录」（复现现象）。
-    """
+    """会话连接异常应传递给界面，避免将读取失败误判为未登录。"""
 
     class Broken:
         def current_url(self) -> str:
@@ -4538,13 +4346,7 @@ def test_read_site_cookies_keeps_an_empty_jar_as_an_empty_list() -> None:
 
 
 def test_read_site_cookies_merges_what_the_address_filtered_read_missed() -> None:
-    """v0.13.29：按地址那读漏掉的 userhash，要靠整罐读补回来。
-
-    实际运行中的情形（2026-10-02 四张截图）：F12 的 Application 面板里 userhash
-    明明白白在罐里，``Network.getCookies`` 却怎么问都不回它 —— 对话框名单里
-    从头到尾没有 userhash，而用户拿同一块饼干发串发得出去。过滤维度定位不
-    出来，那就两读都问：按地址的照旧，整罐的补漏。
-    """
+    """按地址过滤遗漏的条目应出现在合并结果中。"""
     hidden = {
         "name": "userhash",
         "value": "D-9691%04%02abc",
@@ -4558,7 +4360,7 @@ def test_read_site_cookies_merges_what_the_address_filtered_read_missed() -> Non
     session.all_cookies = [
         dict(hidden),
         {"name": "memberUserspapapa", "value": "G%C8%8D", "domain": ".nmbxd1.com"},
-        # 别家站点的饼干不许混进本站的罐子（整罐读回的是**所有**域）。
+        # 合并所有域的结果时排除其他站点的条目。
         {"name": "sid", "value": "xyz", "domain": ".example.com"},
     ]
     cookies = bl.read_site_cookies(session)  # type: ignore[arg-type]
@@ -4569,7 +4371,7 @@ def test_read_site_cookies_merges_what_the_address_filtered_read_missed() -> Non
 
 
 def test_read_site_cookies_survives_a_broken_whole_jar_read() -> None:
-    """整罐读失败不拖累主路（v0.13.29）：按地址那读的结果照旧交出去。"""
+    """补充查询失败时保留按地址查询的结果。"""
     session = _ScriptedSession(
         cookies=[{"name": "PHPSESSID", "value": "abc123", "domain": ".nmbxd1.com"}],
         url=bl.LOGIN_URL,
@@ -4607,14 +4409,7 @@ def _partitioned_userhash(value: str = "D-9691%04%02abc", top: str = "https://ww
 
 
 def test_read_all_cookies_merges_the_storage_read_for_partitioned_cookies() -> None:
-    """v0.13.42：``Storage.getCookies`` 是 F12 那一族的读法，与整罐读各问一次再并起来。
-
-    实际运行中：同一扇窗的 F12「应用程序 → Cookie」里躺着 ``userh…``（70 字节），
-    对账行却写 ``全罐=2``、``原始userhash=无`` —— 某一条读法漏了（实际环境验证里，按地址
-    读就是会漏掉带 ``Partitioned`` 的饼干；v0.13.44 复核：``Network.getAllCookies``
-    在本机 Edge 上读得到，并集留着的理由是不赌浏览器版本与实现差异）。
-    现在两读并起来，去重键带上分区键。
-    """
+    """不同浏览器接口返回的条目可能不同，应取并集并去重。"""
     shared = {"name": "PHPSESSID", "value": "S", "domain": ".nmbxd1.com", "path": "/"}
     member = {"name": "memberUserspapapa", "value": "M", "domain": ".nmbxd1.com", "path": "/"}
     session, asked = _unconnected_session(
@@ -4630,7 +4425,7 @@ def test_read_all_cookies_merges_the_storage_read_for_partitioned_cookies() -> N
 
 
 def test_read_all_cookies_keeps_the_surviving_read_when_one_side_fails() -> None:
-    """一条路报错、另一条有货：用有货那条（老规矩，容不容忍由调用方决定）。"""
+    """一种查询失败时保留另一种查询的有效结果。"""
     session, asked = _unconnected_session(
         {
             "Network.getAllCookies": cdp.CdpError("浏览器不认 getAllCookies"),
@@ -4708,7 +4503,7 @@ def test_jar_forensics_names_the_storage_read_apart_from_the_network_one() -> No
 
 
 def test_read_userhash_cookie_finds_a_userhash_only_the_whole_jar_sees() -> None:
-    """只问「罐里有没有」的那条路（v0.13.17）也要吃到合并后的罐子。"""
+    """只读检查也应使用合并后的结果。"""
     session = _ScriptedSession(cookies=[], url=bl.LOGIN_URL)
     session.all_cookies = [
         {"name": "userhash", "value": "ABCDEF12", "domain": ".nmbxd1.com", "path": "/"}
@@ -4729,14 +4524,7 @@ def test_parse_document_cookie_keeps_equals_inside_values() -> None:
 
 
 def test_read_site_cookies_adds_the_page_js_view_when_cdp_reads_miss_it() -> None:
-    """第四读（v0.13.34）：三条 CDP 读法都漏了、可页面 JS 看得见 —— 照样进合并罐。
-
-    实际运行中：用户在被盯窗口（棕色横条那扇）里 F12 看得见 userhash，
-    程序按地址/整罐两读却报「浏览器里还是没有 userhash」。探针
-    （诊断探针）证明 CDP 管道对任何 flag 组合都读得到，
-    剩下的偏差只能出在存储上下文 —— document.cookie 是**页面自己的视角**，
-    也就是 F12 的视角，把它接进合并罐，那种偏差当场被兜住。
-    """
+    """页面可见但其他查询遗漏的条目也应计入合并结果。"""
     session = _ScriptedSession(cookies=[], url=bl.COOKIE_SITE + "/Member/User/Cookie/index.html")
     session.document_cookie = "userhash=D-9691%04%02abc; PHPSESSID=sess1"
     cookies = bl.read_site_cookies(session)  # type: ignore[arg-type]
@@ -4849,12 +4637,7 @@ def test_jar_forensics_reports_broken_reads_instead_of_raising() -> None:
 
 
 def test_jar_forensics_shows_every_attachable_tab_right_now() -> None:
-    """页= 段（v0.13.36，实际运行中）：此刻浏览器里有几页、各挂在哪个地址。
-
-    僵局正是「可见窗口显示已登录的饼干页、对账里 挂= 却一直是 login.html」——
-    光一个 挂= 分不出是双标签顺序翻转还是别的。把整页清单并排写进同一行，
-    一张截图就能定案；地址不是秘密，照旧不写任何饼干值。
-    """
+    """诊断信息列出页面数量和地址，以区分当前连接页与其余标签。"""
     session = _ScriptedSession(
         cookies=[{"name": "PHPSESSID", "value": "SESS-VAL", "domain": ".nmbxd1.com"}],
         url=bl.COOKIE_SITE + "/Member/User/Cookie/index.html",
@@ -4916,13 +4699,7 @@ def test_jar_forensics_names_every_other_window_when_asked() -> None:
 
 
 def test_jar_forensics_names_the_mute_and_shared_jar_hints() -> None:
-    """哑窗=／同罐进程= 两段（v0.13.46）：把「另一扇窗」剩下的两种形状摆出来。
-
-    实际运行中：程序读的那只罐里只有一条 PHPSESSID、也没有别的活窗 —— 而用户在同一个
-    目录名的另一扇窗里明明登着。两种形状只有这两段能分开：那扇窗的调试端口已经死了
-    （``哑窗=``，端口普查看不见它、进程还在），或者还有第二个实例在共用这只罐
-    （``同罐进程=N``，多于 1 就是它）。查不到就不写这两段，别写个空壳糊弄读者。
-    """
+    """诊断区分端口无响应的窗口与共用资料目录的多个实例。"""
     session = _ScriptedSession(cookies=[], url=bl.LOGIN_URL)
     line = bl.jar_forensics(  # type: ignore[arg-type]
         session,
@@ -4986,7 +4763,7 @@ class _HttpClient:
 
 
 def test_apply_leaf_cookie_over_http_pours_the_jar_in_and_asks_for_a_cookie() -> None:
-    """整罐倒进客户端 → 调 ``apply_cookie()`` → 把值原样带回去。"""
+    """检查客户端收到完整的模拟会话条目，并原样返回操作结果。"""
     jar = [
         {"name": "PHPSESSID", "value": "abc123", "domain": ".nmbxd1.com"},
         {"name": "userhash", "value": "OLD12345", "domain": ".nmbxd1.com"},
@@ -5023,7 +4800,7 @@ def test_apply_leaf_cookie_over_http_reports_unexpected_errors_as_a_line() -> No
 
 
 def test_read_user_agent_lets_the_browser_describe_itself() -> None:
-    """UA 就是从浏览器嘴里问的一句 ``navigator.userAgent``。"""
+    """从模拟页面读取浏览器的 User-Agent。"""
     session = _ScriptedSession(url=COOKIE_LIST_URL)
     session.user_agent = "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Edg/124.0.0.0"
     assert bl.read_user_agent(session) == session.user_agent  # type: ignore[arg-type]
@@ -5042,11 +4819,7 @@ def test_read_user_agent_silences_a_session_that_cannot_answer() -> None:
 def test_apply_leaf_cookie_over_http_builds_its_client_with_the_browsers_ua(
     monkeypatch,
 ) -> None:
-    """自建客户端那一支要把浏览器 UA 递给 :class:`XdaoClient`（v0.13.30）。
-
-    实际运行中：整罐重放被弹回登录页、同一时刻浏览器里回帖成功 —— 差的不是
-    会话，是**嘴**。留空时仍传 ``None``：客户端按缺省 UA 走（老行为，替身与单测不变）。
-    """
+    """创建客户端时传入浏览器的 User-Agent，未指定时保留默认设置。"""
     built: dict = {}
 
     class _SpyClient:
@@ -5071,12 +4844,7 @@ def test_apply_leaf_cookie_over_http_builds_its_client_with_the_browsers_ua(
 
 
 def test_apply_leaf_cookie_in_browser_walks_the_whole_chain_by_fetch() -> None:
-    """列表 → switchTo → export 全程页面内 fetch：拿到值、一个标签页都不碰。
-
-    协议逐条对照 :meth:`XdaoClient.apply_cookie`（v0.6.1 起线上跑通）：认 id 的同一把
-    正则、``.html`` 剥后缀再拼、导出页正文优先、读罐兜底。区别只在**嘴**：这一趟是
-    浏览器自己开口，UA/头/饼干罐全是原主的。
-    """
+    """页面内请求完成列表、应用和导出流程，期间不得导航。"""
     base = bl._cookie_action_base()
     session = _ScriptedSession(url=bl.LOGIN_URL)
     session.fetch_pages = {
@@ -5168,11 +4936,7 @@ def test_apply_leaf_cookie_in_browser_reads_the_jar_when_the_export_page_stays_s
 
 
 def test_apply_leaf_cookie_in_browser_says_when_the_session_bounces_to_login() -> None:
-    """fetch 也被弹回登录页 —— 这和 HTTP 重放被弹回是**不同**的诊断（会话真死了）。
-
-    话术要直说「这个窗口里的登录没成」：复现现象 里用户看到「请重新登录」时已经在登录页
-    上打转，两条路的话摆在一起才分得清是嘴的问题还是会话的问题。
-    """
+    """页面内请求返回登录页时应提示当前窗口未登录，与 HTTP 客户端失败的提示区分。"""
     base = bl._cookie_action_base()
     session = _ScriptedSession(url=COOKIE_LIST_URL)
     session.fetch_pages = {
@@ -5395,8 +5159,7 @@ def test_public_api_surface_matches_the_ui_contract() -> None:
     assert inspect.signature(bl.build_args).parameters["headless"].default is False
     assert inspect.signature(bl.build_args).parameters["proxy"].default == ""
     assert inspect.signature(bl.build_args).parameters["start_url"].default == bl.LOGIN_URL
-    # 按名字建会话（``_new_session``）会把本站点前缀带进去，界面层走的就是这条路；
-    # ``failure_hint`` 是「端口在、口还不通」那几秒里问「浏览器还在不在」的钩子。
+    # 新会话使用站点前缀。调试服务尚未就绪时，failure_hint 用于检查进程状态。
     assert set(inspect.signature(bl._new_session).parameters) == {
         "ws_url",
         "timeout",
@@ -5507,7 +5270,7 @@ def test_real_browser_reports_a_devtools_port() -> None:
                 href = session.current_url()
                 assert href.startswith(bl.COOKIE_SITE) or href == "about:blank", href
                 assert isinstance(session.read_cookies(), list)
-                # 只重读饼干罐这条路不许导航（也就不会联网）：匿名时它必须优雅地回 None。
+                # 只读模式不触发导航，匿名状态下应返回 None。
                 assert bl.fetch_leaf_cookie(session, navigate=False).value is None
     finally:
         _remove_tree(profile)
@@ -5690,7 +5453,7 @@ def _fake_window(root: Path, name: str, *, port: int = 9666, age: float = 0.0) -
 
 
 def test_build_args_adds_headless_flags_only_when_asked(tmp_path: Path) -> None:
-    """PDF 渲染那条路（``headless=True``）不许在人眼前弹窗；登录那条路照旧可见。"""
+    """PDF 渲染采用无头模式，登录时保持窗口可见。"""
     info = bl.BrowserInfo("Edge", "msedge.exe")
     pdf_args = bl.build_args(info, tmp_path / "p", headless=True, start_url="file:///a.html")
     assert "--headless=new" in pdf_args and "--headless" in pdf_args
@@ -5822,7 +5585,7 @@ def test_start_skips_the_live_window_census_when_attach_live_is_off(
 def test_start_attaches_to_a_live_window_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """登录这条路默认仍然先找活着的程序复用窗口（v0.13.33 的行为不变）。"""
+    """登录默认优先复用可用的程序窗口。"""
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), tmp_path / "profile")
     monkeypatch.setattr(browser, "_try_attach_live", lambda: browser)
     assert browser.start() is browser
@@ -6596,7 +6359,7 @@ def test_read_userhash_cookie_answers_none_when_the_jar_cannot_be_read(
 def test_probe_http_json_forwards_to_the_single_shot_reader(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """挑窗时只问一句就走：不该走带 8 秒预算的那条路。"""
+    """选择窗口时只检查一次，避免重复等待启动重试时限。"""
     seen: list[tuple[str, float]] = []
 
     def fake_once(url: str, timeout: float) -> object:
@@ -6633,7 +6396,7 @@ def test_close_window_session_swallows_a_close_that_fails() -> None:
 def test_window_jar_answers_empty_when_the_read_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """连上了、读整罐时那扇窗退了：回空表，不抛。"""
+    """读取期间窗口退出时返回空列表。"""
 
     class _Half:
         def connect(self) -> None:
@@ -6686,7 +6449,7 @@ def test_page_text_answers_empty_when_the_read_fails() -> None:
 
 
 def test_read_site_cookies_skips_a_non_dict_in_the_whole_jar() -> None:
-    """整罐读里混进非字典项（旧格式）：跳过它，别让合并炸掉。"""
+    """合并时跳过旧格式中的非字典项。"""
 
     class _Mixed:
         def read_cookies(self, urls: list[str] | None = None) -> list[dict]:
