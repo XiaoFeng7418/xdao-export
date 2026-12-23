@@ -183,8 +183,8 @@ def test_only_the_initial_packaged_navigation_is_accepted():
         assert args.Cancel == cancel
 
 
-@pytest.mark.parametrize('locks', [0, 2, 100])
-def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks):
+@pytest.mark.parametrize('release_after', [0, 0.2, 2.5, 6, 9, None])
+def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, release_after):
     import shutil
 
     calls, waits, pending = [], [], []
@@ -194,7 +194,7 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks)
 
     def remove(path):
         calls.append(Path(path))
-        if len(calls) <= locks:
+        if release_after is None or sum(waits) < release_after:
             raise PermissionError('busy')
         original(path)
 
@@ -215,19 +215,20 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks)
                 raise RuntimeError('renderer failed')
     assert neighbor.is_dir() and set(calls) == {runtime.parent}
     assert len(calls) == len(waits) + 1 <= 4 and sum(waits) < 0.6
-    if locks < 100:
-        assert not pending and not runtime.parent.exists() and len(waits) == locks
-    else:
-        assert 1 < len(calls) and runtime.exists()
-        (target, args), = pending
-        # WebView2 released the handle only after the handoff to Tk.
-        locks = 6
-        with monkeypatch.context() as patch:
-            patch.setattr(launcher.shutil, 'rmtree', remove)
-            patch.setattr(launcher.time, 'sleep', waits.append)
-            target(*args)
-        assert len(calls) == 7 and 2 < sum(waits) <= 5
-        assert not runtime.parent.exists() and neighbor.is_dir()
+    if release_after is not None and release_after <= 0.2:
+        assert not pending and not runtime.parent.exists() and sum(waits) == release_after
+        return
+
+    # 模拟切换到经典版后才解除的文件占用，或整个重试期间都无法删除。
+    assert 1 < len(calls) and runtime.exists()
+    (target, args), = pending
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.shutil, 'rmtree', remove)
+        patch.setattr(launcher.time, 'sleep', waits.append)
+        target(*args)
+    assert runtime.parent.exists() is (release_after is None)
+    assert sum(waits) <= 10 and len(calls) == len(waits) + 1
+    assert neighbor.is_dir() and set(calls) == {runtime.parent}
 
 
 def test_runtime_cleanup_gives_up_on_persistent_lock(monkeypatch, artifacts_dir):

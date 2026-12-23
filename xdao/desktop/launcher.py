@@ -95,11 +95,11 @@ def _runtime_storage():
     try:
         yield root / "runtime"
     finally:
-        # WebView2 退出后可能短暂占用文件。在后台重试清理，避免阻塞经典版启动。
+        # WebView2 关闭后可能继续占用统计文件。前台重试间隔共 0.55 秒，后续重试放到后台。
         if not _clear_runtime(root, (0, 0.05, 0.15, 0.35)):
             try:
                 threading.Thread(
-                    target=_clear_runtime, args=(root, (0.65, 0.8, 1.25, 1.75)), daemon=False,
+                    target=_clear_runtime, args=(root, (0.65, 0.8, 1.25, 1.75, 2, 3)), daemon=False,
                 ).start()
             except RuntimeError:
                 # 解释器退出时可能无法创建线程。
