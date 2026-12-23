@@ -83,6 +83,25 @@ def in_range(settings: AppSettings, entries: list[str], task) -> list[str]:
     return entries
 
 
+def _page_warning(last: int, missing: list[int] | None, limit: int) -> str:
+    """Use the retained range, never the selected cap, to describe a failed page."""
+    from ..cache import SAFETY_MAX_PAGES
+
+    if missing:
+        first = min(missing)
+        warning = f"已保存的文件不完整，缺第 {first} 页"
+        if first > last:
+            warning += f"，只保存到第 {last} 页"
+        return warning
+    if limit and last == limit:
+        reason = "已达到设置的页数上限"
+    elif not limit and last == SAFETY_MAX_PAGES:
+        reason = "已达到默认安全上限"
+    else:
+        reason = "未导出全部内容"
+    return f"{reason}，已保存到第 {last} 页"
+
+
 def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
     entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
@@ -108,8 +127,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     errors = 0
     reused = 0
     total = len(entries)
-    last_page = 0
-    first_missing = 0
+    page_warning = ""
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
         for index, entry in enumerate(entries, 1):
@@ -124,8 +142,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
                 note = incomplete_note(result)
                 if note:
-                    last_page = meta.pages
-                    first_missing = min(missing) if missing else 0
+                    if total == 1:
+                        page_warning = _page_warning(meta.pages, missing, settings.max_pages)
                     task.log(note, "warn")
                 elif result.retry_note:
                     task.log(result.retry_note)
@@ -166,32 +184,40 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             else:
                 task.log(f"合并完成 · {path.name}", "ok")
     finally:
+        # Cancellation can bypass the final summary. Record only files actually
+        # written, before even the report writer gets a chance to fail.
+        affected = [item for item in reports if item.output and item.has_problem]
+        partial = sum(not item.merged_file for item in affected)
+        merged_images = any(item.merged_file for item in affected)
+        summary = ""
+        if affected:
+            if total == 1:
+                summary = page_warning or "已保存的文件不完整"
+                if any(item.missing_images for item in affected):
+                    summary += "，部分图片未下载"
+            elif merged_images:
+                summary = "合并文件不完整，部分图片未下载"
+                if partial:
+                    summary += f"，{partial} 个串未导出全部页面"
+            else:
+                summary = f"已保存的内容中有 {partial} 个串不完整"
+            task.update(incomplete=True, message=summary)
         if fetcher.page_workers < settings.page_workers:
             task.update(workers=fetcher.page_workers)
-        if not merge or (reports and reports[0].output):
+        if affected:
             try:
-                report_path = write_report(output, reports)
+                report_path = write_report(output, affected)
                 if report_path:
                     task.log(f"缺页或缺图清单 · {report_path.name}", "warn")
             except OSError as exc:
-                task.log(f"报告写入失败 · {exc}", "warn")
-    partial = sum(item.has_problem and not item.merged_file for item in reports)
-    merged_images = any(item.merged_file and item.missing_images for item in reports)
-    incomplete = bool(partial or merged_images)
-    if total == 1 and partial:
-        if first_missing:
-            summary = f"导出不完整，缺第 {first_missing} 页"
-            if first_missing > last_page:
-                summary += f"，只保存到第 {last_page} 页"
-        elif last_page:
-            summary = f"已按页数上限保存到第 {last_page} 页，未导出全部内容"
-        else:
-            summary = "导出不完整，部分图片未下载"
+                task.log(f"报告写入失败，首个不完整的文件为 {affected[0].output} · {exc}", "warn")
+    incomplete = bool(affected)
+    if total == 1 and incomplete:
         # 图片较多时早先的缺页说明可能已经移出活动日志。
         if reports[0].note:
             task.log(reports[0].note, "warn")
     elif merged_images:
-        summary = f"合并文件不完整，缺图，缺页 {partial} 个串，失败 {errors} 个"
+        summary += f"，失败 {errors} 个"
     else:
         summary = f"成功 {total - errors - reused - partial} 个串，失败 {errors} 个"
         if partial:

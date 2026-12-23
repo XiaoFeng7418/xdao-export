@@ -180,6 +180,7 @@ class Service:
         directory, pinned = self.directory, self.pinned
 
         def run():
+            failure = ''
             try:
                 if kind == 'preview':
                     task.update(message='正在读取第一页…')
@@ -197,14 +198,19 @@ class Service:
             except cancel.ExportCancelled:
                 task.stop.set()
             except Exception as exc:
-                note = task.clean(f'任务失败 · {exc}')
-                task.log(note, 'error')
-                task.update(message=note, failed=True)
+                failure = f'任务失败 · {exc}'
+                if task.state.get('incomplete'):
+                    failure = f"{task.state['message']}。{failure}"
+                task.update(message=task.clean(failure), failed=True)
             finally:
                 with self.lock:
                     if task.stop.is_set():
-                        task.update(message='已停止监控' if kind == 'watch' else '已取消', cancelled=True)
-                        task.log(task.state['message'], 'warn')
+                        status = '已停止监控' if kind == 'watch' else '已取消'
+                        if task.state.get('incomplete') or task.state.get('failed'):
+                            status += f" · {task.state['message']}"
+                        task.update(message=task.clean(status), cancelled=True)
+                    if failure or task.state.get('cancelled'):
+                        task.log(task.state['message'], 'error' if task.state.get('failed') else 'warn')
                     if task.state.get('workers'):
                         self.settings.page_workers = task.state['workers']
                         if not self.settings.save():

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from xdao import cancel
 from xdao.cache import CachedThread, ThreadMeta
 from xdao.client import Post
 from xdao.desktop import options, tasks
@@ -309,6 +310,78 @@ def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
     assert any(level == 'error' for _, _, level, _ in state['events'])
 
 
+@pytest.mark.parametrize('stop_at', ['next_fetch', 'no_report', 'after_report', 'report_error', 'error_during_cancel'])
+def test_interruption_preserves_warning_for_written_copy(desktop, monkeypatch, stop_at):
+    original = desktop.directory / '1000.html'
+    original.write_bytes(b'keep')
+    write_report = tasks.write_report
+
+    def fetch(fetcher, entry, **kwargs):
+        if entry == '1001':
+            for _ in range(510):
+                desktop.task.log('下一项')
+            raise cancel.ExportCancelled
+        item = fetched(fetcher, entry)
+        item.meta.pages = 100
+        item.truncated = True
+        item.failed_pages = [101]
+        return item
+
+    def report(*args):
+        if stop_at == 'no_report':
+            raise OSError('写入受限')
+        path = write_report(*args)
+        if stop_at in ('after_report', 'error_during_cancel'):
+            result(desktop, 'cancel')
+        if stop_at in ('report_error', 'error_during_cancel'):
+            raise RuntimeError('报告处理异常')
+        return path
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(tasks, 'write_report', report)
+    batch = stop_at in ('next_fetch', 'no_report')
+    text = '1000\n1001' if batch else '1000'
+    result(desktop, 'export', text=text, options={'format_key': 'html', 'filename_template': '{id}'})
+    state = join(desktop)
+    assert original.read_bytes() == b'keep'
+    assert (desktop.directory / '1000（未完整）.html').is_file()
+    if stop_at == 'no_report':
+        assert not list(desktop.directory.glob('导出报告-*.txt'))
+        assert any('报告写入失败' in msg and '1000（未完整）.html' in msg for _, _, _, msg in state['events'])
+    else:
+        report_path, = desktop.directory.glob('导出报告-*.txt')
+        assert '1000（未完整）.html' in report_path.read_text(encoding='utf-8')
+    assert state['incomplete'] and '不完整' in state['message']
+    assert '不完整' in state['events'][-1][3]
+    if not batch:
+        assert '第 101 页' in state['message']
+    if stop_at != 'report_error':
+        assert state['cancelled'] and '已取消' in state['message']
+    if stop_at in ('report_error', 'error_during_cancel'):
+        assert state['failed'] and '报告处理异常' in state['message']
+        assert sum('报告处理异常' in event[3] for event in state['events']) == 1
+
+
+@pytest.mark.parametrize('error', [cancel.ExportCancelled, OSError])
+def test_interrupted_merge_does_not_claim_that_a_pending_file_was_saved(desktop, monkeypatch, error):
+    def fetch(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.truncated = True
+        item.failed_pages = [2]
+        return item
+
+    def fail(*args, **kwargs):
+        raise error('没有写入')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(tasks, 'create_exporter', lambda *a, **k: SimpleNamespace(supports_merge=True, save_many=fail))
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'html', 'merge_export': True})
+    state = join(desktop)
+    assert state.get('cancelled') or state.get('failed')
+    assert not state.get('incomplete') and '已保存' not in state['message']
+    assert not list(desktop.directory.glob('导出报告-*.txt'))
+
+
 def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
     started, release = threading.Event(), threading.Event()
 
@@ -379,8 +452,6 @@ def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
 
 
 def test_cancel_single_watch_check_reaches_active_target(desktop, monkeypatch):
-    from xdao import cancel
-
     started = threading.Event()
     calls = []
 

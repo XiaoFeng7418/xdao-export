@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from xdao import cache
 from xdao.cache import CachedThread, ThreadMeta
 from xdao.client import Post
 from xdao.desktop import tasks
@@ -112,3 +113,46 @@ def test_missing_pages_keep_the_original_and_report_the_actual_gap(tmp_path, mon
     assert any(item.retry_note in event[3] for event in state['events'][-2:])
     if failed[0] < last:
         assert '只保存到' not in state['message']
+
+
+@pytest.mark.parametrize('limit,last,reason', [(2, 2, '页数上限'), (0, 5, '安全上限'), (0, 3, '未导出全部内容')])
+def test_single_truncated_summary_identifies_the_actual_limit(tmp_path, monkeypatch, limit, last, reason):
+    monkeypatch.setattr(cache, 'SAFETY_MAX_PAGES', 5)
+    item = example(1000)
+    item.meta.pages = last
+    item.truncated = True
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda *a, **k: item)
+    settings = AppSettings(max_pages=limit, format_key='html', image_mode='drop', filename_template='{id}')
+    task = Task('export', settings)
+    tasks.export(settings, ['1000'], tmp_path, True, task)
+    state = task.snapshot()
+    assert state['incomplete'] and reason in state['message'] and f'第 {last} 页' in state['message']
+    assert ('安全上限' in state['message']) == (last == 5)
+    assert ('页数上限' in state['message']) == (limit > 0)
+    assert (tmp_path / '1000.html').is_file()
+
+
+@pytest.mark.parametrize('merge', [False, True])
+@pytest.mark.parametrize('missing_page', [False, True])
+def test_single_image_warning_can_coexist_with_missing_pages(tmp_path, monkeypatch, merge, missing_page):
+    item = example(1000)
+    if missing_page:
+        item.truncated = True
+        item.failed_pages = [2]
+
+    def save(*args, **kwargs):
+        path = tmp_path / '1000.html'
+        path.write_bytes(b'content')
+        return path
+
+    exporter = SimpleNamespace(supports_merge=True, save=save, save_many=save,
+                               missing_images=['https://cdn.example/missing.jpg'])
+    monkeypatch.setattr(tasks, 'create_exporter', lambda *a, **k: exporter)
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda *a, **k: item)
+    settings = AppSettings(format_key='html', merge_export=merge)
+    task = Task('export', settings)
+    tasks.export(settings, ['1000'], tmp_path, True, task)
+    state = task.snapshot()
+    assert state['incomplete'] and '部分图片未下载' in state['message']
+    assert ('缺第 2 页' in state['message']) == missing_page
+    assert '页数上限' not in state['message']
