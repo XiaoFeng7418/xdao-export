@@ -17,7 +17,7 @@ _PDF_SCALE_FALLBACK = f"{pdf_opts.SCALE_DEFAULT:g}"
 
 
 def _choice_key(labels: dict, keys: list, label: str) -> str:
-    """把下拉框里选中的中文标签翻回取值键；认不出就取第一项（＝默认）。"""
+    """返回所选标签的配置键，未知标签使用首项。"""
     for key in keys:
         if labels.get(key) == label:
             return key
@@ -25,12 +25,12 @@ def _choice_key(labels: dict, keys: list, label: str) -> str:
 
 
 def _choice_text(labels: dict, key, fallback: str) -> str:
-    """配置里的键翻成下拉框要显示的中文标签（配置被手改坏时退回默认项）。"""
+    """返回配置键对应的标签，未知键使用默认标签。"""
     return labels.get(str(key or "").strip().lower(), fallback)
 
 
 def _scale_text(value) -> str:
-    """缩放显示成 ``1``/``0.8`` 这种短写法（配置里存的是字符串，避免浮点误差）。"""
+    """去掉缩放值末尾多余的零。"""
     try:
         return f"{float(value):g}"
     except (TypeError, ValueError):
@@ -38,10 +38,7 @@ def _scale_text(value) -> str:
 
 
 def _pdf_scale_text(raw: str, fallback: str) -> str:
-    """缩放：认得出来且落在允许区间就存下来，否则保留原值。
-
-    校验借 pdf_opts 的 ``require_valid_pdf_options`` 走一遍，rules 只有一份。
-    """
+    """按 PDF 导出规则校验缩放值，无效时保留原值。"""
     text = (raw or "").strip()
     try:
         options = pdf_opts.require_valid_pdf_options(margin="", scale=text)
@@ -51,7 +48,7 @@ def _pdf_scale_text(raw: str, fallback: str) -> str:
 
 
 def _pdf_margin_mm_text(raw: str, fallback: str) -> str:
-    """自定义页边距：留空＝不设（用左边预设）；越界或填错则保留原值。"""
+    """自定义边距留空时使用预设，无效时保留原值。"""
     text = (raw or "").strip()
     if not text:
         return ""
@@ -63,7 +60,7 @@ def _pdf_margin_mm_text(raw: str, fallback: str) -> str:
 
 
 def _pdf_page_ranges_text(raw: str, fallback: str) -> str:
-    """页码范围：留空＝全部页；写错则保留原值（不让一次误输入清掉好设置）。"""
+    """页码范围留空时导出全部页面，无效时保留原值。"""
     text = (raw or "").strip()
     if not text:
         return ""
@@ -75,12 +72,7 @@ def _pdf_page_ranges_text(raw: str, fallback: str) -> str:
 
 
 def _max_pages_text(raw: str) -> int:
-    """页数上限：留空、非数字、负数一律当"不限"（0）。
-
-    解析只在这一处做：界面、持久化、抓取层拿到的都是同一套规则。用户把上限
-    填错时不该让整趟导出失败，也不该悄悄改成某个数 —— 回落到"不限"最接近
-    "没填"的原意，而且安全阀还在（见 ``xdao/cache.py`` 的 SAFETY_MAX_PAGES）。
-    """
+    """返回正整数页数上限，其余输入按未设置处理。抓取仍受安全上限约束。"""
     text = str(raw or "").strip()
     if not text:
         return 0
@@ -92,14 +84,8 @@ def _max_pages_text(raw: str) -> int:
 
 
 def _until_thread_text(raw: str) -> str:
-    """串号截止：能解析出串号才留下原文（网址原样存），否则当没填。
-
-    存原文而不是解析后的数字，是为了让"填网址"和"填串号"两种写法在界面上
-    原样回显；解析只有 ``cache.parse_thread_id`` 一套规则。
-    """
+    """保留有效截止串号或网址的原始写法，便于回显。"""
     text = str(raw or "").strip()
-    # 「0」不是串号（parse_thread_id 也把 0 当无效）：按没填处理，
-    # 免得存下一个 "0"，下次读回来时截止逻辑去比一个不存在的串号。
     if not text or text == "0":
         return ""
     return text if parse_thread_id(text) is not None else ""
@@ -119,7 +105,7 @@ class SettingsDialog(tk.Toplevel):
         self.transient(master)
         self.grab_set()
 
-        # 大字号跟着放宽，给标题栏与任务栏留空间。窗口再缩小时，各页独立滚动。
+        # 按字号调整宽度，预留标题栏和任务栏空间。各页独立滚动。
         scale = theme.font_scale()
         width = min(theme.gap(146 * scale), self.winfo_screenwidth() - theme.gap(16))
         height = min(theme.gap(120 * min(scale, 1.35)), self.winfo_screenheight() - theme.gap(24))
@@ -230,7 +216,7 @@ class SettingsDialog(tk.Toplevel):
         settings = self.settings
         self.proxy_var = tk.StringVar(master=self, value=settings.proxy)
         self._line(page, "代理地址", self.proxy_var)
-        self._hint(page, "例如 http://127.0.0.1:7890。留空时优先使用环境变量，未设置则直连。")
+        self._hint(page, "例如 http://127.0.0.1:7890。留空时使用环境变量中的代理，未设置则直连。")
 
         self.timeout_var = tk.StringVar(master=self, value=f"{settings.timeout:g}")
         self.retries_var = tk.StringVar(master=self, value=str(settings.retries))
@@ -253,9 +239,9 @@ class SettingsDialog(tk.Toplevel):
             workers, from_=1, to=PAGE_WORKERS_MAX, textvariable=self.page_workers_var,
             font=theme.font(), width=1,
         ).pack(fill="x")
-        self._hint(page, "长串可将请求间隔调至 0.3～0.5 秒，降低被限流的概率。")
+        self._hint(page, "导出长串时，建议将请求间隔设为 0.3～0.5 秒，减少限流。")
         self._hint(
-            page, f"默认同时抓取 {DEFAULT_PAGE_WORKERS} 页。遇到限流时自动改为逐页抓取，并保存这个设置。"
+            page, f"默认同时抓取 {DEFAULT_PAGE_WORKERS} 页。遇到限流时自动改为每次抓取 1 页并保存设置。"
         )
 
     def _build_cache(self, page: ttk.Frame) -> None:
@@ -263,11 +249,11 @@ class SettingsDialog(tk.Toplevel):
         ttk.Checkbutton(
             page, text="启用本地缓存", variable=self.use_cache_var, style="Card.TCheckbutton",
         ).pack(anchor="w")
-        self._hint(page, "再次导出时复用已下载的页面和图片，中断后可以续传。")
+        self._hint(page, "再次导出时会复用已下载的页面和图片，中断后可继续导出。")
         ttk.Separator(page).pack(fill="x", pady=(theme.gap(3), theme.gap(1)))
         self.cache_var = tk.StringVar(master=self, value=self.settings.cache_dir)
         self._line(page, "缓存目录", self.cache_var, self._choose_cache)
-        self._hint(page, "留空时使用导出目录里的 .cache 文件夹。更换导出目录后，默认缓存位置也会随之改变。")
+        self._hint(page, "留空时使用导出目录下的 .cache 文件夹，缓存位置会随导出目录改变。")
 
     def _build_export(self, page: ttk.Frame) -> None:
         settings = self.settings
@@ -275,11 +261,11 @@ class SettingsDialog(tk.Toplevel):
         self._line(page, "文件名模板", self.template_var)
         self._hint(
             page, "{title} 标题、{id} 串号、{date} 日期、{po} PO 饼干、{count} 楼层数。\n"
-            "例如 [{id}] {title}。留空时用标题，无标题时用首句。",
+            "例如 [{id}] {title}。留空时使用标题，无标题时使用首句。",
         )
         self.browser_var = tk.StringVar(master=self, value=settings.pdf_browser)
         self._line(page, "PDF 浏览器", self.browser_var, self._choose_browser)
-        self._hint(page, "用于导出 PDF 和浏览器登录。留空时先找默认浏览器，再找 Chrome 或 Edge。")
+        self._hint(page, "用于导出 PDF 和浏览器登录。留空时优先使用默认浏览器，其次尝试 Chrome 或 Edge。")
         font_row = ttk.Frame(page, style="Card.TFrame")
         font_row.pack(fill="x", pady=(theme.gap(2), 0))
         ttk.Label(font_row, text="正文字号", width=-11, style="CardHeading.TLabel").pack(side="left")
@@ -299,7 +285,7 @@ class SettingsDialog(tk.Toplevel):
         self.skip_existing_var = tk.BooleanVar(master=self, value=settings.skip_existing)
         self.merge_export_var = tk.BooleanVar(master=self, value=settings.merge_export)
         for text, variable in (
-            ("跳过已有的非空文件，接着上次的进度导出", self.skip_existing_var),
+            ("跳过已有的非空文件，继续上次的导出", self.skip_existing_var),
             ("合并为一个文件（不支持 EPUB）", self.merge_export_var),
         ):
             ttk.Checkbutton(page, text=text, variable=variable, style="Card.TCheckbutton").pack(
@@ -352,7 +338,7 @@ class SettingsDialog(tk.Toplevel):
         ):
             group = self._field(fields, index // 2, index % 2, text)
             ttk.Entry(group, textvariable=variable, width=1, font=theme.font()).pack(fill="x")
-        self._hint(page, "自定义边距优先于预设。页码可填 1-3,5，留空表示全部页。")
+        self._hint(page, "自定义边距优先于预设。缩放填 1 表示原始大小。页码可填 1-3,5，留空导出全部页面。")
         ttk.Separator(page).pack(fill="x", pady=theme.gap(2))
         self.pdf_background_var = tk.BooleanVar(master=self, value=bool(settings.pdf_background))
         ttk.Checkbutton(
@@ -385,7 +371,7 @@ class SettingsDialog(tk.Toplevel):
         settings.cache_dir = self.cache_var.get().strip()
         settings.filename_template = self.template_var.get().strip()
         settings.pdf_browser = self.browser_var.get().strip()
-        # 导出的正文字号：坏值（非数字、越界）保留原值，不把好设置抹掉。
+        # 正文字号无效或超出范围时保留原值。
         try:
             wanted = int(float(self.export_font_var.get()))
         except (TypeError, ValueError):
@@ -394,7 +380,7 @@ class SettingsDialog(tk.Toplevel):
             settings.export_font_size = wanted
         settings.skip_existing = bool(self.skip_existing_var.get())
         settings.merge_export = bool(self.merge_export_var.get())
-        # PDF 页面：写回的都是 pdf_opts 认得的取值键；坏值保留原值（不把好设置抹掉）。
+        # 下拉选项保存配置键，自定义输入无效时保留原值。
         settings.pdf_paper = _choice_key(
             pdf_opts.PAPER_LABELS, self._paper_keys, self.pdf_paper_var.get()
         )
@@ -426,9 +412,7 @@ class SettingsDialog(tk.Toplevel):
             settings.retries = max(0, min(10, int(float(self.retries_var.get()))))
         except (TypeError, ValueError):
             settings.retries = DEFAULT_RETRIES
-        # 并发抓页：填坏了就沿用原值，不要静默变成 1（用户会以为设置没保存）。
-        # 这里不吃 "2.5" 这类写法：Spinbox 里给的就是整数，带小数说明填错了，
-        # 静默截成 2 反而让人以为存进去的是 2.5。
+        # 并发页数只接受整数，超出范围时取边界值，其他输入保留原值。
         try:
             settings.page_workers = max(
                 1, min(PAGE_WORKERS_MAX, int(str(self.page_workers_var.get()).strip()))
@@ -436,6 +420,6 @@ class SettingsDialog(tk.Toplevel):
         except (TypeError, ValueError):
             pass
 
-        # v0.13.53：把写盘结果记下来 —— 写不进去时外面那句「设置已保存」就是假话。
+        # 调用方根据实际写入结果提示保存状态。
         self.saved = bool(settings.save())
         self.destroy()

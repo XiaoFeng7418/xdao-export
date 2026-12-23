@@ -1016,7 +1016,7 @@ def test_fold_buttons_when_narrow_keeps_the_primary_row_on_top(app: gui.App) -> 
     holder = _holder(app, 700)
     row = ttk.Frame(holder)
     row.pack(fill="x")
-    primary = [ttk.Button(row, text=text) for text in ("重新自检", "检查联网", "试浏览器")]
+    primary = [ttk.Button(row, text=text) for text in ("重新自检", "检查联网", "测试浏览器")]
     secondary = [ttk.Button(row, text=text) for text in ("复制结果", "关闭")]
     try:
         gui.fold_buttons_when_narrow(row, primary, secondary)
@@ -1070,8 +1070,12 @@ def test_selftest_intro_wraps_at_the_minimum_size(app: gui.App) -> None:
         _settle(app)
 
         intro = dialog.intro  # noqa: SLF001
+        description = str(intro.cget("text"))
+        assert "不联网、不修改设置" in description
+        assert "「检查联网」会访问 X 岛" in description
+        assert "临时资料目录" in description and "不影响原有登录状态" in description
         assert int(str(intro.cget("wraplength"))) <= intro.winfo_width() + 1
-        assert intro.winfo_height() > 30, "整句 1188px 塞进 456px，该换成好几行"
+        assert intro.winfo_height() > 30, "说明文字应自动换行"
         for widget in _widgets(dialog):
             if widget.winfo_class() != "TButton" or not widget.winfo_ismapped():
                 continue
@@ -1141,7 +1145,7 @@ def test_paste_dialog_keeps_the_window_open_when_there_is_no_userhash(
 
 
 def test_paste_dialog_explains_itself_at_the_minimum_size(app: gui.App) -> None:
-    """最小尺寸下两段说明都要完整可读（这是这一版真正交付的东西）。"""
+    """最小尺寸下两段说明都应完整可读。"""
     dialog = gui.PasteCookieDialog(app.root)
     try:
         dialog.geometry("560x430")
@@ -1153,7 +1157,7 @@ def test_paste_dialog_explains_itself_at_the_minimum_size(app: gui.App) -> None:
             if widget.winfo_class() == "Label" and str(widget.cget("text")).strip()
         ]
         texts = "\n".join(str(label.cget("text")) for label in labels)
-        assert "不会去翻你自己浏览器的数据" in texts
+        assert "不会读取日常浏览器" in texts and "请勿分享" in texts
         assert "F12" in texts and "应用程序 / Application" in texts
         for label in labels:
             assert int(str(label.cget("wraplength"))) <= label.winfo_width() + 1, str(
@@ -1452,7 +1456,7 @@ def test_login_dialog_demands_all_three_fields(
 
         dialog._do_login()  # noqa: SLF001
 
-        assert warned == [("提示", "请填写账号、密码和验证码。")]
+        assert warned == [("登录信息不完整", "请填写邮箱、密码和验证码。")]
     finally:
         dialog.destroy()
 
@@ -1473,7 +1477,7 @@ def test_login_dialog_waits_until_the_captcha_is_loaded(
 
         dialog._do_login()  # noqa: SLF001
 
-        assert warned == [("提示", "验证码还没加载完成，请稍候。")]
+        assert warned == [("验证码未就绪", "请等待验证码加载完成，或点击「刷新」重试。")]
     finally:
         dialog.destroy()
 
@@ -1676,7 +1680,7 @@ def test_run_network_reports_each_check(app: gui.App, monkeypatch: pytest.Monkey
     assert "[行] 二也通" in dialog.lines
     assert dialog.status_var.get() == ""
     assert dialog.net_button.calls == [("disabled",), ("!disabled",)]
-    assert "联网那两项已经测过" in app.log_text.get("1.0", "end-1c")
+    assert "联网检查已结束" in app.log_text.get("1.0", "end-1c")
 
 
 def test_run_network_does_not_hide_its_own_failure(
@@ -1692,7 +1696,7 @@ def test_run_network_does_not_hide_its_own_failure(
 
     dialog._run_network()
 
-    assert any("联网检查本身出错了" in line and "探针自己炸了" in line for line in dialog.lines)
+    assert any("联网检查出错" in line and "探针自己炸了" in line for line in dialog.lines)
 
 
 def test_offer_download_opens_the_page_when_the_user_agrees(
@@ -3774,7 +3778,7 @@ def test_carry_browser_jar_swallows_reader_and_importer_errors() -> None:
 def test_manual_userhash_warns_when_the_client_rejects_it(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """「直接粘贴饼干」：客户端不认时弹「设置失败」，窗口不关。"""
+    """客户端拒绝饼干时显示登录错误，并保留窗口。"""
     shown: list[tuple[str, str]] = []
     monkeypatch.setattr(gui, "ask_pasted_cookie", lambda parent: "USERHASH")
     monkeypatch.setattr(
@@ -3787,7 +3791,7 @@ def test_manual_userhash_warns_when_the_client_rejects_it(
 
         monkeypatch.setattr(dialog.client, "set_userhash", _boom)  # type: ignore[attr-defined]
         dialog._manual_userhash()  # noqa: SLF001
-        assert shown and shown[0][0] == "设置失败"
+        assert shown and shown[0][0] == "饼干登录失败"
         assert "这不像一块饼干" in shown[0][1]
         assert dialog.winfo_exists()
     finally:
@@ -4465,7 +4469,7 @@ def test_selftest_reports_when_every_browser_fails(app: gui.App) -> None:
 
     assert dialog._browser_busy is False
     assert lines and "[不行]" in lines[0]
-    assert "暂时用不了" in app.log_text.get("1.0", "end-1c")
+    assert "没有浏览器通过测试" in app.log_text.get("1.0", "end-1c")
 
 
 def test_selftest_copy_does_nothing_when_the_text_is_empty(app: gui.App) -> None:

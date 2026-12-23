@@ -306,7 +306,7 @@ def test_browser_login_failure_lands_in_the_run_log(monkeypatch):
     assert holder.userhash is None, "没成功就不该把饼干当成功"
     assert len(logs) == 1
     assert logs[0].endswith("Edge 刚起来就退出了（退出码 21）")
-    assert "浏览器登录没成" in logs[0]
+    assert "浏览器登录失败" in logs[0]
     # v0.13.26：子窗口还要拿主窗口的日志出口，好把「领饼干那条路」的结论当场写进去
     # （遇到问题时贴的是运行日志，那条路的原话以前只活在子窗口那行小字里）。
     assert FakeBrowserLoginDialog.made[-1].log is holder.log
@@ -402,15 +402,13 @@ def test_manual_userhash_does_nothing_when_the_paste_window_is_cancelled(monkeyp
 
 
 def test_paste_window_explains_why_and_where_to_copy(monkeypatch):
-    """提示语本身就是这次改动的交付物（讲清「弹出的浏览器使用独立资料目录」）。
-
-    要讲清两件事：①程序不碰你自己浏览器的数据；②去哪儿抄 userhash（含 F12 那条路）。
-    """
+    """粘贴窗口应说明资料隔离、隐私风险和操作步骤。"""
     why = gui.PASTE_WHY
     steps = gui.PASTE_STEPS
 
-    assert "不会去翻你自己浏览器的数据" in why
-    assert "密码" in why and "插件" in why
+    assert "独立的资料目录" in why and "不会读取日常浏览器" in why
+    assert "密码" in why and "插件" in why and "登录状态" in why
+    assert "登录凭据" in why and "请勿分享" in why
     for needle in ("F12", "应用程序 / Application", "Cookie", "userhash", "nmbxd1"):
         assert needle in steps, needle
     assert "复制" in steps
@@ -1679,15 +1677,19 @@ def test_selftest_dialog_copy_puts_the_report_on_the_clipboard(
     _isolate_settings(monkeypatch, artifacts_dir)
     app = _SelftestApp(dialog_root)
     dialog = _open_selftest(dialog_root, app)
+    clipboard = ["原有内容"]
+    monkeypatch.setattr(dialog, "clipboard_clear", clipboard.clear)
+    monkeypatch.setattr(dialog, "clipboard_append", clipboard.append)
     try:
+        expected = dialog.text.get("1.0", "end").strip()
         dialog._copy()
         status = dialog.status_var.get()
-        clipboard = dialog.clipboard_get()
     finally:
         _close(dialog)
 
-    assert "已复制" in status
-    assert "本机自检" in clipboard
+    assert "已复制" in status and "个人信息" in status
+    assert "本机自检" in expected
+    assert clipboard == [expected]
     assert app.logged, "自检结果没有写进运行日志"
 
 
@@ -1729,6 +1731,8 @@ def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
     monkeypatch.setattr(
         browser_check, "find_browser", lambda explicit=None, env=None: info
     )
+    # 即使模拟浏览器意外失败，也不能回退到本机安装的浏览器。
+    monkeypatch.setattr(browser_check, "browser_candidates", lambda head: [head])
     gate = threading.Event()
     # 先把真实现存下来：monkeypatch 之后模块属性就是替身了，
     # 替身里再调 ``browser_check.check_all`` 会自己调自己（第一次写成那样，
@@ -1759,14 +1763,15 @@ def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
         server.shutdown()
         server.server_close()
 
-    assert "试浏览器" in labels, "自检对话框里没有这个按钮"
-    assert busy_text is True, "试浏览器的时候按钮该禁用，免得点出两条后台线程"
-    assert "正在试" in busy_status, f"跑的时候该有状态提示，实际是 {busy_status!r}"
+    assert "测试浏览器" in labels
+    assert busy_text is True, "测试期间应禁用按钮，防止重复启动"
+    assert "正在测试浏览器" in busy_status
+    assert "不会登录 X 岛" in content
     assert got, f"没等到浏览器结论：{content!r}"
     assert "[可以]" in content
     assert "假浏览器" in content
     assert ready, "跑完了按钮该恢复"
-    assert any("浏览器可以用" in line for line in app.logged), app.logged
+    assert any("假浏览器 已通过启动和响应测试" in line for line in app.logged), app.logged
 
 
 def test_selftest_browser_check_says_so_when_the_probe_itself_blows_up(

@@ -15,11 +15,7 @@ if TYPE_CHECKING:
 
 
 class SelftestDialog(tk.Toplevel):
-    """环境自检：把「当前环境上哪里不对劲」摊开给用户看。
-
-    先跑本机那几项（不联网、不改任何东西），用户点了才去测接口 —— 断网时
-    本机结论照样有用，不该被联网那一步拖住。
-    """
+    """默认只检查本机环境，联网和浏览器启动测试由用户手动发起。"""
 
     def __init__(self, app: "gui.App") -> None:
         from .. import gui
@@ -27,35 +23,27 @@ class SelftestDialog(tk.Toplevel):
         super().__init__(app.root)
         gui._set_dialog_appearance(self)
         self.app = app
-        # 浏览器那一项在后台线程里跑，结果经由这个队列回到主线程
-        # （Tk 不能在别的线程里动）。
+        # 浏览器测试在后台运行，主线程从队列读取进度并更新界面。
         self._browser_queue: queue.Queue = queue.Queue()
         self._browser_busy = False
         self.title("环境自检")
-        # 卡片用 stretch=True 撑满窗口，文本区跟着长；这里给个初始大小即可，
-        # 用户拉大拉小都能用。620 高时报告一趟看得完。
         self.geometry(f"{theme.gap(165)}x{theme.gap(155)}")
-        # 最小高度要装得下窄窗口时折成两行的按钮排（实际运行环境量过：520 宽时
-        # 报告区顶部到 349，两行按钮要 74，再加卡片下边距 —— 400 高会把
-        # 「复制结果」「关闭」切掉，460 刚好留出余量）。
+        # 窄窗口需为两行按钮预留高度。
         self.minsize(theme.gap(130), theme.gap(115))
         self.transient(app.root)
 
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(2)))
         outer.pack(fill="both", expand=True)
-        # stretch=True：让卡片里的文本区长到窗口底部，而不是只占「请求高度」
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
 
         SectionHeading(card.body, "环境自检").pack(fill="x")
-        # 先给一个保守的 wraplength：说明文字要是按整句宽度申请空间，
-        # 卡片会跟着变宽，窗口反而被顶到屏幕外（实际运行中就是右侧被裁掉）。
+        # 初始化时限制行宽，布局完成后再按卡片宽度换行。
         self.intro = ttk.Label(
             card.body,
-            text="查本机：配置与缓存目录、导出目录、浏览器、导出格式。"
-            "只读不动，不会改你的设置。"
-            "「试浏览器」会真的启动一次浏览器（临时资料目录，试完就关，"
-            "不碰你自己的登录状态），用来回答「用浏览器登录为什么点不动」。",
+            text="默认检查本机配置、缓存和导出目录、浏览器及导出格式，不联网、不修改设置。\n"
+            "「检查联网」会访问 X 岛。「测试浏览器」使用临时资料目录启动浏览器，"
+            "测试后自动关闭，不影响原有登录状态。",
             style="CardMuted.TLabel",
             justify="left",
             wraplength=theme.gap(115),
@@ -65,16 +53,12 @@ class SelftestDialog(tk.Toplevel):
 
         row = ttk.Frame(card.body, style="Card.TFrame")
         row.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
-        # 五个按钮一行要 559 px，而这个窗口最小宽度是 520：交给
-        # fold_buttons_when_narrow 决定是排一行还是把后两个折到第二行。
         restart_button = ttk.Button(
             row, text="重新自检", style="Secondary.TButton", command=self._run_local
         )
-        # 联网检查单独一个按钮：它会真的去请求接口，慢的时候要等好几秒
         self.net_button = ttk.Button(row, text="检查联网", command=self._run_network)
-        # 浏览器能不能起来是另一回事：真的把浏览器启一次，慢的时候十几秒
         self.browser_button = ttk.Button(
-            row, text="试浏览器", command=self._run_browser_check
+            row, text="测试浏览器", command=self._run_browser_check
         )
         copy_button = ttk.Button(
             row, text="复制结果", style="Ghost.TButton", command=self._copy
@@ -89,8 +73,6 @@ class SelftestDialog(tk.Toplevel):
         )
 
         self.status_var = tk.StringVar(master=self, value="")
-        # 状态那行也会写长句子（「已复制到剪贴板，可以直接贴给别人看。」、
-        # 试浏览器的进度），同样跟着窗口宽度换行。
         self.status_label = ttk.Label(
             card.body,
             textvariable=self.status_var,
@@ -132,8 +114,6 @@ class SelftestDialog(tk.Toplevel):
 
         self._run_local()
 
-    # ---------- 动作 ----------
-
     def _append(self, text: str) -> None:
         self.text.configure(state="normal")
         self.text.insert("end", text.rstrip("\n") + "\n")
@@ -154,21 +134,20 @@ class SelftestDialog(tk.Toplevel):
         self._append("")
         report = preflight.run_local_checks()
         self._append(report.render())
-        # 重填之后回到开头：不清的话会停在先前批次的滚动位置，
-        # 实际运行环境截图里就出现过「第一行被顶上去看不见」（2026-10-01）。
+        # 每次自检后从报告首行开始显示。
         self.text.see("1.0")
         self.app.log(f"环境自检：{report.summary()}")
 
     def _run_network(self) -> None:
         from .. import preflight
 
-        self.status_var.set("正在检查联网…")
+        self.status_var.set("正在检查与 X 岛的连接…")
         self.net_button.state(["disabled"])
         self.update_idletasks()
         try:
             checks = preflight.run_network_checks()
-        except Exception as exc:  # noqa: BLE001 —— 自检自己出问题也要说人话
-            self._append(f"[不行] 联网检查本身出错了：{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._append(f"[不行] 联网检查出错：{type(exc).__name__}: {exc}")
         else:
             self._append("")
             for check in checks:
@@ -176,16 +155,10 @@ class SelftestDialog(tk.Toplevel):
         finally:
             self.status_var.set("")
             self.net_button.state(["!disabled"])
-        self.app.log("环境自检：联网那两项已经测过。")
+        self.app.log("环境自检：联网检查已结束，详情见自检报告。")
 
     def _run_browser_check(self) -> None:
-        """真的把浏览器启一次，回答「实际起不起得来」。
-
-        「环境自检」里的浏览器那一项只看得到「装没装」；装了却一起来就被安全
-        软件拦下时，用户点「用浏览器登录」只会看到失败。这一项把那句话补上：
-        启动、等调试端口、问一句，然后立刻关掉（临时资料目录，不碰用户的登录
-        状态）。费时以秒计，所以放后台线程，主线程只轮询结果。
-        """
+        """用临时资料目录启动浏览器，检查调试端口是否响应。"""
         from .. import gui
 
         if self._browser_busy:
@@ -193,13 +166,12 @@ class SelftestDialog(tk.Toplevel):
         from .. import browser_check
 
         self._clear()
-        self._append("正在试浏览器：要真的启动一次，慢的时候十几秒。")
+        self._append("本次测试只检查浏览器能否启动并响应，不会登录 X 岛。")
         self._append("")
         self._browser_busy = True
         self.browser_button.state(["disabled"])
-        self.status_var.set("正在试浏览器…")
-        # 设置里指定了浏览器就试那个（和「用浏览器登录」同一套挑选逻辑）；
-        # 取不到设置（测试里的替身）就留空，交给自动挑选。
+        self.status_var.set("正在测试浏览器，可能需要十几秒…")
+        # 和浏览器登录一样，优先测试设置中指定的浏览器。
         settings = getattr(self.app, "settings", None)
         explicit = getattr(settings, "pdf_browser", "") or ""
 
@@ -209,7 +181,7 @@ class SelftestDialog(tk.Toplevel):
 
             try:
                 report = browser_check.check_all(explicit or "", progress=progress)
-            except Exception as exc:  # noqa: BLE001 —— 探测自己出错也要说人话
+            except Exception as exc:  # noqa: BLE001
                 self._browser_queue.put(
                     ("error", f"{type(exc).__name__}: {exc}")
                 )
@@ -220,7 +192,7 @@ class SelftestDialog(tk.Toplevel):
         self._schedule_browser_poll()
 
     def _schedule_browser_poll(self) -> None:
-        """排下一轮轮询；窗口已经关掉就安静收摊（后台线程仍在跑，随进程结束）。"""
+        """窗口关闭后停止轮询后台测试结果。"""
         from .. import gui
 
         try:
@@ -237,7 +209,7 @@ class SelftestDialog(tk.Toplevel):
             self._schedule_browser_poll()
             return
         if kind == "progress":
-            # 进度只更新右下角那行状态，正文留给结论
+            # 进度显示在状态栏，报告只记录结果。
             self.status_var.set(str(payload))
             self._schedule_browser_poll()
             return
@@ -245,8 +217,8 @@ class SelftestDialog(tk.Toplevel):
         self.browser_button.state(["!disabled"])
         self.status_var.set("")
         if kind == "error":
-            self._append(f"[不行] 试浏览器这步自己出错了：{payload}")
-            self.app.log("环境自检：试浏览器那步出错了。")
+            self._append(f"[不行] 浏览器测试出错：{payload}")
+            self.app.log("环境自检：浏览器测试出错，详情见自检报告。")
             return
         report = payload
         self._append(report.render())
@@ -254,9 +226,9 @@ class SelftestDialog(tk.Toplevel):
         if report.ok:
             good = report.first_ok()
             name = good.name if good is not None else "浏览器"
-            self.app.log(f"环境自检：浏览器可以用（{name}）——「用浏览器登录」这条路是通的。")
+            self.app.log(f"环境自检：{name} 已通过启动和响应测试。")
         else:
-            self.app.log("环境自检：本机的浏览器都起不来，「用浏览器登录」暂时用不了。")
+            self.app.log("环境自检：没有浏览器通过测试，详情见自检报告。")
 
     def _copy(self) -> None:
         text = self.text.get("1.0", "end").strip()
@@ -264,7 +236,7 @@ class SelftestDialog(tk.Toplevel):
             return
         self.clipboard_clear()
         self.clipboard_append(text)
-        self.status_var.set("已复制到剪贴板，可以直接贴给别人看。")
+        self.status_var.set("已复制结果。分享前请检查本机路径等个人信息。")
 
     def _add_context_menu(self, widget: tk.Text) -> None:
         from .. import gui

@@ -17,37 +17,27 @@ if TYPE_CHECKING:
     from .. import gui
 
 
-# ---------- 直接粘贴饼干登录 ----------
-
-# 独立浏览器资料目录与复制 cookie 的说明。放模块级是为了能用例
-# 直接断言它讲清了没有 —— 这两句是这一版真正要交付的东西。
 PASTE_WHY = (
-    "程序不会去翻你自己浏览器的数据 —— 插件、保存的密码、登录状态都不碰。"
-    "所以这一步是「你替它抄一份」：抄的只是一个 X 岛的登录饼干，抄完就归程序自己管。"
+    "浏览器登录使用独立的资料目录，不会读取日常浏览器中的密码、插件或登录状态。"
+    "饼干是登录凭据，请勿分享或截图。"
 )
 PASTE_STEPS = (
-    "在你平时用的那个浏览器里（已经登录过 X 岛的）：\n"
-    "① 按 F12 打开开发者工具；\n"
-    "② 选「应用程序 / Application」→ 左边「Cookie」→ 点 https://www.nmbxd1.com ；\n"
-    "③ 找到 userhash 那一行，复制它的「值」（整行 userhash=… 也行）。\n"
-    "把复制到的内容粘到下面。整段 cookie 也可以，程序会自己把 userhash 摘出来。"
+    "① 在已登录 X 岛的网页按 F12 打开开发者工具。\n"
+    "② 选择「应用程序 / Application」→「Cookie」→ https://www.nmbxd1.com。\n"
+    "③ 复制 userhash 的「值」，粘贴到下方。\n"
+    "也支持 userhash=… 或整段 Cookie，建议只复制所需的值。"
 )
 
 
 class PasteCookieDialog(tk.Toplevel):
-    """把浏览器里的 cookie（或 userhash 值）粘进来，交给登录流程。
-
-    使用自定义窗口的原因是：``simpledialog.askstring`` 的提示文字不换行，而这里
-    需要说明独立资料目录的用途、cookie 的复制位置与有效格式。
-    一句挤在一行里，用户看一半就放弃了。
-    """
+    """显示隐私说明和操作步骤，接收用户粘贴的登录饼干。"""
 
     def __init__(self, master: tk.Misc) -> None:
         from .. import gui
 
         super().__init__(master)
         gui._set_dialog_appearance(self)
-        #: 摘出来的 userhash；取消或没粘东西时是 None。
+        # 只有通过校验并确认后才会设置此值。
         self.userhash: str | None = None
         self.title("直接粘贴饼干登录")
         self.transient(master)
@@ -66,7 +56,7 @@ class PasteCookieDialog(tk.Toplevel):
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
 
-        # 特大字号会将两段说明撑到 300 多像素，只让说明区滚动，保留输入框与操作栏。
+        # 大字号下只滚动说明区，确保输入框和按钮始终可见。
         holder = ttk.Frame(card.body, style="Card.TFrame", takefocus=False)
         holder.pack(fill="x")
         viewport = tk.Canvas(
@@ -146,7 +136,6 @@ class PasteCookieDialog(tk.Toplevel):
             widget.bind("<Configure>", fit_instructions, add="+")
         bind_scroll_area(viewport)
 
-        # 这一步就是「贴进来」，右键菜单里没有「粘贴」说不过去。
         menu = gui._dialog_menu(self.text)
         menu.add_command(label="粘贴", command=lambda: self.text.event_generate("<<Paste>>"))
         menu.add_command(label="复制", command=lambda: self.text.event_generate("<<Copy>>"))
@@ -175,15 +164,14 @@ class PasteCookieDialog(tk.Toplevel):
         bind_form_text(self.text, self._confirm)
 
     def _confirm(self) -> None:
-        """把粘贴框里的文字摘成 userhash；摘不出来就原地提示，不关窗口。"""
-        # 延迟导入：这个模块只管「从粘贴的文字里摘 userhash」这一件事，
-        # 界面本身不依赖它，缺了也不该影响窗口启动。
+        """校验失败时保留窗口，方便用户修改。"""
+        # 延迟导入，避免缺少浏览器组件时影响其他登录方式。
         try:
             from ..browser_login import looks_like_userhash, parse_userhash_input
-        except Exception:  # pragma: no cover - 只有裁掉了浏览器组件的版本才会走到
+        except Exception:  # pragma: no cover - 浏览器登录组件不可用
             messagebox.showwarning(
-                "这个版本里没有「浏览器登录」组件",
-                "没法从粘贴的内容里摘 userhash，请改用其它登录方式。",
+                "无法加载浏览器登录组件",
+                "当前无法验证粘贴的饼干，请改用账号登录。",
                 parent=self,
             )
             return
@@ -191,10 +179,8 @@ class PasteCookieDialog(tk.Toplevel):
         value = parse_userhash_input(self.text.get("1.0", "end"))
         if not value or not looks_like_userhash(value):
             messagebox.showwarning(
-                "没找到 userhash",
-                "粘贴的内容里没找到 userhash。\n"
-                "请确认复制的是浏览器里的整段 cookie（或至少包含 userhash=… 的那一部分），"
-                "或者照上面第 ③ 步只复制 userhash 那一行的「值」。",
+                "饼干格式无效",
+                "未找到有效的 userhash。请按第 ③ 步重新复制完整的值。",
                 parent=self,
             )
             return
@@ -203,7 +189,7 @@ class PasteCookieDialog(tk.Toplevel):
 
 
 def ask_pasted_cookie(master: tk.Misc) -> str | None:
-    """弹出「直接粘贴饼干登录」，返回摘出来的 userhash；取消或没粘东西返回 None。"""
+    """返回用户确认的 userhash，取消时返回 None。"""
     from .. import gui
 
     dialog = gui.PasteCookieDialog(master)
@@ -225,12 +211,9 @@ class LoginDialog(tk.Toplevel):
         self._pending_poll: str | None = None
         gui._set_dialog_appearance(self)
         self.client = client
-        # 「用浏览器登录」要知道把浏览器 profile 放哪、要不要走代理，都取自这份设置。
-        # 不传就自己读一次配置：老的调用方不必跟着改签名。
+        # 浏览器登录使用设置中的资料目录和代理。
         self.settings = settings if settings is not None else AppSettings.load()
-        # 主窗口：只用来把「用浏览器登录」失败的原因写进运行日志 —— 那句错误原本只
-        # 出现在子窗口的一行小字里，窗口一关就再也找不到了：出了问题回头翻日志，
-        # 里面只有自检，没有任何登录相关记录。
+        # 主窗口可选，用于记录浏览器登录结果。
         self.app = app
         self.userhash: str | None = None
         self._result_queue: queue.Queue = queue.Queue()
@@ -311,7 +294,7 @@ class LoginDialog(tk.Toplevel):
 
         account_actions = ttk.Frame(card.body, style="Card.TFrame")
         account_actions.pack(fill="x", pady=(theme.gap(1), 0))
-        ttk.Label(account_actions, text="点击验证码图片可换一张。", style="CardMuted.TLabel").pack(side="left")
+        ttk.Label(account_actions, text="点击图片刷新验证码。", style="CardMuted.TLabel").pack(side="left")
         self.login_button = ttk.Button(
             account_actions, text="登录", style="Secondary.TButton", state="disabled", command=self._do_login,
         )
@@ -320,7 +303,7 @@ class LoginDialog(tk.Toplevel):
         self.remember_var = tk.BooleanVar(master=self, value=True)
         ttk.Checkbutton(
             outer,
-            text="记住登录状态（本机保存 userhash）",
+            text="记住登录状态（在本机保存饼干）",
             variable=self.remember_var,
         ).pack(anchor="w", pady=(theme.gap(2), 0))
 
@@ -353,14 +336,14 @@ class LoginDialog(tk.Toplevel):
         if self._busy:
             return
         self._busy = True
-        # 一旦开始换图，旧图片和表单就不能再用，加载失败也不能退回旧验证码。
+        # 刷新时立即清空旧表单，防止加载失败后提交过期验证码。
         self.form = None
         self.verify_var.set("")
         self.login_button.config(state="disabled", text="登录")
         self.captcha_button.config(state="disabled", image="", text="加载中…")
         self._captcha_image = None
 
-        # 窗口关掉后请求可能还在路上，工作线程不能握住 Tk 对象的最后一个引用。
+        # 请求可能晚于窗口关闭结束，避免在工作线程中释放 Tk 对象。
         client, results = self.client, self._result_queue
 
         def work() -> None:
@@ -411,10 +394,10 @@ class LoginDialog(tk.Toplevel):
         password = self.password_var.get()
         verify = self.verify_var.get().strip()
         if not email or not password or not verify:
-            messagebox.showwarning("提示", "请填写账号、密码和验证码。", parent=self)
+            messagebox.showwarning("登录信息不完整", "请填写邮箱、密码和验证码。", parent=self)
             return
         if self.form is None:
-            messagebox.showwarning("提示", "验证码还没加载完成，请稍候。", parent=self)
+            messagebox.showwarning("验证码未就绪", "请等待验证码加载完成，或点击「刷新」重试。", parent=self)
             return
         self._busy = True
         self.login_button.config(state="disabled", text="登录中…")
@@ -458,11 +441,10 @@ class LoginDialog(tk.Toplevel):
             self._refresh_captcha()
 
     def _manual_userhash(self) -> None:
-        """账号密码登录走不通时的兜底：把浏览器里的饼干整段粘进来即可。"""
+        """使用用户确认的饼干登录。"""
         from .. import gui
 
-        # 本对话框自己 grab_set() 过，而子窗口也要用鼠标：先把 grab 放开，
-        # 等子窗口关掉再收回来（跟「用浏览器登录」同一条路子）。
+        # 打开子窗口前释放输入捕获，关闭后恢复。
         self.grab_release()
         try:
             userhash = gui.ask_pasted_cookie(self)
@@ -479,20 +461,15 @@ class LoginDialog(tk.Toplevel):
             self.userhash = userhash
             self.destroy()
         except Exception as exc:
-            messagebox.showerror("设置失败", str(exc), parent=self)
+            messagebox.showerror("饼干登录失败", str(exc), parent=self)
 
     def _open_browser_login(self) -> None:
-        """开「用浏览器登录」子窗口；成功后跟别的登录方式一样，把结果交给调用方。
-
-        本对话框自己 ``grab_set()`` 过，而子窗口也要用鼠标：先把 grab 放开，
-        等子窗口关掉再收回来（子窗口成功时会把本对话框一起关掉，那时就不用了）。
-        """
+        """在子窗口中完成浏览器登录，成功后将结果交给调用方。"""
         from .. import gui
 
         self.grab_release()
         app = getattr(self, "app", None)
-        # log=…：等待期间「领饼干那条路」的每条结论都当场写进运行日志（v0.13.26）。
-        # 以前只有「整轮没成」时外面补一笔，等待中的尝试在日志里一点痕迹都没有。
+        # 子窗口记录各次尝试，关闭后再记录最终失败原因。
         dialog = gui.BrowserLoginDialog(
             self,
             self.client,
@@ -507,14 +484,11 @@ class LoginDialog(tk.Toplevel):
                     self.grab_set()
             except tk.TclError:  # pragma: no cover - 窗口已经不可用了
                 pass
-        # 这条失败原因原本只写在子窗口的一行小字里（关掉窗口就没了）。用户要报告
-        # 问题时贴的是运行日志，所以这里补一笔：日志里那句「浏览器登录没成：…」
-        # 才是能拿去查的东西。
         failure = getattr(dialog, "failure", "")
         if failure and app is not None:
             try:
-                app.log(f"浏览器登录没成：{failure}")
-            except Exception:  # pragma: no cover - 日志写不进去不该影响登录
+                app.log(f"浏览器登录失败：{failure}")
+            except Exception:  # pragma: no cover - 记录失败不影响登录流程
                 pass
         if dialog.userhash:
             self.userhash = dialog.userhash
