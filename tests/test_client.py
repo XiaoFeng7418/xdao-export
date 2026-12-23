@@ -7,6 +7,7 @@ import time
 import io
 import threading
 import urllib.error
+import urllib.request
 import zlib
 
 import pytest
@@ -65,11 +66,25 @@ def test_set_userhash_replaces_the_previous_value():
     client = XdaoClient()
     client.set_userhash("OLDHASH")
     first = _userhash_cookies(client)
-    assert len(first) == 4
+    assert len(first) == 2
 
     client.set_userhash("NEWHASH")
     assert _userhash_cookies(client) == first  # 域名集合不变，没有叠加
     assert {cookie.value for cookie in client._jar if cookie.name == "userhash"} == {"NEWHASH"}
+
+
+@pytest.mark.parametrize(("origin", "allowed"), [
+    ("https://www.nmbxd1.com", True), ("https://api.nmb.best", True),
+    ("http://www.nmbxd1.com", False), ("https://bog.ac", False),
+    ("https://image.nmb.best", False), ("https://notnmbxd1.com", False),
+])
+def test_configured_login_uses_one_secure_value_only_on_site_requests(origin, allowed):
+    client = XdaoClient()
+    client.set_userhash("old-example")
+    client.set_userhash("new-example")
+    request = urllib.request.Request(origin + "/")
+    client._jar.add_cookie_header(request)
+    assert request.get_header("Cookie") == ("userhash=new-example" if allowed else None)
 
 
 def test_set_userhash_trims_surrounding_whitespace():
@@ -348,7 +363,7 @@ def test_import_cookies_replaces_a_stale_userhash_from_another_domain() -> None:
     要先把同名的旧值扫干净，而不是只换掉同域同路径的那一条。
     """
     client = XdaoClient()
-    client.set_userhash("OLDHASH")  # 4 个域各一条
+    client.set_userhash("OLDHASH")
     assert client.import_cookies(
         [{"name": "userhash", "value": "NEWHASH", "domain": ".nmbxd1.com", "path": "/"}]
     ) == 1

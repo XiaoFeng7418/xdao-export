@@ -469,7 +469,8 @@ class XdaoClient:
         value = userhash.strip()
         # 先清掉 jar 里所有旧的 userhash，避免同名 cookie 叠加。
         self._drop_cookies_named("userhash")
-        for domain in ("nmbxd1.com", ".nmbxd1.com", "api.nmb.best", ".api.nmb.best"):
+        # CookieJar 会同时匹配带点和不带点的域名，每个站点只登记一次。
+        for domain in (".nmbxd1.com", ".api.nmb.best"):
             cookie = Cookie(
                 version=0,
                 name="userhash",
@@ -481,7 +482,7 @@ class XdaoClient:
                 domain_initial_dot=domain.startswith("."),
                 path="/",
                 path_specified=True,
-                secure=False,
+                secure=True,
                 expires=None,
                 discard=True,
                 comment=None,
