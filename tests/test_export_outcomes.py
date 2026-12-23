@@ -8,7 +8,154 @@ import pytest
 
 from xdao import gui
 
-from .test_gui_entry import _drain, _fake_app, _patch_gui_export_with_note
+from .test_gui_entry import _SyncThread, _drain, _fake_app, _patch_gui_export_with_note
+
+
+@pytest.fixture
+def partial_export(artifacts_dir, monkeypatch):
+    """真实写入本地 TXT，用替身代替网络、窗口、登录。"""
+    result = SimpleNamespace(
+        meta=SimpleNamespace(thread_id=50000001, title="测试串", po_hash="PO", site="xdao", pages=100),
+        posts=[], reason="抓取结束", retry_note="第 101 页与第 100 页的回复完全重复。",
+        truncated=True, failed_pages=[101], suggest_login=True,
+    )
+    fetcher = SimpleNamespace(fetch=Mock(return_value=result))
+    monkeypatch.setattr(gui, "CachedThreadFetcher", Mock(return_value=fetcher))
+    monkeypatch.setattr(gui.threading, "Thread", _SyncThread)
+    for action in ("showinfo", "showwarning", "askyesno"):
+        monkeypatch.setattr(gui.messagebox, action, Mock(return_value=False))
+    app = _fake_app(artifacts_dir)
+    app.settings.userhash = "TESTHASH"
+    app.current_format = lambda: "txt"
+    app._finish = lambda *args: gui.App._finish(app, *args)
+    app.start = Mock()
+    app.open_login = Mock()
+    return app, result
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("accept", [False, True])
+def test_classic_offers_login_once_after_writing_a_partial_file(
+    partial_export, artifacts_dir, merge, accept
+):
+    app, result = partial_export
+    app.settings.merge_export = merge
+    gui.messagebox.askyesno.return_value = accept
+
+    def check_idle():
+        assert not app._exporting and app._export_stop is None
+
+    app.open_login.side_effect = check_idle
+    urls = ["50000001"]
+    gui.App.start(app, urls)
+    gui.messagebox.askyesno.assert_not_called()
+    app.open_login.assert_not_called()
+    saved, = artifacts_dir.glob("*（未完整）.txt")
+    before = saved.read_bytes()
+    assert before
+    gui.App._poll_export(app)
+
+    gui.messagebox.askyesno.assert_called_once()
+    (_, message), options = gui.messagebox.askyesno.call_args
+    assert result.retry_note in message and str(artifacts_dir) in message
+    assert "登录" in message and "开始导出" in message
+    assert options["default"] == gui.messagebox.NO and options["parent"] is app.root
+    gui.messagebox.showwarning.assert_not_called()
+    gui.messagebox.showinfo.assert_not_called()
+    assert app.open_login.call_count == int(accept)
+    assert not app._exporting and app._export_stop is None
+    assert app._activity_state[2:5] == ("warn", 0, 1)
+    app.start.assert_not_called()
+    assert saved.read_bytes() == before and urls == ["50000001"] and app.settings.userhash == "TESTHASH"
+
+
+@pytest.mark.parametrize("case", [
+    "ordinary", "bog", "batch", "cutoff", "skipped", "failed", "merge-skipped", "merge-failed",
+    "cancel", "closing",
+])
+def test_classic_does_not_offer_login_for_other_outcomes(partial_export, artifacts_dir, case, monkeypatch):
+    app, result = partial_export
+    urls = ["50000001"]
+    if case == "ordinary":
+        result.suggest_login = False
+    elif case == "bog":
+        result.meta.site = "bog"
+    elif case in ("batch", "cutoff"):
+        urls.append("50000002")
+        if case == "cutoff":
+            app.until_thread_id = lambda: 50000001
+    elif case == "skipped":
+        app.settings.skip_existing = True
+        (artifacts_dir / "测试串.txt").write_text("已存在", encoding="utf-8")
+    elif case in ("failed", "merge-skipped", "merge-failed"):
+        app.settings.merge_export = case.startswith("merge-")
+        exporter = Mock(supports_merge=True, last_skipped=case == "merge-skipped")
+        if case == "merge-skipped":
+            exporter.save_many.return_value = artifacts_dir / "已有文件.txt"
+        else:
+            exporter.save.side_effect = exporter.save_many.side_effect = OSError("写入失败")
+        monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
+    elif case == "closing":
+        app._closing = True
+    gui.App.start(app, urls)
+    if case == "cancel":
+        gui.App.cancel_export(app)  # 工作线程已写盘，主线程还没收到 done。
+    gui.App._poll_export(app)
+
+    gui.messagebox.askyesno.assert_not_called()
+    app.open_login.assert_not_called()
+    app.start.assert_not_called()
+    if case in ("skipped", "merge-skipped"):
+        gui.messagebox.showinfo.assert_called_once()
+        assert not list(artifacts_dir.glob("*（未完整）.txt"))
+    elif case != "closing":
+        gui.messagebox.showwarning.assert_called_once()
+
+
+@pytest.mark.parametrize("limit, missing, expected_success", [
+    (100, [], True), (0, [], False), (200, [], False), (100, [30], False),
+])
+def test_classic_only_treats_the_requested_page_range_as_complete(
+    partial_export, artifacts_dir, limit, missing, expected_success
+):
+    app, result = partial_export
+    app.max_pages_limit = lambda: limit
+    result.failed_pages = missing
+    result.suggest_login = not missing  # 无实际缺页，哪怕抓取层误标也不应弹登录。
+    result.retry_note = "第 30 页抓取失败。" if missing else "本次页数上限为 100 页。"
+    gui.App.start(app, ["50000001"])
+    gui.App._poll_export(app)
+
+    gui.messagebox.askyesno.assert_not_called()
+    if expected_success:
+        gui.messagebox.showinfo.assert_called_once()
+        gui.messagebox.showwarning.assert_not_called()
+        logs = "\n".join(app.logs)
+        assert "前 100 页" in logs and "缺页" not in logs
+        assert app._activity_state[2:5] == ("ok", 1, 1)
+        assert not list(artifacts_dir.glob("导出报告-*.txt"))
+    else:
+        gui.messagebox.showwarning.assert_called_once()
+        assert app._activity_state[2:5] == ("warn", 0, 1)
+        assert list(artifacts_dir.glob("导出报告-*.txt"))
+
+
+def test_classic_page_limit_keeps_the_missing_images_report(partial_export, artifacts_dir, monkeypatch):
+    app, result = partial_export
+    app.max_pages_limit = lambda: 100
+    result.failed_pages = []
+    exporter = Mock(last_skipped=False, missing_images=["missing.jpg"])
+    exporter.save.return_value = artifacts_dir / "测试串.html"
+    monkeypatch.setattr(gui, "create_exporter", Mock(return_value=exporter))
+
+    gui.App.start(app, ["50000001"])
+    gui.App._poll_export(app)
+
+    gui.messagebox.askyesno.assert_not_called()
+    gui.messagebox.showwarning.assert_not_called()
+    report, = artifacts_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert "missing.jpg" in text and "缺页：" not in text
 
 
 def test_classic_worker_uses_only_the_options_captured_at_start(artifacts_dir, monkeypatch):

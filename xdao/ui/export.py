@@ -12,7 +12,8 @@ from ..cache import filter_until_thread_id
 from ..cancel import ExportCancelled
 from ..client import XdaoError
 from ..export_report import (
-    ReportEntry, finish_merged_report, incomplete_note, take_missing_images, write_report,
+    ReportEntry, finish_merged_report, incomplete_note, reached_requested_limit,
+    take_missing_images, write_report,
 )
 from ..exporters import ThreadData
 from ..human import duration as human_duration
@@ -225,9 +226,10 @@ class ExportController:
 
             succeeded = 0
             failed: list[str] = []
-            # 抓下来但明确不完整的串（缺页/撞上页数上限）：产物已经写出去了，
+            # 抓下来但明确不完整的串（缺页/撞上安全上限）：产物已经写出去了，
             # 所以要单独收集，在结束时的汇总里提醒用户"这几份别当全的用"。
             incomplete: list[str] = []
+            suggest_login = False
             # 缺页/缺图的清单：结束时落成一份文本，程序关了之后也还能核对。
             report_entries: list[ReportEntry] = []
             cancelled = False
@@ -265,8 +267,11 @@ class ExportController:
                         f"[{index}/{len(urls)}] No.{thread.thread_id} "
                         f"{len(thread.posts)} 楼 · {result.reason}"
                     )
-                    missing = incomplete_note(result)
-                    if missing:
+                    limited = reached_requested_limit(result, max_pages)
+                    missing = "" if limited else incomplete_note(result)
+                    if limited:
+                        queue_log(f"[{index}/{len(urls)}] 已按设置抓取前 {max_pages} 页。")
+                    elif missing:
                         queue_log(f"[{index}/{len(urls)}] 注意：{missing}")
                     elif getattr(result, "retry_note", ""):
                         queue_log(f"[{index}/{len(urls)}] {result.retry_note}")
@@ -296,6 +301,11 @@ class ExportController:
                     report_entries.append(report)
                     if report.note:
                         incomplete.append(f"{thread.thread_id}：{report.note}")
+                        suggest_login = (
+                            len(urls) == 1 and not skipped and thread.site == "xdao"
+                            and thread.has_failed_pages
+                            and bool(getattr(result, "suggest_login", False))
+                        )
                 except ExportCancelled:
                     # 取消不是失败：已经导出的文件保留，剩下的串不再处理。
                     cancelled = True
@@ -355,9 +365,10 @@ class ExportController:
             if report_path is not None:
                 queue_log(f"缺页/缺图的清单已写入：{report_path.name}")
 
-            send(
-                ("done", (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled))
-            )
+            # 合并保存跳过、失败或取消时，没有本次写出的缺页文件可补抓。
+            done = (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled)
+            offer = suggest_login and succeeded == 1 and bool(incomplete) and not cancelled
+            send(("done", (*done, True) if offer else done))
 
         def worker() -> None:
             # 这个线程里任何漏出来的异常都会让打包版弹出「Unhandled exception in script」
@@ -453,9 +464,13 @@ class ExportController:
         elapsed: float,
         incomplete: list[str] | None = None,
         cancelled: bool = False,
+        suggest_login: bool = False,
     ) -> None:
         from .. import gui
 
+        # 在工作线程写完文件、主线程消费 done 之前，用户仍然可以点取消。
+        stop = getattr(self, "_export_stop", None)
+        cancelled = cancelled or (stop is not None and stop.is_set())
         self._exporting = False
         self._export_stop = None
         self._last_failed = list(failed)
@@ -490,10 +505,21 @@ class ExportController:
             retry = "补抓缺页时，请关闭「已存在就跳过」，重新导出对应的串。"
             if failed:
                 retry += "\n「重试失败项」只会重跑失败的串。"
-            messagebox.showwarning(
-                title,
-                f"{summary}。\n\n{details}\n\n{retry}\n\n文件在：\n{output_dir}",
-            )
+            if getattr(self, "_closing", False):
+                return
+            if suggest_login and not cancelled and succeeded == total == 1 and not failed:
+                if messagebox.askyesno(
+                    title,
+                    f"{summary}。\n\n{details}\n\n部分内容已保存到：\n{output_dir}\n\n"
+                    "登录后，请关闭「已存在就跳过」，再点「开始导出」。\n现在打开 X 岛登录窗口吗？",
+                    parent=self.root, icon=messagebox.WARNING, default=messagebox.NO,
+                ):
+                    self.open_login()
+            else:
+                messagebox.showwarning(
+                    title,
+                    f"{summary}。\n\n{details}\n\n{retry}\n\n文件在：\n{output_dir}",
+                )
             return
         if cancelled:
             self.progress_var.set(f"已取消：完成 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")

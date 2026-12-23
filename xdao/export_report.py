@@ -22,6 +22,16 @@ REPORT_PREFIX = "导出报告"
 MAX_IMAGES = 20
 
 
+def reached_requested_limit(result: object, max_pages: int) -> bool:
+    """用户指定的范围已完整抓完。默认安全上限或提前中断仍需提醒。"""
+    return (
+        max_pages > 0
+        and bool(getattr(result, "truncated", False))
+        and not getattr(result, "failed_pages", None)
+        and getattr(getattr(result, "meta", None), "pages", None) == max_pages
+    )
+
+
 def incomplete_note(result: object) -> str:
     """补抓成功只记日志。旧调用方没有 truncated 时沿用原来的说明。"""
     missing = getattr(result, "failed_pages", None)
@@ -159,4 +169,7 @@ def write_report(
         return path
 
 
-__all__ = ["MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "finish_merged_report", "incomplete_note", "render", "take_missing_images", "write_report"]
+__all__ = [
+    "MAX_IMAGES", "REPORT_PREFIX", "ReportEntry", "finish_merged_report", "incomplete_note",
+    "reached_requested_limit", "render", "take_missing_images", "write_report",
+]
