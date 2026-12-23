@@ -97,6 +97,7 @@ class ThreadMeta:
     po_hash: str
     reply_count: int
     page: int = 1
+    # fetch_meta 返回首页声明的总页数。fetch 返回本次保留的最大页号，中间缺页见 failed_pages。
     pages: int = 1
     site: str = "xdao"
 
@@ -531,25 +532,30 @@ class CachedThreadFetcher:
             check_cancel(self.stop)
             raw = cache.load_page(number)
             if raw is None:
+                cache.pages = number - 1
                 break
             try:
                 payload = self._adapter.normalize_page(self._client, raw, number)
             except (XdaoError, TypeError, ValueError, KeyError):
+                cache.pages = number - 1
                 break
             posts = payload.get("posts")
             if not isinstance(posts, list) or not posts:
+                cache.pages = number - 1
                 break
             if number > 1:
                 # 限页抓取或补抓失败后，串级计数可能已经更新，要看该页下载时的记录。
                 old_pages = self._adapter.page_count(payload)
                 if number == pages:
-                    if old_pages != pages or self._adapter.reply_count(payload) != replies:
-                        break
                     # 旧版本校验到编辑后可能只保存了新指纹，没有回写正文。
                     if (
                         cache.last_page_count == number and cache.last_page_hash
                         and cache.last_page_hash != ThreadCache.hash_payload(payload)
                     ):
+                        cache.pages = number - 1
+                        break
+                    if old_pages != pages or self._adapter.reply_count(payload) != replies:
+                        # 旧版末页完整但已过时，重抓失败时可保留上一次的快照。
                         break
                 elif len(posts) == 1 or (number == old_pages and len(posts) < len(first["posts"])):
                     # 跨页增长：原本未满的尾页可能刚刚填满，满页则不重复下载。
@@ -642,6 +648,9 @@ class CachedThreadFetcher:
                 try:
                     fresh_last = self._fetch_page(thread_id, page_count)
                     self._raise_if_error(fresh_last, thread_id)
+                    if len(fresh_last.get("posts") or []) <= 1 and len(cached_pages[page_count]["posts"]) > 1:
+                        verification_error = f"校验失败：第 {page_count} 页未返回回复"
+                        raise XdaoError(verification_error)
                     original = self._record_replies(page_count, fresh_last)
                     if original is not None:
                         verification_error = f"校验失败：第 {page_count} 页与第 {original} 页重复"
@@ -708,8 +717,7 @@ class CachedThreadFetcher:
         reused = 0
         fetched = 0
         pages_to_fetch: list[int] = []
-        # 第 1 页由当前批次的首页请求提供，且必须写进缓存，
-        # 否则缓存永远缺第 1 页，后续每次都判定为"缓存不完整"而全量重抓。
+        # 第 1 页由当前批次的首页请求提供，组装时再与串状态一同保存。
         # 循环只走到 `requested_pages`（已被页数上限压过），这样第 2 页之后
         # 越界的页根本不会进队列；队列里也不会有"已经有的页"被重复请求。
         for page in range(2, requested_pages + 1):
@@ -722,8 +730,6 @@ class CachedThreadFetcher:
                 pages_to_fetch.append(page)
 
         payloads[1] = first
-        if self.use_cache:
-            cache.store_page(1, first)
 
         # 跨过第 100 页时，先单独检查需要下载的第一张后续页（通常是第 101 页）。
         # 通过后才并行下载其余页，避免一口气请求数百次相同的内容。
@@ -739,26 +745,27 @@ class CachedThreadFetcher:
         # 所有页一起丢掉。原因：接口偶发超时/限流/返回空壳时，旧行为会静默
         # 少抓一大截，用户拿到的产物缺页却看不出来。
         failed: set[int] = set()
-        attempted = 0
         blocked = None
+        empty_page = None
         for page in pages_to_fetch:
             check_cancel(self.stop)
-            attempted = page
             status = self._process_page(
                 thread_id, page, payloads, cache=cache, failed=failed
             )
             if status == "ok":
                 fetched += 1
             elif status == "end":
+                if page not in payloads:
+                    # 首页仍有后文却只返回主帖。保留正常空末页，异常空页必须标记缺页。
+                    blocked = empty_page = page
                 break
             elif page in self._repeated_pages or (probe and page in (_XDAO_PAGE_BOUNDARY, probe)):
                 # 重复页和分页边界立即补抓；普通网络失败仍在第一遍结束后统一补抓。
                 failed.discard(page)
                 pending = {page}
-                retried, _ = self._retry_failed_pages(
+                fetched += self._retry_failed_pages(
                     thread_id, page_count, payloads, cache=cache, failed=pending
                 )
-                fetched += retried
                 if pending:
                     blocked = page
                     break
@@ -766,11 +773,9 @@ class CachedThreadFetcher:
                 self._prefetch_pages(thread_id, [p for p in pages_to_fetch if p > page])
 
         if failed and self.retry_attempts:
-            retried, retry_reach = self._retry_failed_pages(
+            fetched += self._retry_failed_pages(
                 thread_id, page_count, payloads, cache=cache, failed=failed
             )
-            fetched += retried
-            attempted = max(attempted, retry_reach)
 
         if blocked is not None:
             failed.add(blocked)
@@ -783,25 +788,7 @@ class CachedThreadFetcher:
             reused = sum(1 for p in payloads if p != 1 and p in cached_pages)
             fetched = len(payloads) - 1 - reused
 
-        # 只在"确实试过的页"里统计缺页：报出来的每一页都得是真抓过又失败的，
-        # 否则「第 12 页没抓到」这种话会冤枉一堆根本没请求过的页。
-        # pages_to_fetch 是自第 2 页起的连续区间，失败页是跳过而不是终止循环，
-        # 所以 attempted 一定覆盖 [2, attempted]，统计不会有漏。
-        attempts = len(pages_to_fetch)
-        missing = sorted(page for page in range(1, attempted + 1) if page not in payloads)
-        if attempts >= 3 and len(failed) >= max(2, int(attempts * 0.5)):
-            # 试过的页里有一半以上都失败：多半是网络断了/被限流，不是单页偶发。
-            # 只报"抓过又失败的那几页"会让用户以为只差一两页，其实后面全没试过；
-            # 把收尾点之后的页也算进缺页里（收尾点 ≤ 最大失败页 + 失败页数，
-            # 因为失败页是流水账、跳过的页之间最多隔着"失败页个数"页）。
-            stop_at = max(missing) + len(failed)
-            failed.update(
-                page
-                for page in range(1, min(requested_pages, stop_at) + 1)
-                if page not in payloads
-            )
-            missing = sorted(failed)
-
+        # failed 只记录实际尝试后失败的页。提前停止时另报最后保留页和总页数。
         reason = (
             "首次抓取"
             if reused == 0
@@ -817,6 +804,7 @@ class CachedThreadFetcher:
             previous_reply_count=cache.reply_count,
             previous_post_ids=previous_ids,
             failed_pages=failed,
+            empty_page=empty_page,
             page_count=page_count,
             requested_pages=requested_pages,
         )
@@ -890,9 +878,8 @@ class CachedThreadFetcher:
     ) -> str:
         """抓一页并解析，返回 ``"ok"`` / ``"fail"`` / ``"end"``。
 
-        这里**不再直接 break**：失败（``"fail"``）只是把页号丢进重试队列。
-        真正"到末尾了"的信号（第 2 页起只有主帖、解析后没有回复）返回
-        ``"end"`` —— 那不是错误，重试也没有意义。
+        失败（``"fail"``）把页号丢进重试队列。只有主帖时返回 ``"end"``，
+        调用方按本页是否写入 payloads 区分正常空末页与意外中断。
         """
         self._last_page_error = ""
         self._notify(f"正在抓取第 {page} 页…")
@@ -930,9 +917,9 @@ class CachedThreadFetcher:
             self._last_page_error = str(exc)
             return "fail"
         if page > 1 and len(parsed["posts"]) <= 1:
-            # 串末页可能只有主帖。若比首页声明的末页更早结束，不能缓存空壳，
-            # 也不能用它覆盖历史页，否则日后抓取可能永远漏掉这里的回复。
-            if not parsed["posts"] or page < self._adapter.page_count(payloads[1]):
+            # 新串末页可能只有主帖。若内容提前结束，或回复增长后原末页反而变空，
+            # 不能用空壳覆盖缓存。删帖、损坏和重复页已在读缓存时缩短了 cache.pages。
+            if not parsed["posts"] or page < self._adapter.page_count(payloads[1]) or page == cache.pages:
                 return "end"
         original = self._record_replies(page, raw)
         if original is not None:
@@ -957,15 +944,14 @@ class CachedThreadFetcher:
         *,
         cache: ThreadCache,
         failed: set[int],
-    ) -> tuple[int, int]:
-        """补抓失败页；返回 ``(补上的页数, 补抓时请求到的最大页号)``。
+    ) -> int:
+        """补抓失败页，返回补上的页数。
 
         每一轮只等一次 ``retry_delay``：服务器忙时连着敲反而更糟。
         最后一轮仍失败的页留在 ``failed`` 里，由 :meth:`_assemble` 报到
         界面/日志上 —— 缺页这件事必须让用户看见。
         """
         fetched = 0
-        reach = 0
         for round_no in range(1, self.retry_attempts + 1):
             check_cancel(self.stop)
             pending = sorted(page for page in failed if page <= page_count)
@@ -979,13 +965,12 @@ class CachedThreadFetcher:
             if self.retry_delay:
                 time.sleep(self.retry_delay)
             for page in pending:
-                reach = max(reach, page)
                 if self._process_page(
                     thread_id, page, payloads, cache=cache, failed=failed
                 ) == "ok":
                     fetched += 1
                     self._retried_ok += 1
-        return fetched, reach
+        return fetched
 
     # ---------- 组装 ----------
 
@@ -1001,6 +986,7 @@ class CachedThreadFetcher:
         previous_reply_count: int | None = None,
         previous_post_ids: set[str] | None = None,
         failed_pages: set[int] | None = None,
+        empty_page: int | None = None,
         page_count: int = 0,
         requested_pages: int = 0,
     ) -> CachedThread:
@@ -1062,18 +1048,25 @@ class CachedThreadFetcher:
         if previous_reply_count is not None and reply_count > previous_reply_count:
             changed = True
 
-        if self.use_cache:
+        missing = sorted(failed_pages or ())
+        # 成品可以保留缺页后抓到的内容，缓存只能承诺从首页开始的连续范围。
+        contiguous = min(last_page, missing[0] - 1) if missing else last_page
+        # 读缓存时已剔除损坏、重复和因删帖失效的范围。更新旧末页失败时，
+        # 保留原有完整快照，下次根据旧页的回复数和页数重新判断是否需要补抓。
+        keep_previous = bool(missing) and contiguous < cache.pages
+        if self.use_cache and not keep_previous:
+            if previous_reply_count is not None:
+                cache.store_page(1, payloads[1])
             cache.reply_count = reply_count
-            # 从实际装配的页推算连续范围，避免再读一遍全部页文件，尤其是限页导出时。
-            # 主动限页不缩短已知范围；缺页和写入失败则不能把旧文件当作本次的成果。
             if cache.write_error:
                 cache.pages = 0
-            elif failed_pages:
-                cache.pages = min(failed_pages) - 1
-            else:
-                cache.pages = max(cache.pages, last_page)
-            cache.last_page_hash = ThreadCache.hash_payload(payloads[last_page])
-            cache.last_page_count = last_page
+                cache.last_page_hash = ""
+                cache.last_page_count = 0
+            elif contiguous >= cache.pages:
+                # 主动限页时不覆盖更长的缓存和它的末页校验信息。
+                cache.pages = contiguous
+                cache.last_page_hash = ThreadCache.hash_payload(payloads[contiguous])
+                cache.last_page_count = contiguous
             cache.last_fetch_at = time.time()
             cache.fingerprints.update(fingerprints)
             cache.save()
@@ -1090,43 +1083,14 @@ class CachedThreadFetcher:
         # 「换了缓存目录」这类说明要一直带着走；真正的写入失败优先显示。
         warning = cache.write_error or self.cache_note
 
-        missing = sorted(int(page) for page in (failed_pages or ()))
-        last_page = max(payloads) if payloads else 0
-        # 产物不完整有两种来源：补抓之后仍缺页，或者撞上页数上限没抓完。
-        # 后者就是"最后一页没到接口说的总页数"：抓取流程结束了却没抓满，
-        # 只可能是被页数上限（或那道安全阀）挡住的 —— 接口说到头时会走 end
-        # 分支，那时最后一页正等于总页数。这里不去看抓取循环里的标志，
-        # 所以补抓救回来的页也改变不了这个判断。
-        capped = page_count > last_page
-        truncated = bool(missing) or capped
+        truncated = bool(missing) or last_page < page_count
         retry_note = ""
-        if self._repeated_pages:
-            page = min(self._repeated_pages)
-            original = self._repeated_pages[page]
-            retry_note = (
-                f"第 {page} 页与第 {original} 页的回复完全重复，未能取得第 {page} 页。"
-                f"首页显示共 {page_count} 页，这次只抓到第 {last_page} 页，内容不完整。"
-                "请确认能正常查看后续页面后重试。"
+        if truncated:
+            retry_note = self._recovery_note(
+                missing, empty_page=empty_page, last_page=last_page, page_count=page_count,
+                requested_pages=requested_pages, cache_available=self.use_cache and not cache.write_error,
             )
-        elif missing:
-            shown = "、".join(str(page) for page in missing[:8])
-            more = f" 等 {len(missing)} 页" if len(missing) > 8 else ""
-            reason_text = f"（最近一次失败原因：{self._last_page_error}）" if self._last_page_error else ""
-            # 说明"整份产物只到第几页"：缺页后面的页会整段消失，只说"少了第 3 页"
-            # 会低估损失（用户实测过：以为只差一页，其实后面半篇都没了）。
-            stopped = f"这份产物只到第 {last_page} 页" if last_page else "这份产物没有抓到内容"
-            retry_note = (
-                f"第 {shown}{more} 页补抓 {self.retry_attempts} 次仍未成功{reason_text}："
-                f"{stopped}，缺页后面的内容不会出现在成品里。"
-                "稍后请再导一次，通常就能补齐"
-                "（已经抓下来的页都存进缓存了，重跑只会补缺的那些页）。"
-            )
-        elif capped:
-            retry_note = (
-                f"这次只抓到第 {last_page} 页（这次要抓的范围比这长），剩下的页没有抓："
-                "可以用「抓取范围 → 指定页码」分批导出，或把页数上限调大后重跑。"
-            )
-        elif getattr(self, "_retried_ok", 0):
+        elif self._retried_ok:
             retry_note = f"有 {self._retried_ok} 页第一次没抓下来，补抓成功。"
 
         return CachedThread(
@@ -1144,3 +1108,38 @@ class CachedThreadFetcher:
             retry_note=retry_note,
             truncated=truncated,
         )
+
+    def _recovery_note(
+        self, missing: list[int], *, empty_page: int | None, last_page: int,
+        page_count: int, requested_pages: int, cache_available: bool,
+    ) -> str:
+        """区分实际失败、提前结束和主动限页，说明本次保留的范围及重试方式。"""
+        notes = []
+        if self._repeated_pages:
+            page = min(self._repeated_pages)
+            original = self._repeated_pages[page]
+            notes.append(f"第 {page} 页与第 {original} 页的回复完全重复。")
+            if self._adapter.name == "xdao" and page > _XDAO_PAGE_BOUNDARY:
+                notes.append("请尝试在应用内重新登录 X 岛，确认能查看后续页面。")
+        if empty_page:
+            notes.append(f"第 {empty_page} 页未返回回复，抓取提前结束。")
+        failed = [p for p in missing if p not in self._repeated_pages and p != empty_page]
+        if failed:
+            shown = "、".join(str(p) for p in failed[:8])
+            more = f"等 {len(failed)} 页" if len(failed) > 8 else ""
+            detail = f"（最近一次失败原因：{self._last_page_error}）" if self._last_page_error else ""
+            notes.append(f"第 {shown} 页{more}补抓 {self.retry_attempts} 次仍未成功{detail}。")
+
+        if missing and last_page > missing[0]:
+            notes.append(f"首页显示共 {page_count} 页，已保留缺页后成功抓到的内容，最后到第 {last_page} 页。")
+        else:
+            notes.append(f"首页显示共 {page_count} 页，这次只抓到第 {last_page} 页。")
+        if requested_pages < page_count:
+            notes.append(f"本次页数上限为 {requested_pages} 页。")
+            if page_count > SAFETY_MAX_PAGES:
+                notes.append(f"填 0 时默认安全上限为 {SAFETY_MAX_PAGES} 页，请核实总页数后调大「最多页数」。")
+            else:
+                notes.append("如需全部页面，请将「最多页数」设为 0。")
+        cache_tip = "保留缓存，" if cache_available else ""
+        notes.append(f"请{cache_tip}关闭「跳过已有」后再导一次。")
+        return "".join(notes)

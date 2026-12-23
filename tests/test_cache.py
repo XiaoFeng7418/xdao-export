@@ -338,6 +338,55 @@ def test_tail_change_outside_page_limit_is_found_when_limit_is_lifted(artifacts_
     assert api.requests == [(7001, 1), (7001, 3)] and full.posts[-1].id == 107
 
 
+def test_page_limit_preserves_the_full_tail_fingerprint(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    full = ThreadCache.load(artifacts_dir, 7001)
+    original = full.page_path(3).read_bytes()
+    api.pages[3]["Replies"][-1]["content"] = "末页修订"
+    fetcher.fetch(7001, verify_cached=True)
+    verified = ThreadCache.load(artifacts_dir, 7001)
+
+    fetcher.fetch(7001, max_pages=2)
+    limited = ThreadCache.load(artifacts_dir, 7001)
+    assert limited.pages == limited.last_page_count == 3
+    assert limited.last_page_hash == verified.last_page_hash
+
+    full.page_path(3).write_bytes(original)  # 页文件意外回退时仍能通过末页指纹发现。
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts[-1].content == "末页修订"
+    assert api.requests == [(7001, 1), (7001, 3)]
+
+
+@pytest.mark.parametrize("new_page", [False, True])
+def test_repeated_tail_refresh_keeps_previous_snapshot_and_retries(artifacts_dir, new_page):
+    api = build_three_page_api()
+    api.pages[1]["ReplyCount"] = 5
+    api.pages[3] = make_page(7001, 3, [make_reply(105)], reply_count=5, page_count=3)
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    files = (cache.path, cache.page_path(1), cache.page_path(3))
+    original = [path.read_bytes() for path in files]
+
+    total = 4 if new_page else 3
+    replies = 7 if new_page else 6
+    api.pages[1].update(ReplyCount=replies, PageCount=total)
+    api.pages[3] = api.pages[2]
+    result = fetcher.fetch(7001)
+    assert result.failed_pages == [3] and result.meta.pages == 2 and result.truncated
+    assert [path.read_bytes() for path in files] == original
+
+    api.pages[3] = make_page(7001, 3, [make_reply(105), make_reply(106)], reply_count=replies, page_count=total)
+    if new_page:
+        api.pages[4] = make_page(7001, 4, [make_reply(107)], reply_count=7, page_count=4)
+    api.requests.clear()
+    recovered = fetcher.fetch(7001)
+    assert [p for _, p in api.requests] == ([1, 3, 4] if new_page else [1, 3])
+    assert not recovered.truncated and len(recovered.posts) == replies + 1
+
+
 def test_main_post_edit_is_not_reported_again_from_old_middle_pages(artifacts_dir):
     api = build_three_page_api()
     fetcher = make_fetcher(api, artifacts_dir)
@@ -545,6 +594,10 @@ def test_cache_survives_short_page(artifacts_dir):
     result = fetcher.fetch(7001)
     assert api.requests == [(7001, 1), (7001, 2)]
     assert len(result.posts) == 2
+    assert result.truncated and result.failed_pages == [2] and result.meta.pages == 1
+    assert "第 2 页" in result.retry_note and "未返回回复" in result.retry_note
+    assert "页数上限" not in result.retry_note
+    assert ThreadCache.load(artifacts_dir, 7001).load_page(2) is None
 
 
 def test_corrupt_page_file_falls_back_to_download(artifacts_dir):
@@ -820,6 +873,9 @@ def test_repeated_page_100_stops_before_requesting_the_rest(artifacts_dir, worke
     assert result.truncated and result.failed_pages == [101]
     assert result.meta.pages == 100
     assert "重复" in result.retry_note and "100" in result.retry_note and "101" in result.retry_note
+    assert "281" in result.retry_note and "应用内" in result.retry_note and "登录" in result.retry_note
+    assert "跳过已有" in result.retry_note and "过期" not in result.retry_note
+    assert ("保留缓存" in result.retry_note) == use_cache
     assert max(p for _, p in api.requests) == 101
     if use_cache:
         cache = ThreadCache.load(artifacts_dir, 7001)
@@ -934,12 +990,53 @@ def test_repeated_page_during_verification_never_replaces_valid_tail(artifacts_d
     assert api.requests == [(7001, 1)]
 
 
+def test_empty_verification_result_does_not_erase_cached_replies(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[3]["Replies"] = []
+    result = fetcher.fetch(7001, verify_cached=True)
+    assert "校验失败" in result.reason and not result.truncated
+    assert result.posts[-1].id == 106
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts[-1].id == 106
+    assert api.requests == [(7001, 1)]
+
+
+def test_growing_thread_cannot_replace_a_cached_tail_with_an_empty_page(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    previous_tail = cache.load_page(3)
+    api.pages[1]["ReplyCount"] = 7
+    api.pages[3] = make_page(7001, 3, [], reply_count=7, page_count=3)
+    result = fetcher.fetch(7001)
+    assert result.truncated and result.failed_pages == [3] and result.meta.pages == 2
+    assert cache.load_page(3) == previous_tail
+    assert ThreadCache.load(artifacts_dir, 7001).reply_count == 6
+    api.pages[3]["Replies"] = [make_reply(i) for i in (105, 106, 107)]
+    assert fetcher.fetch(7001).posts[-1].id == 107
+
+
+def test_repeated_page_after_a_gap_only_reports_pages_actually_attempted(artifacts_dir):
+    pages = build_four_page_api().pages
+    pages[3] = pages[1]
+    api = always_fail_api(pages, {2})
+    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7001)
+    assert (7001, 4) not in api.requests
+    assert result.failed_pages == [2, 3] and result.meta.pages == 1
+    assert "第 2 页" in result.retry_note and "第 3 页" in result.retry_note
+    assert "重复" in result.retry_note
+
+
 def test_duplicate_reply_ids_on_nonadjacent_pages_are_not_accepted(artifacts_dir):
     api = build_three_page_api()
     api.pages[3]["Replies"] = [make_reply(101, content="已编辑"), make_reply(102)]
     result = make_fetcher(api, artifacts_dir).fetch(7001)
     assert result.truncated and result.failed_pages == [3]
     assert "重复" in result.retry_note
+    assert "登录" not in result.retry_note
 
 
 def test_partial_overlap_and_empty_tail_stay_valid(artifacts_dir):
@@ -994,6 +1091,24 @@ def test_all_retries_failing_reports_the_missing_page(artifacts_dir):
     assert "2 次" in result.retry_note
     assert "再导一次" in result.retry_note
     assert [post.id for post in result.posts] == [7001, 101, 102, 104]
+    assert result.meta.pages == 4 and result.posts[-1].page == 4
+    assert "第 4 页" in result.retry_note and "保留" in result.retry_note
+    assert "不会出现在成品里" not in result.retry_note and "只会补缺" not in result.retry_note
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    assert cache.pages == cache.last_page_count == 2
+    assert cache.last_page_hash == cache.hash_payload(cache.load_page(2))
+
+
+def test_missing_page_and_explicit_limit_are_both_reported_on_cache_failure(artifacts_dir, monkeypatch):
+    def fail_write(cache, page, payload):
+        cache.write_error = "无法保存缓存页"
+
+    monkeypatch.setattr(ThreadCache, "store_page", fail_write)
+    api = always_fail_api(build_four_page_api().pages, {2})
+    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7001, max_pages=3)
+    assert result.truncated and result.failed_pages == [2] and result.meta.pages == 3
+    assert "第 2 页" in result.retry_note and "页数上限为 3 页" in result.retry_note
+    assert result.cache_warning and "保留缓存" not in result.retry_note
 
 
 def test_retry_can_be_switched_off(artifacts_dir):
@@ -1093,6 +1208,8 @@ def test_page_cap_marks_the_result_incomplete(artifacts_dir):
     assert result.failed_pages == []  # 不是失败，是"没抓完"
     assert "只抓到第" in result.retry_note
     assert "页数上限" in result.retry_note
+    assert "指定页码" not in result.retry_note and "最多页数" in result.retry_note
+    assert "0" in result.retry_note and "跳过已有" in result.retry_note
 
 
 def test_max_pages_is_the_total_page_limit(artifacts_dir):
@@ -1184,6 +1301,8 @@ def test_safety_valve_applies_only_when_no_user_limit(artifacts_dir):
     assert len(api.requests) == SAFETY_MAX_PAGES
     assert result.truncated is True
     assert "只抓到第" in result.retry_note
+    assert "安全上限" in result.retry_note and str(total_pages) in result.retry_note
+    assert "设为 0" not in result.retry_note and "保留缓存" not in result.retry_note
 
 
 def test_zero_max_pages_means_no_limit(artifacts_dir):
