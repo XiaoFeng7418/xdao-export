@@ -11,7 +11,9 @@ from .. import pdf_opts
 from ..cache import filter_until_thread_id
 from ..cancel import ExportCancelled
 from ..client import XdaoError
-from ..export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
+from ..export_report import (
+    ReportEntry, finish_merged_report, incomplete_note, take_missing_images, write_report,
+)
 from ..exporters import ThreadData
 from ..human import duration as human_duration
 from ..paths import OutputDirNotWritable
@@ -260,15 +262,11 @@ class ExportController:
                             f"{len(thread.posts)} 楼 · {result.reason}",
                         )
                     )
-                    if getattr(result, "retry_note", ""):
-                        # 缺页/撞上页数上限这类"产物不完整"要在日志里留痕：
-                        # 旧版本是静默少抓一大截，用户拿到半份成品还以为抓完了。
-                        self._export_queue.put(
-                            (
-                                "log",
-                                f"[{index}/{len(urls)}] 注意：{result.retry_note}",
-                            )
-                        )
+                    missing = incomplete_note(result)
+                    if missing:
+                        self._export_queue.put(("log", f"[{index}/{len(urls)}] 注意：{missing}"))
+                    elif getattr(result, "retry_note", ""):
+                        self._export_queue.put(("log", f"[{index}/{len(urls)}] {result.retry_note}"))
                     if getattr(result, "cache_warning", ""):
                         # 缓存出问题意味着这次抓取可能没留下断点续传的成果（换个目录继续、
                         # 或者干脆没写成），必须说清楚，否则用户会以为下次能续上。
@@ -280,7 +278,7 @@ class ExportController:
                         )
                     report = ReportEntry(
                         label=f"No.{thread.thread_id}", title=thread.title, posts=len(thread.posts),
-                        note=getattr(result, "retry_note", "") or "",
+                        note=missing,
                     )
                     if merge_export:
                         merged_threads.append(thread)
@@ -297,7 +295,8 @@ class ExportController:
                             continue
                         report.output = path.name
                         report.missing_images = take_missing_images(exporter)
-                        self._export_queue.put(("log", f"[{index}/{len(urls)}] 完成：{path.name}"))
+                        action = "已保存部分内容（缺页）" if missing else "完成"
+                        self._export_queue.put(("log", f"[{index}/{len(urls)}] {action}：{path.name}"))
                     report_entries.append(report)
                     if report.note:
                         incomplete.append(f"{thread.thread_id}：{report.note}")
@@ -347,7 +346,8 @@ class ExportController:
                         incomplete.clear()
                         self._export_queue.put(("log", f"跳过已有成品：{merged_path.name}"))
                     else:
-                        self._export_queue.put(("log", f"合并完成：{merged_path.name}"))
+                        action = "合并文件有缺页" if incomplete else "合并完成"
+                        self._export_queue.put(("log", f"{action}：{merged_path.name}"))
                 if not succeeded:
                     report_entries.clear()
                     incomplete.clear()
@@ -475,10 +475,38 @@ class ExportController:
         # 万一哪条路径漏了赋值，也只丢一句话，不能让整个收尾崩掉（曾经的 NameError
         # 就是在这里弹出来的，看到的是「界面出错」而不是导出结果）。
         output_dir = self._resolved_output_dir()
+        notes = [line for line in (incomplete or []) if line]
+        complete = succeeded - len(notes)
         self.progress_bar.stop()
-        self.progress_bar.set_value(succeeded, total)
+        self.progress_bar.set_value(complete, total)
         self._set_export_controls(running=False)
-        self.progress_var.set(f"完成：成功 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")
+        if notes:
+            # 缺页文件已写出，不能把它算作完整导出，取消或同时有失败项也要提醒。
+            phase = "已取消" if cancelled else "有缺页"
+            title = "已取消导出" if cancelled else "有串没抓全"
+            counted = f"取消前已处理 {succeeded + len(failed)} / {total} 个串" if cancelled else f"共 {total} 个串"
+            summary = f"{counted}，其中 {len(notes)} 个串缺页"
+            if failed:
+                summary += f"，失败 {len(failed)} 个"
+                self.log("失败清单：" + "、".join(failed))
+            self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
+            self.log(f"{phase}：{summary}，用时 {elapsed:.1f} 秒。")
+            self.log(f"有 {len(notes)} 个串没能抓全：")
+            for line in notes:
+                self.log(f"    {line}")
+            self.refresh_cache_info()
+            gui.App._present_activity(
+                self, phase, f"{summary}。已保留部分内容，原因见日志。", "warn", complete, total
+            )
+            details = "\n".join(notes[:5]) + ("\n…" if len(notes) > 5 else "")
+            retry = "补抓缺页时，请关闭「已存在就跳过」，重新导出对应的串。"
+            if failed:
+                retry += "\n「重试失败项」只会重跑失败的串。"
+            messagebox.showwarning(
+                title,
+                f"{summary}。\n\n{details}\n\n{retry}\n\n文件在：\n{output_dir}",
+            )
+            return
         if cancelled:
             self.progress_var.set(f"已取消：完成 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")
             gui.App._present_activity(
@@ -494,17 +522,11 @@ class ExportController:
                 "没导的串下次可以重来。启用缓存时可复用已保存的页。",
             )
             return
+        self.progress_var.set(f"完成：成功 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")
         self.log(f"全部处理完毕：成功 {succeeded} / {total} 个，用时 {elapsed:.1f} 秒。")
         if failed:
             self.log("失败清单：" + "、".join(failed))
         self.refresh_cache_info()
-        notes = [line for line in (incomplete or []) if line]
-        if notes:
-            # 文件是写出去了，但内容是缺的 —— 只提示"失败"会漏掉这种情况，
-            # 日志里的那一条也容易划过去，这里再强调一次。
-            self.log(f"有 {len(notes)} 个串没能抓全：")
-            for line in notes:
-                self.log(f"    {line}")
         if failed:
             gui.App._present_activity(
                 self, "有失败项" if succeeded else "导出失败",
@@ -515,20 +537,6 @@ class ExportController:
                 "部分失败",
                 f"成功 {succeeded} / {total} 个串。\n\n失败 {len(failed)} 个，原因见日志区，"
                 f"可点「重试失败项」重跑。\n\n导出目录：\n{output_dir}",
-            )
-        elif notes:
-            gui.App._present_activity(
-                self, "有缺页", "查看日志中的缺页清单，再导一次可补抓。", "warn", succeeded, total
-            )
-            messagebox.showwarning(
-                "有串没抓全",
-                f"成功导出 {succeeded} / {total} 个串，但其中 {len(notes)} 个只抓到了"
-                "一部分（多半是网络中断或接口限流），成品里缺页。\n\n"
-                + "\n".join(notes[:5])
-                + ("\n…" if len(notes) > 5 else "")
-                + "\n\n请检查页数上限，关闭「已存在就跳过」后重试。"
-                "启用缓存时可复用已保存的页。\n\n文件在：\n"
-                f"{output_dir}",
             )
         else:
             gui.App._present_activity(self, "已完成", "可打开导出目录查看成品。", "ok", succeeded, total)

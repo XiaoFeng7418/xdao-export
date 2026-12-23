@@ -759,7 +759,9 @@ def run_cli(args: argparse.Namespace) -> int:
     """命令行导出 / 监控。返回进程退出码。"""
     from xdao.cache import CachedThreadFetcher, filter_until_thread_id
     from xdao.client import XdaoClient, XdaoError
-    from xdao.export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
+    from xdao.export_report import (
+        ReportEntry, finish_merged_report, incomplete_note, take_missing_images, write_report,
+    )
     from xdao.exporters import EXPORTERS, ThreadData, choose_writable_dir, create_exporter
     from xdao.human import duration as human_duration
     from xdao.settings import AppSettings
@@ -1053,11 +1055,13 @@ def run_cli(args: argparse.Namespace) -> int:
             )
             print(f"    {len(thread.posts)} 楼 · {result.reason}")
             log_lines.append(f"    抓取：{len(thread.posts)} 楼 · {result.reason}")
-            if getattr(result, "retry_note", ""):
-                # 缺页/撞上限这类"产物不完整"必须显式说出来：旧版本是静默少抓一大截，
-                # 拿到半份成品还以为抓完了。
-                print(f"    注意：{result.retry_note}", file=sys.stderr)
-                log_lines.append(f"    注意：{result.retry_note}")
+            missing = incomplete_note(result)
+            if missing:
+                print(f"    注意：{missing}", file=sys.stderr)
+                log_lines.append(f"    注意：{missing}")
+            elif getattr(result, "retry_note", ""):
+                print(f"    {result.retry_note}")
+                log_lines.append(f"    {result.retry_note}")
             if getattr(result, "cache_warning", ""):
                 # 可能是「换了缓存目录」，也可能是「缓存没写成」——两种情况都要说清楚，
                 # 否则会以为下次能续上。
@@ -1065,7 +1069,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 log_lines.append(f"    提示：{result.cache_warning}")
             report = ReportEntry(
                 label=str(thread.thread_id), title=thread.title, posts=len(thread.posts),
-                note=getattr(result, "retry_note", "") or "",
+                note=missing,
             )
             if merge_export:
                 merged_threads.append(thread)
@@ -1080,7 +1084,9 @@ def run_cli(args: argparse.Namespace) -> int:
                 report.missing_images = take_missing_images(exporter)
                 report_entries.append(report)
             succeeded += 1
-            action = "跳过已有成品" if skipped else "完成"
+            action = "已保存部分内容" if missing else "完成"
+            if skipped:
+                action = "跳过已有成品"
             message = f"    {action}：{path}{size_hint(path)}"
             print(message)
             log_lines.append(message)
@@ -1112,7 +1118,9 @@ def run_cli(args: argparse.Namespace) -> int:
         else:
             succeeded = len(merged_threads)
             finish_merged_report(report_entries, exporter, merged_path)
-            action = "跳过已有成品" if getattr(exporter, "last_skipped", False) else "合并完成"
+            action = "合并文件有缺页" if any(entry.note for entry in report_entries) else "合并完成"
+            if getattr(exporter, "last_skipped", False):
+                action = "跳过已有成品"
             message = f"    {action}：{merged_path}{size_hint(merged_path)}"
             print(message)
             log_lines.append(message)
@@ -1138,7 +1146,15 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"    提示：{hint}")
         log_lines.append(f"    提示：{hint}")
 
-    summary = f"全部处理完毕：成功 {succeeded} / {len(export_urls)} 个。"
+    # 跳过已有文件、合并写入失败的记录已清除，按实际写出的串统计缺页。
+    incomplete = sum(bool(entry.note) for entry in report_entries)
+    if incomplete:
+        summary = f"共 {len(export_urls)} 个串，其中 {incomplete} 个串缺页"
+        if failed:
+            summary += f"，失败 {len(failed)} 个"
+        summary += "。"
+    else:
+        summary = f"全部处理完毕：成功 {succeeded} / {len(export_urls)} 个。"
     print(summary)
     log_lines.append("")
     log_lines.append(summary)

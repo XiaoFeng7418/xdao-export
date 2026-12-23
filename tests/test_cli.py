@@ -1856,7 +1856,7 @@ def test_watch_mode_hands_page_workers_to_every_check(out_dir, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _fetcher_with_note(note: str = "", page_workers: int | None = None):
+def _fetcher_with_note(note: str = "", page_workers: int | None = None, *, truncated: bool | None = None):
     """抓取替身：每串都带一句「缺页说明」，可选地报告「现在几路」。"""
 
     class RecordingFetcher:
@@ -1876,6 +1876,7 @@ def _fetcher_with_note(note: str = "", page_workers: int | None = None):
                 reason="测试用抓取结果",
                 retry_note=note,
                 cache_warning="",
+                **({"truncated": truncated} if truncated is not None else {}),
             )
 
     return RecordingFetcher
@@ -1923,6 +1924,79 @@ def test_cli_writes_no_report_when_the_export_is_clean(out_dir, monkeypatch):
     assert main(["50000001", "-f", "html", "-o", str(out_dir)]) == 0
 
     assert list(out_dir.glob("导出报告-*.txt")) == []
+
+
+def test_cli_recovered_pages_are_informational(out_dir, monkeypatch, capsys):
+    note = "有 1 页第一次没抓下来，补抓成功。"
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note(note, truncated=False))
+    monkeypatch.setattr(exporters, "create_exporter", make_writing_exporter())
+
+    assert main(["50000001", "-o", str(out_dir)]) == 0
+
+    output = capsys.readouterr()
+    assert note in output.out and note not in output.err
+    assert "成功 1 / 1" in output.out
+    assert not list(out_dir.glob("导出报告-*.txt"))
+
+
+@pytest.mark.parametrize("merge", [True, False])
+def test_cli_repeated_pages_are_partial_even_when_saved(out_dir, monkeypatch, capsys, merge):
+    note = "第 101 页重复返回第 100 页的内容。"
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note(note, truncated=True))
+    monkeypatch.setattr(exporters, "create_exporter", make_mergeable_exporter()[0])
+    args = ["50000001", "7001002", "-o", str(out_dir)]
+    if merge:
+        args.append("--merge")
+
+    assert main(args) == 0
+
+    output = capsys.readouterr()
+    assert note in output.err
+    for text in (output.out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        assert "2 个串缺页" in text and "成功 2 / 2" not in text
+    report, = out_dir.glob("导出报告-*.txt")
+    assert report.read_text(encoding="utf-8").count(note) == 2
+
+
+def test_cli_mixed_results_count_only_saved_partial_threads(out_dir, monkeypatch, capsys):
+    exporters, cache = patch_offline(monkeypatch)
+
+    class MixedFetcher(_fetcher_with_note()):
+        def fetch(self, url, **kwargs):
+            if url == "7001002":
+                raise OSError("抓取失败")
+            result = super().fetch(url, **kwargs)
+            result.truncated = url == "50000001"
+            result.retry_note = "缺第 3 页" if result.truncated else "第 3 页补抓成功"
+            return result
+
+    monkeypatch.setattr(cache, "CachedThreadFetcher", MixedFetcher)
+    monkeypatch.setattr(exporters, "create_exporter", make_mergeable_exporter()[0])
+    assert main(["50000001", "7001002", "7001003", "--merge", "-o", str(out_dir)]) == 1
+    assert "1 个串缺页，失败 1 个" in capsys.readouterr().out
+    report, = out_dir.glob("导出报告-*.txt")
+    text = report.read_text(encoding="utf-8")
+    assert "50000001" in text and "7001002" not in text and "7001003" not in text
+
+
+@pytest.mark.parametrize("merge", [True, False])
+def test_cli_skipped_outputs_do_not_inherit_missing_pages(out_dir, monkeypatch, capsys, merge):
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页", truncated=True))
+    exporter = make_mergeable_exporter()[0]()
+    exporter.last_skipped = True
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **k: exporter)
+    args = ["50000001", "7001002", "--skip-existing", "-o", str(out_dir)]
+    if merge:
+        args.append("--merge")
+
+    assert main(args) == 0
+
+    output = capsys.readouterr()
+    assert "跳过已有成品" in output.out and "个串缺页" not in output.out
+    assert not list(out_dir.glob("导出报告-*.txt"))
 
 
 def test_cli_says_when_the_fetch_fell_back_to_one_lane(out_dir, monkeypatch, capsys):
