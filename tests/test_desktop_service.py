@@ -465,3 +465,13 @@ def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):
     report, = desktop.directory.glob('导出报告-*.txt')
     assert 'No.1001 同名.html' in report.read_text(encoding='utf-8')
     assert any('No.1001 同名.html' in event[3] for event in state['events'])
+
+
+def test_preview_preserves_body_block_boundaries(desktop, monkeypatch):
+    sample = posts()
+    sample[0].content = '<p>第一段</p><p>第二段</p><ul><li>甲</li><li>乙</li></ul>'
+    page = ThreadPage(1000, '标题', 'Alpha', 1, 1, sample)
+    adapter = SimpleNamespace(fetch_page=lambda *a: page.to_payload(), raise_for_error=lambda *a: None)
+    monkeypatch.setattr(tasks, 'get_site_adapter', lambda site: adapter)
+    result(desktop, 'preview', text='1000', options={})
+    assert join(desktop)['preview']['posts'][0]['text'] == '第一段\n\n第二段\n\n• 甲\n• 乙'

@@ -5,10 +5,9 @@ from __future__ import annotations
 import re
 from collections import Counter
 from html import escape
-from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Callable
 
-from ._inline import _TAG_RE, external_href
+from ._inline import BodyParser, _TAG_RE, external_href
 from ._shared import render_reference_html
 
 if TYPE_CHECKING:
@@ -59,11 +58,11 @@ def _external_link(value: str) -> str:
     return f'<a href="{escape(href)}" target="_blank" rel="noopener noreferrer">'
 
 
-class PostRenderer(HTMLParser):
+class PostRenderer(BodyParser):
     def __init__(
         self, owner: HtmlBuilder, reference_link: Callable[[int], str] | None, *, external_links: bool,
     ) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.owner = owner
         self.reference_link = reference_link
         self.external_links = external_links
@@ -80,7 +79,7 @@ class PostRenderer(HTMLParser):
         self.out.extend(end for _, end in reversed(self.stack))
         return re.sub(r"(?:\s*<br>\s*){3,}", "<br><br>", "".join(self.out)).strip()
 
-    def handle_starttag(self, tag, attrs) -> None:
+    def start_inline(self, tag, attrs) -> None:
         if tag == "br":
             self.out.append("<br>")
         elif tag == "img":
@@ -112,13 +111,16 @@ class PostRenderer(HTMLParser):
         self.stack.append((tag, end))
         self.depth[tag] += 1
 
-    def handle_startendtag(self, tag, attrs) -> None:
+    def line_break(self) -> None:
+        self.out.append("<br>")
+
+    def empty_inline(self, tag, attrs) -> None:
         if tag in ("br", "img"):
             self.handle_starttag(tag, attrs)
         elif tag not in _INLINE:
-            self.out.append(escape(self.get_starttag_text()))
+            self.handle_data(self.get_starttag_text())
 
-    def handle_endtag(self, tag) -> None:
+    def end_inline(self, tag: str) -> None:
         if tag not in _INLINE:
             if tag not in ("br", "img"):
                 self.out.append(escape(f"</{tag}>"))
@@ -134,7 +136,7 @@ class PostRenderer(HTMLParser):
             if source == tag:
                 break
 
-    def handle_data(self, data: str) -> None:
+    def write_data(self, data: str) -> None:
         # 显式外链中的文字即使形似引用，也不能生成嵌套链接。
         if self.reference_link and not self.in_link and ">>" in data:
             self.out.append(render_reference_html(data, self.reference_link))

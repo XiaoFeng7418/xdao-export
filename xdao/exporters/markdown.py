@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 import datetime as _datetime
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 from ..client import Post
 from ._embedded import fetch_data_uri
+from ._inline import _BLOCK_START
 from ._shared import (
     ImageFolderWriter,
     ThreadData,
@@ -133,6 +135,12 @@ class MarkdownBuilder(Exporter):
             external_links=thread.site == "xdao",
         )
         if body:
+            if "<" in post.content and _BLOCK_START.search(post.content):
+                # 单换行在 Markdown 中通常只显示为空格。保留段落，明确换行；
+                # 避免阅读器把有跳号的有序列表自动重排成连续数字。
+                if re.search(r"<ol\b", post.content, re.IGNORECASE):
+                    body = re.sub(r"(?m)^([0-9]{1,9})\. ", r"\1\\. ", body)
+                body = re.sub(r"(?<!\n)\n(?!\n)", "  \n", body)
             lines.append("")
             lines.append(body)
 

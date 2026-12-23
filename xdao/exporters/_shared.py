@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Iterable
 
 from ..client import Post, XdaoClient
-from ._inline import InlineImage, InlineLink, InlinePart, _TAG_RE, external_href, inline_parts
+from ._inline import InlineImage, InlineLink, InlinePart, _BODY_START, _TAG_RE, external_href, inline_parts
 
 # 先筛出可能含图的楼层，不为长正文和内嵌图片创建整份小写副本。
 _IMAGE_START = re.compile(r"<img", re.IGNORECASE | re.ASCII)
@@ -49,6 +49,8 @@ _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((?:<([^<>\n]+)>|([^)]+))\)")
 
 def plain_text(value: str) -> str:
     """去掉真实 HTML 标记，保留字面尖括号；``<br>`` 视为换行。"""
+    if "<" in value and _BODY_START.search(value):
+        return "".join(part for part in inline_parts(value, links=False) if isinstance(part, str)).strip()
     value = _TAG_RE.sub(lambda match: "\n" if match["tag"].lower() == "br" else "", value)
     value = html_lib.unescape(value)
     return value.strip()

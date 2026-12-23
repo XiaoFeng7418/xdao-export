@@ -2221,3 +2221,112 @@ def test_batch_collision_checks_actual_pdf_before_rendering(tmp_path, monkeypatc
     target = exporter.save(second, output_dir=tmp_path)
     assert rendered == [target] and target.name == "No.2 同名.pdf"
     assert original.read_bytes() == b"%PDF-old" and not exporter.last_skipped
+
+
+@pytest.mark.parametrize(('raw', 'expected'), [
+    ('<p>前文</p><p>后文</p>', '前文\n\n后文'),
+    ('标题\r\n  <div class="lead">第一行</div>', '标题\n第一行'),
+    ('标题\n<p>第一段</p>', '标题\n\n第一段'),
+    ('<p>甲</p><p><br></p><p>乙</p>', '甲\n\n乙'),
+    ('<ol><li>甲</li><ul/><li>乙</li></ol>', '1. 甲\n2. 乙'),
+    ('<div class="a">甲</div>\n<div id="b">乙</div>', '甲\n乙'),
+    ('<div>甲\n  </div>\n  <div>乙</div>', '甲\n乙'),
+    ('<p>甲\r\n</p><p>乙</p>', '甲\n\n乙'),
+    ('<P class="lead">前文</P>\r\n    <p>后文</p>', '前文\n\n后文'),
+    ('前<div>中</div>后', '前\n中\n后'),
+    ('前<div class="notice">中</div>后', '前\n中\n后'),
+    ('<div>甲</div><div><b>乙</b><br>丙</div>', '甲\n乙\n丙'),
+    ('<div>甲<br></div>\n<div>乙</div>', '甲\n乙'),
+    ('<div>甲</div><div><br></div><div>乙</div>', '甲\n\n乙'),
+    ('<div><p>甲</p><p>乙</p></div>', '甲\n\n乙'),
+    ('<div>一</div><ul><li>甲</li><li>乙</li></ul>', '一\n• 甲\n• 乙'),
+    ('<ol><li>甲<ul><li>补充</li></ul></li><li>乙</li></ol>', '1. 甲\n• 补充\n2. 乙'),
+    ('<ol start="3"><li>甲</li><li value="6">乙</li><li>丙</li></ol>', '3. 甲\n6. 乙\n7. 丙'),
+    ('<ul>\n <li><p>初始</p></li><li><p>次段</p></li></ul>', '• 初始\n\n• 次段'),
+    ('\n<div>一</div>\n<div>二</div>', '一\n二'),
+    ('<p>甲</p>\n  乙', '甲\n\n乙'),
+    ('<p>第一段<p>第二段', '第一段\n\n第二段'),
+    ('<p>甲&lt;div&gt;乙</p><div>c<p 且 p>d</div>', '甲<div>乙\n\nc<p 且 p>d'),
+    ('<p>甲</p><div>　　保持缩进</div>', '甲\n\n　　保持缩进'),
+])
+def test_body_blocks_keep_readable_lines(raw, expected):
+    assert plain_text(raw) == expected
+    assert render_inline_content(FakeClient(), raw) == expected.replace('<div>', '&lt;div&gt;').replace(
+        '<p 且 p>', '&lt;p 且 p&gt;'
+    )
+    html = HtmlBuilder(FakeClient()).render_content(raw, '')
+    assert html.replace('<b>', '').replace('</b>', '') == (
+        expected.replace('<', '&lt;').replace('>', '&gt;').replace('\n', '<br>')
+    )
+
+
+def test_body_blocks_keep_links_styles_references_and_real_images():
+    client = FakeClient()
+    html = HtmlBuilder(client, image_mode='url').render_content(
+        '<p class="x" style="color:blue">公告<span style="color:red">红字</span></p>'
+        '<div><a href="https://example.org" title="<p>">外链</a> &gt;&gt;No.1001</div>'
+        '<div><img src="https://example.org/a.jpg"></div>', '', {1001: '#post-0001'}.get,
+    )
+    assert html.startswith('公告<span style="color: var(--post-red)">红字</span><br><br><a ')
+    assert 'href="https://example.org"' in html and 'href="#post-0001"' in html
+    assert '<br><img class="post-img" src="https://example.org/a.jpg"' in html
+    assert 'color:blue' not in html and '&lt;p' not in html and not client.downloaded
+
+
+def test_body_blocks_separate_untitled_filename_and_link_destinations():
+    raw = '<p>无标题首段</p><p>后续 <a href="https://example.org">链接</a></p>'
+    thread = ThreadData(1001, '无标题', '', [make_post(1001, raw)])
+    assert derive_filename(thread) == '无标题首段'
+    assert '无标题首段\n\n后续 链接（https://example.org）' in TxtBuilder(FakeClient()).build(thread)
+    assert '无标题首段\n\n后续 [链接](https://example.org)' in MarkdownBuilder(FakeClient()).build(thread)
+    assert '无标题首段<br><br>后续 ' in PdfBuilder(FakeClient())._html.build(thread)
+    body = create_exporter('epub', FakeClient())._render_body(thread.posts[0], 'drop', external_links=True)
+    assert body == '<p>无标题首段</p>\n<p>后续 <a href="https://example.org">链接</a></p>'
+
+
+def test_body_blocks_distinguish_literal_div_from_next_block():
+    example = '写法：<div class="example">内容</div>。'
+    source = example + '<div>下一行</div>'
+    assert plain_text(source) == example + '\n下一行'
+    html = HtmlBuilder(FakeClient()).render_content(source, '')
+    assert html == '写法：&lt;div class=&quot;example&quot;&gt;内容&lt;/div&gt;。<br>下一行'
+    assert '&lt;div class="example"&gt;内容&lt;/div&gt;' in render_inline_content(FakeClient(), source)
+
+
+def test_body_blocks_keep_nested_markup_in_a_code_sample_literal():
+    example = '写法：<div class="example"><p>段落</p><div><img src="/sample.jpg"/></div></div>'
+    source = example + '<div>下一行</div>'
+    client = FakeClient()
+    assert plain_text(source) == example + '\n下一行'
+    assert iter_post_image_urls(client, make_post(1001, source)) == []
+    html = HtmlBuilder(client).render_content(source, '')
+    assert '&lt;p&gt;段落&lt;/p&gt;' in html and html.endswith('&lt;/div&gt;<br>下一行')
+    assert '<img' not in html and not client.downloaded
+
+
+def test_body_blocks_tell_code_from_an_image_in_a_real_div():
+    source = ('<code><p>示例</p><img src="/sample.jpg"></code>'
+              '看图：<div class="photo"><img src="/real.jpg"></div>')
+    client = FakeClient(cdn_path='https://example.org/')
+    assert plain_text(source) == '<p>示例</p><img src="/sample.jpg">看图：'
+    assert iter_post_image_urls(client, make_post(1001, source)) == ['https://example.org/real.jpg']
+    html = HtmlBuilder(client, image_mode='url').render_content(source, '')
+    assert '&lt;p&gt;示例&lt;/p&gt;' in html and '看图：<br><img class="post-img"' in html
+    assert html.count('<img ') == 1 and not client.downloaded
+
+
+def test_body_blocks_preserve_unknown_self_closing_tag_on_its_own_line():
+    source = '<div>甲</div><note/>乙'
+    assert plain_text(source) == '甲\n<note/>乙'
+    assert HtmlBuilder(FakeClient()).render_content(source, '') == '甲<br>&lt;note/&gt;乙'
+
+
+def test_body_blocks_keep_self_closing_example_without_inventing_an_end_tag():
+    example = '代码示例：<div id="note"/>'
+    assert plain_text(example + '<div>下一行</div>') == example + '\n下一行'
+
+
+def test_body_blocks_markdown_hard_breaks_and_numbering():
+    source = '<div>说明</div><ul><li>甲</li><li>乙</li></ul><ol start="3"><li>丙</li><li value="6">丁</li></ol>'
+    thread = ThreadData(1001, '标题', '', [make_post(1001, source)])
+    assert '说明  \n• 甲  \n• 乙  \n3\\. 丙  \n6\\. 丁' in MarkdownBuilder(FakeClient()).build(thread)
