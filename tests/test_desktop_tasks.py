@@ -9,6 +9,7 @@ from xdao.cache import CachedThread, ThreadMeta
 from xdao.client import Post
 from xdao.desktop import tasks
 from xdao.desktop.service import Task
+from xdao.exporters import PdfBuilder, PdfError
 from xdao.settings import AppSettings
 from xdao.sites import ThreadPage
 from xdao.watcher import WatchResult
@@ -166,3 +167,41 @@ def test_single_image_warning_can_coexist_with_missing_pages(tmp_path, monkeypat
     assert state['incomplete'] and '部分图片未下载' in state['message']
     assert ('缺第 2 页' in state['message']) == missing_page
     assert '页数上限' not in state['message']
+
+
+def test_pdf_fallback_counts_only_affected_files_and_preserves_missing_pages(artifacts_dir, monkeypatch):
+    def fetch(fetcher, entry, **kwargs):
+        item = example(int(entry))
+        if entry == '1001':
+            item.truncated = True
+            item.failed_pages = [2]
+        return item
+
+    def unavailable(*args, **kwargs):
+        raise PdfError('offline')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(PdfBuilder, 'render_pdf', unavailable)
+    settings = AppSettings(format_key='pdf', image_mode='drop', filename_template='{id}', skip_existing=True)
+    task = Task('export', settings)
+    (artifacts_dir / '1000.html').write_bytes(b'keep')
+    (artifacts_dir / '1002.pdf').write_bytes(b'keep')
+    tasks.export(settings, ['1000', '1001', '1002'], artifacts_dir, True, task)
+    state = task.snapshot()
+    assert state['warning'] and state['incomplete'] and not state['failed']
+    assert '成功 0 个串，失败 0 个，不完整 1 个，跳过已有成品 2 个串' in state['message']
+    assert '改存 HTML 1 份，跳过已有 HTML 1 份' in state['message']
+    report, = artifacts_dir.glob('导出报告-*.txt')
+    assert '1001（未完整）.html' in report.read_text(encoding='utf-8')
+    assert (artifacts_dir / '1000.html').read_bytes() == (artifacts_dir / '1002.pdf').read_bytes() == b'keep'
+
+    # 跳过旧 PDF 时，抓取阶段的缺页不会变成对旧文件的警告。
+    item = example(1000)
+    item.failed_pages = [101]
+    item.truncated = item.suggest_login = True
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda *a, **k: item)
+    task = Task('export', settings)
+    (artifacts_dir / '1000.pdf').write_bytes(b'keep')
+    tasks.export(settings, ['1000'], artifacts_dir, True, task)
+    state = task.snapshot()
+    assert not state['warning'] and not state.get('suggest_login') and not state['incomplete']

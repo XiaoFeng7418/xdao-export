@@ -14,6 +14,7 @@ from xdao.cache import CachedThread, ThreadMeta
 from xdao.client import Post
 from xdao.desktop import options, tasks
 from xdao.desktop.service import Service, Task
+from xdao.exporters import PdfBuilder, PdfError
 from xdao.settings import AppSettings
 from xdao.sites import ThreadPage
 from xdao.watcher import WatchResult
@@ -312,6 +313,7 @@ def test_merge_omits_failed_threads_without_overwriting_the_survivor(desktop, mo
     })
     state = join(desktop)
     assert original.read_bytes() == b'complete' and not state['failed']
+    assert state['warning']
     assert state['done'] == state['total'] == 3 and '失败 2 个' in state['message']
     assert state['incomplete'] is not skip
     logs = '\n'.join(event[3] for event in state['events'])
@@ -339,7 +341,55 @@ def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
     result(desktop, 'export', text='1000\n1001', options={'format_key': 'txt'})
     state = join(desktop)
     assert '成功 1 个串，失败 1 个' in state['message']
+    assert state['warning'] and not state['failed'] and not state['incomplete']
     assert any(level == 'error' for _, _, level, _ in state['events'])
+
+
+@pytest.mark.parametrize('merge', [False, True])
+@pytest.mark.parametrize('skip', [False, True])
+def test_pdf_fallback_warns_even_when_reusing_an_existing_html(desktop, monkeypatch, merge, skip):
+    def unavailable(*args, **kwargs):
+        raise PdfError('offline')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    monkeypatch.setattr(PdfBuilder, 'render_pdf', unavailable)
+    options = {'format_key': 'pdf', 'merge_export': merge, 'skip_existing': skip, 'image_mode': 'drop'}
+    if skip:
+        result(desktop, 'export', text='1000\n1001', options={**options, 'format_key': 'html'})
+        assert not join(desktop).get('warning')
+    result(desktop, 'export', text='1000\n1001', options=options)
+    state = join(desktop)
+    assert not state['failed'] and not state['incomplete'] and state['warning']
+    assert state['done'] == state['total'] == 2
+    files = 1 if merge else 2
+    assert len(list(desktop.directory.glob('*.html'))) == files
+    assert not list(desktop.directory.glob('*.pdf'))
+    assert 'PDF 渲染失败' in state['message']
+    if skip:
+        assert '成功 0 个串' in state['message'] and '跳过已有成品 2 个串' in state['message']
+        assert f'跳过已有 HTML {files} 份' in state['message'] and '改存' not in state['message']
+    else:
+        assert '成功 2 个串' in state['message'] and f'改存 HTML {files} 份' in state['message']
+    assert not any(level == 'ok' for _, _, level, _ in state['events'])
+    assert state['events'][-1][2:] == ('warn', state['message'])
+
+
+def test_cancel_keeps_the_warning_when_html_was_already_saved(desktop, monkeypatch):
+    def fetch(fetcher, entry, **kwargs):
+        if entry == '1001':
+            raise cancel.ExportCancelled
+        return fetched(fetcher, entry)
+
+    def unavailable(*args, **kwargs):
+        raise PdfError('offline')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(PdfBuilder, 'render_pdf', unavailable)
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'pdf', 'image_mode': 'drop'})
+    state = join(desktop)
+    assert state['cancelled'] and not state.get('failed') and not state.get('incomplete')
+    assert state['warning'] and '已取消' in state['message'] and '改存 HTML 1 份' in state['message']
+    assert state['events'][-1][2:] == ('warn', state['message'])
 
 
 @pytest.mark.parametrize('stop_at', ['next_fetch', 'no_report', 'after_report', 'report_error', 'error_during_cancel'])

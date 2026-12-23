@@ -130,10 +130,33 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     failed: list[str] = []
     omitted: tuple[str, ...] = ()
     reused = 0
+    html_saved = html_skipped = 0
     total = len(entries)
     page_warning = ""
     limited = False
     suggest_login = False
+
+    def record_output(path: Path, incomplete: bool, *, merged: bool = False) -> bool:
+        """跳过的内容按串计，PDF 改存或跳过的 HTML 按实际文件计。"""
+        nonlocal reused, html_saved, html_skipped
+        fallback = bool(getattr(exporter, "fallback_note", ""))
+        if getattr(exporter, "last_skipped", False):
+            reused += len(pending) if merged else 1
+            if fallback:
+                html_skipped += 1
+                task.log(f"PDF 渲染失败，跳过已有 HTML · {path.name}", "warn")
+            return False
+        if fallback:
+            html_saved += 1
+            task.log(f"PDF 渲染失败，改存 HTML · {path.name}", "warn")
+        if incomplete:
+            label = "合并文件不完整" if merged else "已保存不完整文件"
+            task.log(f"{label} · {path.name}", "warn")
+        elif not fallback:
+            label = "合并完成" if merged else "已保存"
+            task.log(f"{label} · {path.name}", "ok")
+        return True
+
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
         for index, entry in enumerate(entries, 1):
@@ -166,15 +189,10 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     pending.append(thread)
                 else:
                     path = exporter.save(thread, settings.scope, output, include_hashes=hashes)
-                    if getattr(exporter, "last_skipped", False):
-                        reused += 1
-                        continue
                     report.output = path.name
                     report.missing_images = take_missing_images(exporter)
-                    if report.has_problem:
-                        task.log(f"已保存不完整文件 · {path.name}", "warn")
-                    else:
-                        task.log(f"已保存 · {path.name}", "ok")
+                    if not record_output(path, report.has_problem):
+                        continue
                 reports.append(report)
             except cancel.ExportCancelled:
                 raise
@@ -189,12 +207,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 prepare_merge(pending, reports, failed), settings.scope, output, include_hashes=hashes,
             )
             omitted = finish_merged_report(reports, exporter, path)
-            if getattr(exporter, "last_skipped", False):
-                reused = len(pending)
-            elif any(item.has_problem for item in reports):
-                task.log(f"合并文件不完整 · {path.name}", "warn")
-            else:
-                task.log(f"合并完成 · {path.name}", "ok")
+            record_output(path, any(item.has_problem for item in reports), merged=True)
     finally:
         # 取消任务或报告写入失败时仍要提示缺页和缺图，只统计已写入的文件。
         affected = [item for item in reports if item.output and item.has_problem]
@@ -216,7 +229,19 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     summary += f"，{partial} 个串未导出全部页面"
             else:
                 summary = f"已保存的内容中有 {partial} 个串不完整"
-            task.update(incomplete=True, message=summary, suggest_login=suggest_login)
+        fallback_notes = []
+        if html_saved:
+            fallback_notes.append(f"改存 HTML {html_saved} 份")
+        if html_skipped:
+            fallback_notes.append(f"跳过已有 HTML {html_skipped} 份")
+        fallback_note = "PDF 渲染失败，" + "，".join(fallback_notes) if fallback_notes else ""
+        # 在写报告前保留结果，后续取消或异常时仍可看到已写出的文件和失败项。
+        errors = len(failed)
+        warning = bool(affected or errors or fallback_note)
+        if warning:
+            notes = (summary, f"失败 {errors} 个" if errors else "", fallback_note)
+            task.update(incomplete=bool(affected), warning=True, message="，".join(filter(None, notes)),
+                        suggest_login=bool(affected) and suggest_login)
         if fetcher.page_workers < settings.page_workers:
             task.update(workers=fetcher.page_workers)
         if affected:
@@ -227,7 +252,6 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(f"{label} · {report_path.name}", "warn")
             except OSError as exc:
                 task.log(f"报告写入失败，首个不完整文件：{affected[0].output} · {exc}", "warn")
-    errors = len(failed)
     incomplete = bool(affected)
     if total == 1 and incomplete:
         # 下载图片时可能超出日志条数上限，结束时再次显示缺页提示。
@@ -243,8 +267,10 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             summary += f"，不完整 {partial} 个"
     if reused:
         summary += f"，跳过已有成品 {reused} 个串"
-    task.update(done=total, message=summary, incomplete=incomplete, failed=errors == total)
-    task.log(summary, "error" if errors else "warn" if incomplete else "ok")
+    if fallback_note:
+        summary += f"。{fallback_note}"
+    task.update(done=total, message=summary, incomplete=incomplete, failed=errors == total, warning=warning)
+    task.log(summary, "error" if errors else "warn" if warning else "ok")
 
 
 def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) -> None:

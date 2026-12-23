@@ -201,14 +201,14 @@ class Service:
                 task.stop.set()
             except Exception as exc:
                 failure = f'任务失败 · {exc}'
-                if task.state.get('incomplete'):
+                if task.state.get('incomplete') or task.state.get('warning'):
                     failure = f"{task.state['message']}。{failure}"
                 task.update(message=task.clean(failure), failed=True)
             finally:
                 with self.lock:
                     if task.stop.is_set():
                         status = '已停止监控' if kind == 'watch' else '已取消'
-                        if task.state.get('incomplete') or task.state.get('failed'):
+                        if task.state.get('incomplete') or task.state.get('warning') or task.state.get('failed'):
                             status += f" · {task.state['message']}"
                         task.update(message=task.clean(status), cancelled=True)
                     if failure or task.state.get('cancelled'):
