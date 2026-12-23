@@ -534,8 +534,10 @@ def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):
     state = join(desktop)
     assert '不完整' in state['message'], state
     report, = desktop.directory.glob('导出报告-*.txt')
-    assert 'No.1001 同名.html' in report.read_text(encoding='utf-8')
-    assert any('No.1001 同名.html' in event[3] for event in state['events'])
+    partial_name = 'No.1001 同名（未完整）.html'
+    assert {path.name for path in desktop.directory.glob('*.html')} == {'同名.html', partial_name}
+    assert partial_name in report.read_text(encoding='utf-8')
+    assert any(partial_name in event[3] for event in state['events'])
 
 
 def test_preview_preserves_body_block_boundaries(desktop, monkeypatch):
