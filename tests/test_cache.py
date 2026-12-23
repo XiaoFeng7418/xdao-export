@@ -794,6 +794,163 @@ def make_fetcher(api, artifacts_dir, **kwargs) -> CachedThreadFetcher:
     return CachedThreadFetcher(api, cache_dir=artifacts_dir, **kwargs)
 
 
+def long_thread_pages(total=104):
+    """每页 19 条回复，尾页 12 条。281 页时首页报告 5332 条回复。"""
+    return {
+        page: make_page(
+            7001, page,
+            [make_reply(8000 + (page - 1) * 19 + i) for i in range(12 if page == total else 19)],
+            reply_count=19 * (total - 1) + 12, page_count=total,
+        )
+        for page in range(1, total + 1)
+    }
+
+
+@pytest.mark.parametrize("workers,use_cache", [(1, False), (4, True)])
+def test_repeated_page_100_stops_before_requesting_the_rest(artifacts_dir, workers, use_cache):
+    pages = long_thread_pages(281)
+    for page in range(101, 282):
+        pages[page] = pages[100]
+    api = FakeApi(pages)
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=workers, use_cache=use_cache)
+
+    result = fetcher.fetch(7001, max_pages=0)
+
+    assert result.meta.reply_count == 5332 and len(result.posts) == 1901
+    assert result.truncated and result.failed_pages == [101]
+    assert result.meta.pages == 100
+    assert "重复" in result.retry_note and "100" in result.retry_note and "101" in result.retry_note
+    assert max(p for _, p in api.requests) == 101
+    if use_cache:
+        cache = ThreadCache.load(artifacts_dir, 7001)
+        assert cache.pages == 100 and cache.load_page(101) is None
+
+
+def test_repeated_pages_in_old_cache_are_replaced_from_first_duplicate(artifacts_dir):
+    from xdao.sites import get_site_adapter
+
+    pages = long_thread_pages()
+    api = FakeApi(pages)
+    cache = ThreadCache(artifacts_dir, 7001, reply_count=1969, pages=104, last_page_count=104)
+    for number in pages:
+        payload = get_site_adapter("xdao").normalize_page(api, pages[min(number, 100)], number)
+        cache.store_page(number, payload)
+    cache.last_page_hash = cache.hash_payload(payload)
+    cache.save()
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=4)
+
+    result = fetcher.fetch(7001)
+
+    assert len(result.posts) == 1970 and not result.truncated
+    assert sorted(p for _, p in api.requests) == [1, 101, 102, 103, 104]
+    assert result.posts[-1].page == 104
+    api.requests.clear()
+    assert len(fetcher.fetch(7001).posts) == 1970
+    assert api.requests == [(7001, 1)]
+
+
+def test_repeated_boundary_is_retried_before_parallel_download_resumes(artifacts_dir):
+    class RecoveredApi(FakeApi):
+        def fetch_thread_page(self, thread_id, page=1):
+            if page == 101 and (thread_id, page) not in self.requests:
+                self.requests.append((thread_id, page))
+                return self.pages[100]
+            return super().fetch_thread_page(thread_id, page)
+
+    api = RecoveredApi(long_thread_pages())
+    result = make_fetcher(api, artifacts_dir, page_workers=4).fetch(7001)
+    assert len(result.posts) == 1970 and not result.truncated
+    assert [p for _, p in api.requests if p > 100][:2] == [101, 101]
+    assert "补抓成功" in result.retry_note
+
+
+def test_repeated_page_in_cache_respects_limit_and_recovers_after_failure(artifacts_dir):
+    api = FakeApi(long_thread_pages())
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=4, retry_attempts=0)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    cache.store_page(101, cache.load_page(100))  # 更后面的缓存页仍然正常。
+    good = api.pages[101]
+    api.pages[101] = api.pages[100]
+    api.requests.clear()
+
+    limited = fetcher.fetch(7001, max_pages=100)
+    assert api.requests == [(7001, 1)] and not limited.failed_pages
+    assert limited.truncated and "重复" not in limited.retry_note
+
+    api.requests.clear()
+    blocked = fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 101)]
+    assert blocked.failed_pages == [101] and blocked.meta.pages == 100
+    assert blocked.posts[-1].page == 100 and len(blocked.posts) == 1901
+    assert ThreadCache.load(artifacts_dir, 7001).pages == 100
+
+    api.pages[101] = good
+    api.requests.clear()
+    recovered = fetcher.fetch(7001)
+    assert sorted(p for _, p in api.requests) == [1, 101, 102, 103, 104]
+    assert len(recovered.posts) == 1970 and not recovered.truncated and not recovered.retry_note
+
+
+def test_cancel_during_page_101_does_not_start_later_downloads(artifacts_dir):
+    stop = threading.Event()
+
+    class CancelApi(FakeApi):
+        def fetch_thread_page(self, thread_id, page=1):
+            result = super().fetch_thread_page(thread_id, page)
+            if page == 101:
+                stop.set()
+            return result
+
+    api = CancelApi(long_thread_pages())
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=4, stop=stop, use_cache=False)
+    with pytest.raises(ExportCancelled):
+        fetcher.fetch(7001)
+    assert max(p for _, p in api.requests) == 101
+
+
+def test_duplicate_detected_during_retry_trims_unverified_tail(artifacts_dir):
+    pages = build_three_page_api().pages
+    pages[2] = pages[1]
+    api = FlakyApi(pages, {2: 1})
+    result = make_fetcher(api, artifacts_dir, page_workers=1).fetch(7001)
+    assert result.failed_pages == [2] and result.truncated and "重复" in result.retry_note
+    assert result.meta.pages == 1 and result.pages_fetched == 0
+    assert [post.id for post in result.posts] == [7001, 101, 102]
+
+
+def test_repeated_page_during_verification_never_replaces_valid_tail(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[3] = api.pages[1]
+
+    result = fetcher.fetch(7001, verify_cached=True)
+
+    assert result.posts[-1].id == 106 and not result.changed
+    assert "重复" in result.reason and "校验失败" in result.reason
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts[-1].id == 106
+    assert api.requests == [(7001, 1)]
+
+
+def test_duplicate_reply_ids_on_nonadjacent_pages_are_not_accepted(artifacts_dir):
+    api = build_three_page_api()
+    api.pages[3]["Replies"] = [make_reply(101, content="已编辑"), make_reply(102)]
+    result = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert result.truncated and result.failed_pages == [3]
+    assert "重复" in result.retry_note
+
+
+def test_partial_overlap_and_empty_tail_stay_valid(artifacts_dir):
+    api = build_three_page_api()
+    api.pages[2]["Replies"] = [make_reply(102), make_reply(103)]
+    api.pages[3]["Replies"] = []
+    result = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert not result.truncated and not result.failed_pages
+    assert [post.id for post in result.posts] == [7001, 101, 102, 103]
+
+
 def test_flaky_page_is_retried_and_recovered(artifacts_dir):
     """某一页第一次失败、补抓成功：产物完整，并说明补抓过。"""
     api = FlakyApi(
