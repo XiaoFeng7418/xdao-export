@@ -11,7 +11,7 @@ from .scrolling import bind_scroll_area
 
 
 class CookiePicker(tk.Toplevel):
-    """从当前串第一页里挑选要筛选的饼干。"""
+    """从当前串的第一页选择发言者饼干。"""
 
     def __init__(
         self,
@@ -46,7 +46,7 @@ class CookiePicker(tk.Toplevel):
         card.pack(fill="both", expand=True)
         hint = ttk.Label(
             card.body,
-            text="可多选，应用后将填入筛选框。",
+            text="可多选，点击「应用」填入「指定饼干」。",
             style="CardMuted.TLabel",
             justify="left",
         )

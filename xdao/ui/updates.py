@@ -14,7 +14,7 @@ class UpdateController:
     # ---------- 新版本检查 ----------
 
     def _update_view_active(self) -> bool:
-        # 定时器挂在根窗口上，可能晚于它所属的那组控件销毁。
+        # 定时器可能在旧控件销毁后触发。
         if self._closing:
             return False
         try:
@@ -23,12 +23,7 @@ class UpdateController:
             return False
 
     def check_update(self, silent: bool = False) -> None:
-        """问一次 GitHub 有没有新版本。
-
-        查完把结果写进运行日志：有新版本会带一个 ★，失败只说一句。
-        启动时优先读缓存，只写日志。手动点「检查更新」时实时查询。
-        点「有新版本」时，先复核缓存中的版本，再用最新结果询问是否下载。
-        """
+        """启动时优先读取缓存。手动检查或下载前重新查询 GitHub。"""
         from .. import gui
 
         if self._checking_update or self._upgrading or not self._update_view_active():
@@ -41,8 +36,7 @@ class UpdateController:
         self._checking_update = True
         if self._update_button is not None:
             self._update_button.config(text="检查中…")
-        # 结果用队列交回主线程：Tk 的对象只能在主线程里碰，工作线程直接调
-        # after() 会撞上 RuntimeError: main thread is not in main loop。
+        # 工作线程通过队列返回结果，避免直接调用 Tk。
         self._update_queue = queue.Queue()
         gui.threading.Thread(
             target=self._update_worker, args=(self._update_queue, not silent), daemon=True
@@ -54,12 +48,12 @@ class UpdateController:
             from .. import update_check
 
             result = update_check.check_for_update(force=force)
-        except Exception:  # noqa: BLE001 —— 查版本失败绝不能影响主流程
+        except Exception:  # noqa: BLE001 - 更新检查失败时保留其他操作
             result = None
         box.put(result)
 
     def _poll_update(self, offer_after_refresh: bool = False) -> None:
-        """在主线程里看一眼后台查完没有（和导出、监控用的是同一套做法）。"""
+        """在主线程轮询更新检查结果。"""
         if not self._update_view_active():
             self._checking_update = False
             return
@@ -98,15 +92,11 @@ class UpdateController:
         elif getattr(result, "ok", False):
             self.log(line)
         elif not getattr(result, "from_cache", False):
-            # 查不到（没网、代理不通）只说一次，不反复念
+            # 不重复记录缓存中的错误。
             self.log(line)
 
     def _offer_download(self, result: object) -> None:
-        """发现有新版本之后：能原地升级就问一句，否则退回「打开下载页」。
-
-        能不能原地升级取决于环境（打包版、目录可写……），这些都由
-        :func:`xdao.updater.plan_upgrade` 判断，判断结果会直接说给用户听。
-        """
+        """根据升级条件询问是否下载新版或打开下载页。"""
         from .. import updater
 
         url = getattr(result, "url", "")
@@ -114,12 +104,11 @@ class UpdateController:
         plan = updater.plan_upgrade()
         if plan.possible and getattr(result, "asset_url", ""):
             size = getattr(result, "asset_size", 0)
-            size_text = f"，{size / 1024 / 1024:.1f} MB" if size else ""
+            size_text = f"（{size / 1024 / 1024:.1f} MB）" if size else ""
             if messagebox.askyesno(
                 "有新版本",
-                f"{text}\n\n现在下载并安装吗？{size_text}\n"
-                "会先把新版跑一遍自检，通过了才替换；旧版本仍留在原地，"
-                "万一新版起不来可以改回来。",
+                f"{text}\n\n现在下载新版本{size_text}吗？\n"
+                "下载后将自动运行自检。自检通过后，需再次确认安装。旧版本将保留为备份，可用于恢复。",
             ):
                 self._start_upgrade(result)
                 return
@@ -136,17 +125,13 @@ class UpdateController:
             import webbrowser
 
             webbrowser.open(url)
-        except Exception:  # noqa: BLE001 —— 打不开浏览器就把网址写进日志
+        except Exception:  # noqa: BLE001 - 浏览器打开失败时保留下载地址
             self.log(f"下载页：{url}")
 
     # ---------- 一键升级 ----------
 
     def _start_upgrade(self, result: object) -> None:
-        """下载新版 → 自检 → 换文件 → 重启，四步都在后台线程里做。
-
-        每步结果用 ``_upgrade_queue`` 交回主线程：Tk 只能在主线程碰，
-        这条规矩和导出、监控、查版本那边一模一样。
-        """
+        """后台下载并自检，主线程确认后由辅助进程替换程序。"""
         from .. import gui
 
         if self._upgrading:
@@ -154,7 +139,7 @@ class UpdateController:
         self._upgrading = True
         if self._update_button is not None:
             self._update_button.config(text="升级中…")
-        self.log("开始下载新版本…（下载和自检期间界面照常能用）")
+        self.log("开始下载新版本…")
         self._upgrade_queue = queue.Queue()
         gui.threading.Thread(
             target=self._upgrade_worker, args=(result, self._upgrade_queue), daemon=True
@@ -165,7 +150,7 @@ class UpdateController:
         from .. import updater
 
         def progress(written: int, total: int) -> None:
-            # 有总长度就报百分比，没有就只报已下多少（服务器没给 Content-Length）
+            # 服务器未提供 Content-Length 时只显示已下载的大小。
             job.put(("progress", (written, total) if total else (written,)))
 
         staging = updater.default_staging_root()
@@ -173,11 +158,11 @@ class UpdateController:
         try:
             plan = updater.plan_upgrade()
             if not plan.possible:
-                job.put(("finish", (False, plan.reason or "这个环境不能原地升级。", "")))
+                job.put(("finish", (False, plan.reason or "当前环境不支持原地升级。", "")))
                 return
             asset_url = getattr(result, "asset_url", "")
             if not asset_url:
-                job.put(("finish", (False, "这个版本的发布里没有免安装包，只好手工下载。", "")))
+                job.put(("finish", (False, "此版本没有免安装包，请手动下载。", "")))
                 return
             archive = staging / "update.zip"
             updater.download_asset(
@@ -185,39 +170,37 @@ class UpdateController:
             )
             job.put(("note", "下载完成，正在解压…"))
             payload = updater.extract_payload(archive, staging / "payload")
-            # zip 已经解开了，先把这十几 MB 删掉，别在用户 %TEMP% 里占着
             updater.remove_quietly(archive)
-            job.put(("note", "正在给新版本做自检（先跑一遍再换，免得换上去打不开）…"))
+            job.put(("note", "正在运行新版本自检…"))
             passed, detail = updater.run_selftest(updater.payload_launcher(payload))
             job.put(("note", detail))
             if not passed:
-                job.put(("finish", (False, f"{detail}，这次不换，现场保持原样。", "")))
+                job.put(("finish", (False, f"新版本自检失败，已保留当前版本。\n{detail}", "")))
                 return
             if result.latest is not None:
                 target = result.latest.display_version
             decision: queue.Queue = queue.Queue()
             job.put(("confirm", (target, decision)))
             if not decision.get():
-                job.put(("finish", (False, "已取消升级，现场保持原样。", "")))
+                job.put(("finish", (False, "已取消升级，已保留当前版本。", "")))
                 return
-            job.put(("note", "正在替换文件…"))
+            job.put(("note", "正在准备安装…"))
             updater.spawn_helper(plan, payload)
             self._upgrade_spawned = True
-        except Exception as exc:  # noqa: BLE001 —— 升级失败绝不能把界面带走
+        except Exception as exc:  # noqa: BLE001 - 由主线程显示升级错误
             job.put(("finish", (False, f"{type(exc).__name__}: {exc}", "")))
             return
         finally:
             if not self._upgrade_spawned:
-                # 没交给帮手就把暂存丢掉，别在用户 %TEMP% 里留个几十 MB 的空壳；
-                # 交给帮手的那一次不能删 —— 帮手正要用里面的新版本。
+                # 辅助进程启动后会接管暂存目录。
                 updater.discard_staging(staging)
         job.put(
             (
                 "finish",
                 (
                     True,
-                    f"新版本 {target} 已就位，程序马上自己重启。\n"
-                    "旧版本留在原目录（名字里带 .old-），下次启动会自动清掉。",
+                    f"新版本 {target} 已准备好。安装后程序将自动重启。\n"
+                    "旧版本将暂存在名称含 .old- 的备份目录中。",
                     "exit",
                 ),
             )
@@ -237,7 +220,7 @@ class UpdateController:
                 return
 
     def _upgrade_progress(self, kind: str, payload: object) -> bool:
-        """处理一条升级进度；返回 False 表示不再继续轮询。"""
+        """处理一条升级消息。返回 False 时停止轮询。"""
         if kind == "note":
             self.log(str(payload))
             return True
@@ -247,10 +230,9 @@ class UpdateController:
         if kind == "confirm":
             target, decision = payload  # type: ignore[misc]
             agree = messagebox.askyesno(
-                "立刻升级",
-                f"新版本自检通过，现在就用它替换当前程序吗？\n\n"
-                f"即将换成：{target}\n"
-                "换好之后程序会自己重启。",
+                "确认升级",
+                f"新版本 {target} 自检通过。现在替换当前版本吗？\n\n"
+                "安装后程序将自动重启。",
             )
             if not agree:
                 self.log("已取消升级。")
@@ -263,7 +245,7 @@ class UpdateController:
         return True
 
     def _upgrade_progress_text(self, payload: object) -> None:
-        """按钮上的进度：知道总长度就写百分比，不知道就写已经下了多少 KB。"""
+        """显示下载百分比。总大小未知时显示已下载的 KB 数。"""
         try:
             numbers = [int(item) for item in payload]  # type: ignore[union-attr]
         except (TypeError, ValueError):
@@ -292,30 +274,16 @@ class UpdateController:
         self.log(message)
         if not ok:
             self._update_button_text("有新版本")
-            messagebox.showerror("升级没成功", message)
+            messagebox.showerror("升级未完成", message)
             return
-        self._update_button_text("升级完成")
+        self._update_button_text("准备重启")
         if action == "exit":
-            # 升级辅助进程等待主程序退出：它要拿到「现场目录已经没人占用」才动手换。
-            #
-            # 这里**不能弹消息框**：模态框会一直等着用户点确定，而帮手
-            # 只在 WAIT_FOR_EXIT_SECONDS(60s) 内等老进程消失，点慢一拍这次
-            # 升级就白换了（用户还看见「升级完成」）。上面那行 log 已经报过
-            # 新版就位，直接让位即可。
+            # 辅助进程最多等待 60 秒。此处不能弹出阻塞退出的模态对话框。
             self._end_self_for_upgrade()
 
     def _end_self_for_upgrade(self) -> None:
-        """升级交出去了，把自己彻底结束掉，好让帮手能换目录。
-
-        **不能只 `root.quit()`**：实测（`_scratch\\诊断探针`）在
-        实际运行中 `quit()` 之后进程还在，哪怕当时只剩一个主线程 —— 帮手
-        `wait_for_exit` 等满 60 秒就放弃，用户看到「升级完成」但目录其实没换。
-        Tk 的退出本来就只打算结束事件循环，所以这里直接结束进程。
-
-        此刻该落的盘都已经落了（下载、解压、自检、帮手都做完了），
-        剩下要做的只有「让开位置」，没有需要慢慢收尾的东西。
-        """
-        self.log("退出程序，把位置让给新版本…")
+        """退出进程以释放程序目录。仅调用 root.quit() 只能停止 Tk 事件循环。"""
+        self.log("正在退出程序以安装新版本…")
         try:
             self.root.quit()
         finally:

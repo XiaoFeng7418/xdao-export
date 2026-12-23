@@ -24,7 +24,7 @@ def _thread_label(target: WatchTarget) -> str:
 
 
 class WatchDialog(tk.Toplevel):
-    """监控串更新：列表管理 + 开关。"""
+    """管理监控列表及检查间隔。"""
 
     def __init__(self, app: "gui.App") -> None:
         from .. import gui
@@ -83,10 +83,9 @@ class WatchDialog(tk.Toplevel):
 
         self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal_view)
         self._empty = ttk.Label(
-            card.body, text="还没有监控串\n从主窗口添加串，或导入监控列表。",
+            card.body, text="暂无监控串\n从主窗口添加串，或导入监控列表。",
             style="CardMuted.TLabel", anchor="center", justify="center",
         )
-        # 双击一行也能改：列表里的条目常常是加完之后才发现格式/页数选错了。
         self.tree.bind("<Double-1>", lambda event: self.tree.identify_row(event.y) and self._edit_selected())
         self.tree.bind("<Return>", lambda _event: self._edit_selected())
 
@@ -180,7 +179,6 @@ class WatchDialog(tk.Toplevel):
             else:
                 scope = "全部"
             if target.max_pages:
-                # 页数上限跟着这一条走（跟「最多页数」输入框同一套语义，0＝不限）。
                 scope += f" · 最多 {target.max_pages} 页"
             checked = (
                 time.strftime("%H:%M:%S", time.localtime(target.last_check))
@@ -210,7 +208,7 @@ class WatchDialog(tk.Toplevel):
     def _add_from_input(self) -> None:
         urls = self.app._collect_urls()
         if not urls:
-            messagebox.showwarning("提示", "请先在主窗口的输入框里填写串网址。", parent=self)
+            messagebox.showwarning("提示", "请先在主窗口输入串网址或串号。", parent=self)
             return
         added = 0
         for url in urls:
@@ -225,7 +223,7 @@ class WatchDialog(tk.Toplevel):
                     format_key=self.app.current_format(),
                     include_hashes=self.app.parse_hashes(),
                     image_mode=self.app.current_image_mode(),
-                    # 这一条以后每轮都按当前「最多页数」抓（0＝不限）；想改就删了重加。
+                    # 新增时沿用主窗口的页数上限，之后可逐条编辑。
                     max_pages=self.app.max_pages_limit(),
                 )
             )
@@ -233,15 +231,15 @@ class WatchDialog(tk.Toplevel):
         self.app.persist_watch_targets()
         self._refresh()
         if not added:
-            messagebox.showinfo("提示", "没有新增（可能已存在，或网址无法识别）。", parent=self)
+            messagebox.showinfo("提示", "未添加新串。输入的串已在监控列表中，或无法识别。", parent=self)
 
     def _edit_selected(self) -> None:
-        """改选中那一条的设置（串号本身不能改，见 WatchEditDialog 的说明）。"""
+        """编辑所选监控项的设置，保留原串号。"""
         from .. import gui
 
         selected = self.tree.selection()
         if not selected:
-            messagebox.showinfo("提示", "请先选中一条要修改的监控。", parent=self)
+            messagebox.showinfo("提示", "请先选择要编辑的监控项。", parent=self)
             return
         if len(selected) > 1:
             return  # 回车操作与禁用的「编辑选中」按钮保持一致。
@@ -266,7 +264,7 @@ class WatchDialog(tk.Toplevel):
 
     def _export_list(self) -> None:
         if not self.app.watch_targets:
-            messagebox.showinfo("提示", "监控列表是空的，没有可导出的内容。", parent=self)
+            messagebox.showinfo("提示", "监控列表为空，无法导出。", parent=self)
             return
         chosen = filedialog.asksaveasfilename(
             title="导出监控列表",
@@ -303,12 +301,12 @@ class WatchDialog(tk.Toplevel):
             messagebox.showerror("导入失败", str(exc), parent=self)
             return
         if result.added:
-            # 追加、不是替换：用户手上这份列表是他自己攒的，导入只做「并进来」。
+            # 保留已有监控及其检查记录。
             self.app.watch_targets.extend(result.added)
             self.app.persist_watch_targets()
             self._refresh()
         self.status_var.set(f"导入完成：{result.summary}。")
-        lines = [f"文件里有 {result.total} 条，{result.summary}。"]
+        lines = [f"文件共 {result.total} 条，{result.summary}。"]
         if result.skipped:
             shown = result.skipped[:10]
             lines.append("")
@@ -318,7 +316,7 @@ class WatchDialog(tk.Toplevel):
                 lines.append(f"…另有 {len(result.skipped) - len(shown)} 条。")
         if not result.added and not result.skipped:
             lines.append("")
-            lines.append("（文件里一条都没有。）")
+            lines.append("文件中没有监控项。")
         messagebox.showinfo("导入完成", "\n".join(lines), parent=self)
 
     # ---------- 监控开关 ----------
@@ -351,7 +349,7 @@ class WatchDialog(tk.Toplevel):
         if self.app.check_watch_once() is False:
             return
         self._sync_toggle()
-        self.status_var.set("已触发一次检查，结果见主窗口日志。")
+        self.status_var.set("正在检查监控列表，结果见主窗口日志。")
 
     def _sync_toggle(self) -> None:
         if not self.winfo_exists():
@@ -382,12 +380,7 @@ class WatchDialog(tk.Toplevel):
 
 
 class WatchEditDialog(tk.Toplevel):
-    """改一条监控的设置：范围、导出格式、图片处理、页数上限。
-
-    串号本身不给改：换串就是另一条监控 —— 删了重加比"原地换地址"清楚。
-    原地换地址还会把上一次的 ``state`` / ``last_check`` / ``exports`` 带过去，
-    列表里看起来像新串"已经检查过了"，反而误导。
-    """
+    """编辑监控设置。串号只读，避免将原串的检查和导出记录关联到其他串。"""
 
     #: 范围三选一：(scope 字段, include_hashes 是否非空) 的组合。
     SCOPES = (("all", "全部"), ("po", "仅 PO 发言"), ("hashes", "指定饼干"))
@@ -425,13 +418,13 @@ class WatchEditDialog(tk.Toplevel):
             buttons, text="取消", style="Secondary.TButton", command=self.destroy
         ).pack(side="right", padx=(0, theme.gap(1.5)))
 
-        # 串号：只读。label 是"从网址里认出来的串号"，不是用户输入。
+        # 显示解析出的串号。
         header = ttk.Frame(body, style="Card.TFrame")
         header.pack(fill="x")
         ttk.Label(header, text=thread, style="CardHeading.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="换串请移除后重加",
+            text="更换串号需移除后重新添加",
             style="CardMuted.TLabel",
         ).pack(side="right")
         Divider(body).pack(fill="x", pady=(theme.gap(2), 0))
@@ -518,7 +511,7 @@ class WatchEditDialog(tk.Toplevel):
     # ---------- 内部 ----------
 
     def _sync_image_mode(self) -> None:
-        """按格式给选项：TXT 灰掉整框；PDF / EPUB 不露「存到同名目录」。"""
+        """按格式更新图片选项。TXT 禁用图片，PDF 和 EPUB 不支持同名目录。"""
         from .. import gui
 
         index = self.format_box.current()
@@ -537,7 +530,7 @@ class WatchEditDialog(tk.Toplevel):
         if scope_key == "hashes" and not self.app.parse_hashes():
             messagebox.showwarning(
                 "提示",
-                "请先在主窗口「筛选与范围」中填写「指定饼干」，再回来保存。",
+                "请先在主窗口「筛选与范围」中填写「指定饼干」，然后保存监控设置。",
                 parent=self,
             )
             return
@@ -547,11 +540,11 @@ class WatchEditDialog(tk.Toplevel):
             max_pages = int(raw_pages) if raw_pages else 0
         except ValueError:
             messagebox.showwarning(
-                "提示", f"页数上限认不出：{raw_pages}（只能是 0 或正整数；0 表示不限）", parent=self
+                "提示", f"页数上限无效：{raw_pages}。请输入正整数或 0（不限）。", parent=self
             )
             return
         if max_pages < 0:
-            messagebox.showwarning("提示", "页数上限不能是负数（0 表示不限）。", parent=self)
+            messagebox.showwarning("提示", "页数上限不能为负数（0 表示不限）。", parent=self)
             return
 
         target = self.target

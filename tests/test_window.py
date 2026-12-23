@@ -768,7 +768,7 @@ def test_start_moves_to_a_writable_directory(app: gui.App, monkeypatch, tmp_path
     assert resolved == str(fallback_dir)
     assert app.output_var.get() == str(fallback_dir)
     assert fallback_dir.is_dir(), "兜底目录要当场建出来，否则第一次导出就写不进去"
-    assert shown and shown[0][0] == "导出目录已自动改到能写的位置"
+    assert shown and shown[0][0] == "已自动切换导出目录"
     assert str(fallback_dir) in shown[0][1]
     assert str(fallback_dir) in app.log_text.get("1.0", "end")
 
@@ -923,7 +923,7 @@ def test_theme_selector_refuses_to_switch_while_exporting(app: gui.App, monkeypa
 
     app._on_theme_selected()  # noqa: SLF001
 
-    assert notices and notices[0][0] == "正在忙"
+    assert notices and notices[0][0] == "任务进行中"
     assert app._theme_name == "light"  # noqa: SLF001
     assert app._theme_var.get() == "light"  # noqa: SLF001
     assert gui.CARD == before
@@ -1251,7 +1251,7 @@ def test_open_folder_says_why_when_every_way_fails(
 
     app.open_folder()
 
-    assert shown and shown[0][0] == "目录"
+    assert shown and shown[0][0] == "无法打开目录"
     assert str(folder) in shown[0][1]
     assert "拒绝访问" in shown[0][1]
     log = app.log_text.get("1.0", "end")
@@ -1282,9 +1282,9 @@ def test_open_folder_reports_a_directory_it_cannot_create(
     app.open_folder()
 
     assert spawned == [], "目录都建不出来就不该再去拉资源管理器"
-    assert errors and errors[0][0] == "打不开这个目录"
+    assert errors and errors[0][0] == "无法打开目录"
     assert "Permission denied" in errors[0][1]
-    assert "目录建不出来" in app.log_text.get("1.0", "end")
+    assert "无法创建目录" in app.log_text.get("1.0", "end")
 
 
 def test_open_folder_asks_for_a_directory_first(app: gui.App, monkeypatch) -> None:
@@ -1365,7 +1365,7 @@ def test_poll_cookies_says_when_the_first_page_has_nothing_to_pick(
 
     app._poll_cookies()  # noqa: SLF001
 
-    assert shown == [("提示", "第一页里没有可选的饼干。")]
+    assert shown == [("提示", "首页没有可选的饼干。")]
     assert str(app.pick_cookie_button.cget("state")) == "normal"
 
 
@@ -1580,12 +1580,16 @@ def test_clear_cache_does_nothing_when_the_user_says_no(
     cache_dir.mkdir()
     (cache_dir / "keep.txt").write_text("x", encoding="utf-8")
     monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: False)
+    prompts = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, text: prompts.append(text) or False)
     refreshed: list[int] = []
     monkeypatch.setattr(app, "refresh_cache_info", lambda: refreshed.append(1))
 
     app.clear_cache()
 
+    assert "目录及其中的所有文件" in prompts[0]
+    assert str(cache_dir) in prompts[0]
+    assert "重新下载" in prompts[0]
     assert (cache_dir / "keep.txt").exists()
     assert refreshed == []
 
@@ -2038,7 +2042,7 @@ def test_poll_watch_writes_every_kind_of_result(
     assert "监控 No.50000001：出错 网络错误" in text
     assert "监控 No.50000001：新增 2 楼 → 50000001.html" in text
     assert "监控 No.50000001：没有新楼" in text
-    assert text.count("↳ 已弹桌面通知（No.50000001）") == 3
+    assert text.count("↳ 已发送桌面通知（No.50000001）") == 3
     assert app.watch_queue.empty()  # noqa: SLF001
 
 # ---------- 保存日志（v0.21.5）----------
@@ -2065,7 +2069,7 @@ def test_save_log_says_there_is_nothing_to_save(app: gui.App, monkeypatch: pytes
 
     app.save_log()
 
-    assert said == [("提示", "日志是空的。")]
+    assert said == [("提示", "暂无可保存的日志。")]
     assert opened == []
 
 
@@ -2606,7 +2610,7 @@ def test_pick_cookies_warns_without_a_url(app: gui.App, monkeypatch) -> None:
 
     app.pick_cookies()
 
-    assert warned == [("提示", "请先在输入框里填写一个串网址。")]
+    assert warned == [("提示", "请先输入串网址或串号。")]
     assert str(app.pick_cookie_button.cget("state")) == "normal"
 
 
@@ -2621,7 +2625,7 @@ def test_pick_cookies_warns_when_the_first_url_has_no_thread_id(
 
     app.pick_cookies()
 
-    assert warned == [("提示", "无法识别第一个网址里的串号。")]
+    assert warned == [("提示", "无法识别第一项的串号。")]
     assert str(app.pick_cookie_button.cget("state")) == "normal"
 
 
@@ -2667,7 +2671,7 @@ def test_poll_cookies_says_when_the_first_page_has_no_cookies(
 
     app._poll_cookies()
 
-    assert info == [("提示", "第一页里没有可选的饼干。")]
+    assert info == [("提示", "首页没有可选的饼干。")]
 
 
 def test_poll_cookies_keeps_waiting_while_the_queue_is_empty(
@@ -2801,7 +2805,7 @@ def test_poll_upgrade_asks_before_replacing_and_remembers_the_answer(app, monkey
     keep = app._upgrade_progress("confirm", ("9.9.9", decision))
 
     assert keep is True
-    assert asked and asked[0][0] == "立刻升级"
+    assert asked and asked[0][0] == "确认升级"
     assert "9.9.9" in asked[0][1]
     assert decision.get_nowait() is True
 
@@ -2836,7 +2840,7 @@ def test_poll_upgrade_finish_on_failure_says_why(app, monkeypatch) -> None:
 
 
 def test_poll_upgrade_finish_on_success_hands_the_seat_over(app, monkeypatch) -> None:
-    """成功收尾：写「升级完成」，并让位（不能弹模态框）。"""
+    """升级准备就绪后退出进程，避免模态框阻塞重启。"""
     exited: list[bool] = []
     monkeypatch.setattr(app, "_end_self_for_upgrade", lambda: exited.append(True))
     app._upgrading = True
@@ -2845,7 +2849,7 @@ def test_poll_upgrade_finish_on_success_hands_the_seat_over(app, monkeypatch) ->
 
     assert keep is False
     assert app._upgrading is False
-    assert app._update_button.cget("text") == "升级完成"
+    assert app._update_button.cget("text") == "准备重启"
     assert exited == [True]
 
 
@@ -2899,7 +2903,7 @@ def test_upgrade_worker_does_not_swap_when_the_selftest_fails(app, monkeypatch) 
     job = _UpgradeJob()
     gui.App._upgrade_worker(app, _upgrade_result(), job)
 
-    assert job[-1] == ("finish", (False, "打不开主窗口，这次不换，现场保持原样。", ""))
+    assert job[-1] == ("finish", (False, "新版本自检失败，已保留当前版本。\n打不开主窗口", ""))
     assert switched == []
 
 
@@ -2923,7 +2927,7 @@ def test_upgrade_worker_aborts_when_the_user_backs_out_at_the_last_step(app, mon
     job = _UpgradeJob(agree=False)
     gui.App._upgrade_worker(app, _upgrade_result(), job)
 
-    assert job[-1] == ("finish", (False, "已取消升级，现场保持原样。", ""))
+    assert job[-1] == ("finish", (False, "已取消升级，已保留当前版本。", ""))
     assert switched == []
     assert discarded
 
@@ -3243,7 +3247,7 @@ def test_start_exports_anyway_when_the_user_declines_to_log_in(
 
     log = app.log_text.get("1.0", "end")
     assert "未登录" in log and "可能受限" in log and "前 100 页" not in log
-    assert warned == [("提示", "请至少输入一个串网址。")]
+    assert warned == [("提示", "请至少输入一个串网址或串号。")]
 
 
 def test_start_asks_for_at_least_one_url(app: gui.App, monkeypatch) -> None:
@@ -3254,11 +3258,11 @@ def test_start_asks_for_at_least_one_url(app: gui.App, monkeypatch) -> None:
 
     app.start()
 
-    assert warned == [("提示", "请至少输入一个串网址。")]
+    assert warned == [("提示", "请至少输入一个串网址或串号。")]
 
 
 def test_start_explains_when_the_until_cut_hides_everything(app: gui.App, monkeypatch) -> None:
-    """串号截止把整张列表都挡掉时，要说清「截止是怎么算的」，别只弹个空提示。"""
+    """所有串号都超过截止串号时，指出筛选结果为空的原因。"""
     app.settings.userhash = "x" * 40
     monkeypatch.setattr(app, "_collect_urls", lambda: ["12345678"])
     monkeypatch.setattr(app, "until_thread_id", lambda: 1234567)
@@ -3270,7 +3274,7 @@ def test_start_explains_when_the_until_cut_hides_everything(app: gui.App, monkey
     app.start()
 
     assert warned and warned[0][0] == "没有要导出的串"
-    assert "串号截止把列表里的串全都挡住了" in warned[0][1]
+    assert "所有串号均大于截止串号" in warned[0][1]
     assert app._exporting is False
 
 
@@ -3320,7 +3324,7 @@ def test_start_watching_says_when_notifications_are_unavailable(
     app.start_watching(30)
     _drain_watch(app)
 
-    assert "提示：当前环境发不出桌面通知" in app.log_text.get("1.0", "end-1c")
+    assert "提示：桌面通知不可用" in app.log_text.get("1.0", "end-1c")
 
 
 def test_start_watching_reports_a_loop_failure(app: gui.App, tmp_path, monkeypatch) -> None:
@@ -3516,7 +3520,7 @@ def test_export_worker_counts_a_cancel_raised_by_the_fetcher_as_cancelled(
 
     assert len(fetcher.calls) == 2, "第一个串抓成功、第二个在抓取时抛取消"
     logs, done = _drained(app)
-    assert "已取消，这一项没导完" in "\n".join(logs)
+    assert "已取消，当前串未完成导出" in "\n".join(logs)
     assert done[-1][5] is True
 
 
@@ -3558,7 +3562,7 @@ def test_export_worker_reports_a_failed_merge(app: gui.App, monkeypatch: pytest.
     logs, done = _drained(app)
     assert done[-1][:3] == (0, 1, ["https://www.nmbxd1.com/t/12345678"])
     text = "\n".join(logs)
-    assert "已收进合并文件" in text
+    assert "已加入合并队列" in text
     assert "合并失败：目标文件被占用" in text
 
 
@@ -3570,7 +3574,7 @@ def test_export_worker_marks_a_cancelled_merge(app: gui.App, monkeypatch: pytest
     _run_export(app, monkeypatch, [_FetchResult()], exporter=exporter, merge=True)
 
     logs, done = _drained(app)
-    assert "已取消：合并文件没有生成" in "\n".join(logs)
+    assert "已取消，未生成合并文件" in "\n".join(logs)
     assert done[-1][:3] == (0, 1, [])
     assert done[-1][5] is True
 

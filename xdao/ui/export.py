@@ -70,10 +70,7 @@ class ExportController:
         ]
 
     def prepare_export_dir(self) -> str | None:
-        """定下这一趟的导出目录；拦下不可用的情况时返回 None。
-
-        单独抽出来是为了能直接测（``start()`` 会真的开线程、还会把偏好写进配置）。
-        """
+        """确定本次导出目录。未选择目录或无法创建时返回 None。"""
         from .. import gui
 
         output_dir = self.output_var.get().strip()
@@ -81,50 +78,44 @@ class ExportController:
             messagebox.showwarning("提示", "请选择导出目录。")
             return None
 
-        # 这个目录连"建出来"都做不到时才拦下（例如路径指向不存在又无权创建的盘）。
-        # 只写不进探针文件不算数 —— 那正是 v0.5.0 把用户挡在门外的那次教训。
+        # 创建目录失败时停止。可写性探测失败时仍可尝试实际导出。
         try:
             gui.ensure_writable(output_dir)
         except OutputDirNotWritable as exc:
             messagebox.showerror("导出目录不可用", str(exc))
             return None
 
-        # 实测过：抓取全成功、写文件时权限拒绝，整趟白跑（Windows 的受控文件夹访问
-        # 默认保护桌面/文档）。所以先挑一个真写得进去的目录 —— 挑不到原位就自动换。
-        # 命令行/界面上显式写死的目录不换地方，只把问题说清楚。
+        # 显式指定的目录不可写时只提示，不自动切换。
         allow_fallback = not self._dir_pinned
         choice = gui.choose_writable_dir(output_dir, kind="导出", allow_fallback=allow_fallback)
         output_dir = str(choice.path)
         if choice.fallback:
-            # 兜底位置可能是第一次用，先建出来（探测只确认"写得进去"，不负责留下目录）。
+            # 可写性探测不会保留临时创建的目录。
             try:
                 Path(output_dir).mkdir(parents=True, exist_ok=True)
-            except OSError:  # pragma: no cover - 探测刚说过能写，走到这里基本是磁盘满
+            except OSError:  # pragma: no cover - 探测后目录状态可能变化
                 pass
-            # 只改界面上显示的目录，不动用户的设置：这一趟写兜底位置，下次仍按他设的试。
+            # 界面显示实际路径，保留原有目录设置。
             self.output_var.set(output_dir)
         for note in choice.notes:
             self.log(note)
         if choice.notes and choice.fallback:
             messagebox.showwarning(
-                "导出目录已自动改到能写的位置",
+                "已自动切换导出目录",
                 "\n\n".join(choice.notes)
-                + f"\n\n本次的成品都会放在：\n{output_dir}\n\n"
-                "想固定用别的位置：把导出目录换成不受保护的地方（例如自建的文件夹）。"
-                "如果连兜底位置也写不进去，多半是程序本身被判成「受限」——"
-                "把程序整个文件夹挪到一个不受限的位置再试。",
+                + f"\n\n本次导出目录：\n{output_dir}\n\n"
+                "如需更改，请选择有写入权限的目录。",
             )
         return output_dir
 
     def start(self, urls: list[str] | None = None) -> None:
-        # 导出或监控在跑时应避免再次开：两个线程会同时往缓存与导出目录里写。
+        # 导出和监控共用缓存及导出目录，不能同时运行。
         from .. import gui
 
         if self._refuse_when_busy("开始导出"):
             return
         urls = urls if urls is not None else self._collect_urls()
-        # B 岛输入是公开串，免登录。
-        # 纯 B 岛批次直接开始；混合批次仍保留 X 岛登录提示。
+        # 仅导出 B 岛公开串时无需登录。
         public_bog_only = bool(urls) and all(
             (ref := resolve_thread_ref(url)) is not None and ref.site == "bog"
             for url in urls
@@ -143,19 +134,17 @@ class ExportController:
             self.log("未登录，X 岛长串的后续页面可能受限。建议先登录再导出长串。")
 
         if not urls:
-            messagebox.showwarning("提示", "请至少输入一个串网址。")
+            messagebox.showwarning("提示", "请至少输入一个串网址或串号。")
             return
 
-        # 串号截止在这里就切好：过滤只做一次，后面计数、进度、导出全用切过的那份，
-        # 不会出现"进度显示 5 个、实际导 3 个"这种对不上的情况。
+        # 计数、进度和导出使用同一份筛选结果。
         until_thread_id = self.until_thread_id()
         kept, skipped = filter_until_thread_id(urls, until_thread_id)
         if not kept:
             messagebox.showwarning(
                 "没有要导出的串",
-                "串号截止把列表里的串全都挡住了。\n\n"
-                "截止是「抓到该串号为止（含它）」：列表里串号比它大的串都会跳过。\n"
-                "把截止改成更大的串号，或者清空截止框后重试。",
+                "所有串号均大于截止串号。\n\n"
+                "只导出小于或等于截止串号的串。请调大或清空「截止串号」后重试。",
             )
             return
         urls = kept
@@ -163,14 +152,9 @@ class ExportController:
         resolved = self.prepare_export_dir()
         if resolved is None:
             return
-        # 导出范围在这里定下来（主线程算一次，worker 线程直接用）：
-        # max_pages=0 表示不限，抓取层仍会用自己那道安全阀；
-        # until_thread_id 的过滤已经在上面做完了。
+        # 0 表示不限制每串页数，抓取器的安全上限仍然有效。
         max_pages = self.max_pages_limit()
-        # 导出目录存到实例上：_finish()（结束汇总/弹窗）跑在主线程，
-        # 拿不到 start() 里的局部变量。曾经这里只写局部变量，导致
-        # 一整趟导出结束后弹「NameError: name 'output_dir' is not defined」
-        # （2026-09-30 实测：抓取失败后 _finish 一跑就崩）。
+        # 结束通知需要本次实际使用的目录。
         self._output_dir = resolved
         output_dir = resolved
 
@@ -195,7 +179,7 @@ class ExportController:
         send = self._export_queue.put
 
         self._exporting = True
-        # 当前批次导出的停止位：传给抓取层与导出器，点「取消」时举起来。
+        # 抓取器与导出器共用取消信号。
         stop_event = gui.threading.Event()
         self._export_stop = stop_event
         self._set_export_controls(running=True)
@@ -209,16 +193,13 @@ class ExportController:
         self.log(f"导出目录：{output_dir}")
         self.log(gui._describe_export_range(max_pages, until_thread_id, skipped))
         if format_key in ("html", "pdf", "epub"):
-            # TXT / Markdown 是纯文本，没有字号可言 —— 那种格式下不提这一行。
             self.log(f"正文字号：{font_size} CSS 像素。")
         if skip_existing:
-            # 开着的时候说一句：不然用户看到「成功 8 / 8」会以为全都重新导了一遍。
-            self.log("已开启「跳过已有的非空文件」。同名成品已存在就跳过，空文件仍会重做。")
+            self.log("已开启「跳过已有的非空文件」。同名空文件仍会重新导出。")
         if merge_requested:
-            self.log("合并导出：这次导出的串写进同一份文件。")
+            self.log("合并导出：所有串将保存到同一文件。")
         self._log_image_mode_note()
         if format_key == "pdf":
-            # 只在真的改过纸张/边距/背景/页码时说一声，全默认不必占一行。
             if pdf_options.needs_cdp or not pdf_options.background:
                 self.log(f"PDF 设置：{pdf_options.describe()}")
 
@@ -252,18 +233,16 @@ class ExportController:
                 batch=len(urls) > 1,
             )
             if merge_export and not getattr(exporter, "supports_merge", False):
-                # 勾了合并却选了不支持的格式：说一声再按一串一份走。
-                queue_log(f"提示：{format_key} 不支持合并导出，仍按一个串一份文件保存。")
+                queue_log(f"提示：{format_key} 不支持合并导出，将为每个串单独保存文件。")
                 merge_export = False
             merged_threads: list[ThreadData] = []
 
             succeeded = 0
             failed: list[str] = []
-            # 抓下来但明确不完整的串（缺页/撞上安全上限）：产物已经写出去了，
-            # 所以要单独收集，在结束时的汇总里提醒用户"这几份别当全的用"。
+            # 已保存但缺页的串需在导出结果中单独列出。
             incomplete: list[str] = []
             suggest_login = False
-            # 缺页/缺图的清单：结束时落成一份文本，程序关了之后也还能核对。
+            # 导出结束时将缺页、缺图明细写入报告。
             report_entries: list[ReportEntry] = []
             omitted: tuple[str, ...] = ()
             cancelled = False
@@ -272,8 +251,7 @@ class ExportController:
                 if stop_event.is_set():
                     cancelled = True
                     break
-                # 按「已经处理完的那几个」的平均耗时估还剩多久。第一个串还没开始
-                # 时没有样本，就不瞎猜（eta 传 0，界面上不显示）。
+                # 依据已处理串的平均耗时估算剩余时间。首次估算前以 0 隐藏提示。
                 done_before = index - 1
                 eta = 0.0
                 if done_before > 0:
@@ -286,8 +264,6 @@ class ExportController:
                     )
                 )
                 try:
-                    # max_pages 是"每个串最多抓几页"：0 交给抓取层当"不限"
-                    # （那道安全阀仍在），撞上限时 result.retry_note 会说清楚。
                     result = fetcher.fetch(url, max_pages=max_pages)
                     limited = reached_requested_limit(result, max_pages)
                     missing = "" if limited else incomplete_note(result)
@@ -310,8 +286,7 @@ class ExportController:
                     elif getattr(result, "retry_note", ""):
                         queue_log(f"[{index}/{len(urls)}] {result.retry_note}")
                     if getattr(result, "cache_warning", ""):
-                        # 缓存出问题意味着这次抓取可能没留下断点续传的成果（换个目录继续、
-                        # 或者干脆没写成），必须说清楚，否则用户会以为下次能续上。
+                        # 缓存写入失败会影响断点续传。
                         queue_log(f"[{index}/{len(urls)}] 提示：{result.cache_warning}")
                     report = ReportEntry(
                         label=thread_label(thread.thread_id, thread.site), title=thread.title,
@@ -319,14 +294,14 @@ class ExportController:
                     )
                     if merge_export:
                         merged_threads.append(thread)
-                        queue_log(f"[{index}/{len(urls)}] 已收进合并文件的待写队列")
+                        queue_log(f"[{index}/{len(urls)}] 已加入合并队列")
                     else:
                         path = exporter.save(
                             thread, scope, Path(output_dir), include_hashes=include_hashes
                         )
                         succeeded += 1
                         if getattr(exporter, "last_skipped", False):
-                            queue_log(f"[{index}/{len(urls)}] 跳过已有成品：{path.name}")
+                            queue_log(f"[{index}/{len(urls)}] 跳过已有文件：{path.name}")
                             continue
                         report.output = path.name
                         report.missing_images = take_missing_images(exporter)
@@ -343,9 +318,9 @@ class ExportController:
                             and bool(getattr(result, "suggest_login", False))
                         )
                 except ExportCancelled:
-                    # 取消不是失败：已经导出的文件保留，剩下的串不再处理。
+                    # 取消时保留已导出的文件，不计为失败。
                     cancelled = True
-                    queue_log(f"[{index}/{len(urls)}] 已取消，这一项没导完")
+                    queue_log(f"[{index}/{len(urls)}] 已取消，当前串未完成导出")
                     break
                 except Exception as exc:
                     failed.append(url)
@@ -353,10 +328,7 @@ class ExportController:
                     detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
                     queue_log(f"[{index}/{len(urls)}] 失败：{detail}")
 
-            # 抓页时撞上限流会自动退回串行；把这个结果带回主线程记进配置，
-            # 免得下次又先开两路、再被限流一次才退。线程里不碰 Tk 变量，
-            # 所以这里只投消息，落盘交给 _poll_export。
-            # 取不到 page_workers 的抓取替身（测试用）当作没退回。
+            # 由主线程保存限流后调整的并发数，避免后台线程访问 Tk。
             demoted = getattr(fetcher, "page_workers", None)
             if isinstance(demoted, int) and demoted < page_workers:
                 send(("workers_demoted", demoted))
@@ -373,9 +345,9 @@ class ExportController:
                     )
                 except ExportCancelled:
                     cancelled = True
-                    queue_log("已取消：合并文件没有生成")
+                    queue_log("已取消，未生成合并文件")
                 except Exception as exc:
-                    # 单一成品未生成，按原顺序重试全部输入，不能把网址换成数字串号。
+                    # 未生成合并文件，按原顺序重试全部输入，不能把网址换成数字串号。
                     failed = list(urls)
                     detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
                     queue_log(f"合并失败：{detail}")
@@ -384,7 +356,7 @@ class ExportController:
                     omitted = finish_merged_report(report_entries, exporter, merged_path)
                     if getattr(exporter, "last_skipped", False):
                         incomplete.clear()
-                        queue_log(f"跳过已有成品：{merged_path.name}")
+                        queue_log(f"跳过已有文件：{merged_path.name}")
                     else:
                         missing_count = sum(len(r.missing_images) for r in report_entries)
                         issues = _issue_label(bool(incomplete), missing_count)
@@ -398,13 +370,13 @@ class ExportController:
                     report_entries.clear()
                     incomplete.clear()
 
-            # 有缺页或缺图就落一份清单，放在产物旁边（干净的一次导出不留空文件）。
+            # 仅在存在缺页、缺图或遗漏串时生成报告。
             report_label = "合并导出报告" if omitted else "缺页/缺图的清单"
             try:
                 report_path = write_report(Path(output_dir), report_entries)
             except OSError as exc:
                 report_path = None
-                queue_log(f"{report_label}没能写入：{exc}")
+                queue_log(f"{report_label}写入失败：{exc}")
             if report_path is not None:
                 queue_log(f"{report_label}已写入：{report_path.name}")
 
@@ -420,19 +392,18 @@ class ExportController:
                 send(("done", (*done, True) if offer else done))
 
         def worker() -> None:
-            # 这个线程里任何漏出来的异常都会让打包版弹出「Unhandled exception in script」
-            # 对话框（见到过一次），所以在这里兜底，转成界面上的一条日志 + 结束事件。
+            # 未处理的异常也需通知主线程结束导出。
             try:
                 worker_body()
-            except Exception as exc:  # noqa: BLE001 —— 兜住线程里的一切
-                queue_log(f"导出没能开始/继续：{type(exc).__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                queue_log(f"导出失败：{type(exc).__name__}: {exc}")
                 send(("done", (0, len(urls), list(urls), 0.0, [], False)))
 
         gui.threading.Thread(target=worker, daemon=True).start()
         self.root.after(50, self._poll_export)
 
     def cancel_export(self) -> None:
-        """点「取消导出」：举起停止位，等当前这一页/这张图收手。"""
+        """请求取消导出，等待当前页面或图片处理完毕。"""
         from .. import gui
 
         stop = self._export_stop
@@ -442,12 +413,12 @@ class ExportController:
         self.start_button.config(state="disabled", text="正在取消…")
         self.progress_var.set("正在取消…")
         gui.App._present_activity(
-            self, "正在取消", "等待当前步骤收尾，已导出的文件会保留。", "warn"
+            self, "正在取消", "正在完成当前步骤，已导出的文件将保留。", "warn"
         )
-        self.log("正在取消：当前这一页或这张图收手就停，已经导出的文件会保留。")
+        self.log("正在取消。当前页面或图片处理完毕后停止，已经导出的文件会保留。")
 
     def _set_export_controls(self, *, running: bool) -> None:
-        """导出期间「开始导出」变成「取消导出」，结束后再变回来。"""
+        """根据导出状态切换按钮文字和操作。"""
         if running:
             self.start_button.configure(
                 text="取消导出", command=self.cancel_export, state="normal"
@@ -474,7 +445,7 @@ class ExportController:
             except queue.Empty:
                 break
             if kind == "progress":
-                # 老格式是三元组（没有预计剩余），四元组多一个秒数。
+                # 兼容不含预计剩余秒数的旧版进度消息。
                 if len(payload) == 4:
                     done, total, label, eta = payload
                 else:
@@ -493,11 +464,11 @@ class ExportController:
                 except Exception:
                     pass
             elif kind == "workers_demoted":
-                # 抓取层被限流后退回了串行：记住这个结果，别每次导出都被限流一遍。
+                # 沿用限流后调整的并发数。
                 self.settings.page_workers = int(payload)
                 self.persist_prefs()
                 self.log(
-                    f"并行抓页已退回 {payload} 路（这次撞上限流），这个选择已存进设置。"
+                    f"站点限流，已将并行抓页调至 {payload} 路并保存设置。"
                 )
             elif kind == "done":
                 self._finish(*payload)
@@ -525,9 +496,6 @@ class ExportController:
         self._exporting = False
         self._export_stop = None
         self._last_failed = list(failed)
-        # 汇总弹窗里要报"文件在哪"。这个值由 start() 落在实例上，这里再兜一层：
-        # 万一哪条路径漏了赋值，也只丢一句话，不能让整个收尾崩掉（曾经的 NameError
-        # 就是在这里弹出来的，看到的是「界面出错」而不是导出结果）。
         output_dir = self._resolved_output_dir()
         notes = [line for line in (incomplete or []) if line]
         complete = succeeded - len(notes) - (images.image_only_threads if images else 0)
@@ -540,7 +508,7 @@ class ExportController:
             if notes and images:
                 issues = "缺页和缺图"
             phase = "已取消" if cancelled else f"有{issues}"
-            title = f"导出文件有{issues}" if images else "有串没抓全"
+            title = f"导出文件有{issues}" if images else "部分页面未能导出"
             if omitted:
                 title = "合并文件不完整"
                 if not cancelled:
@@ -557,7 +525,7 @@ class ExportController:
             self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
             self.log(f"警告：{summary}，用时 {elapsed:.1f} 秒。")
             if notes:
-                self.log(f"有 {len(notes)} 个串没能抓全：")
+                self.log(f"{len(notes)} 个串缺页：")
                 for line in notes:
                     self.log(f"    {line}")
             self.refresh_cache_info()
@@ -575,7 +543,7 @@ class ExportController:
             if omitted:
                 retry = "如需完整合并文件，请关闭「跳过已有的非空文件」，重新导出原来的全部串。"
             if failed:
-                retry += "\n「重试失败项」只会重跑失败的串。"
+                retry += "\n「重试失败项」仅重新导出失败的串。"
             if getattr(self, "_closing", False):
                 return
             if suggest_login and not cancelled and succeeded == total == 1 and not failed:
@@ -589,7 +557,7 @@ class ExportController:
             else:
                 messagebox.showwarning(
                     title,
-                    f"{summary}。\n\n{details}\n\n{retry}\n\n文件在：\n{output_dir}",
+                    f"{summary}。\n\n{details}\n\n{retry}\n\n导出目录：\n{output_dir}",
                 )
             return
         if cancelled:
@@ -598,13 +566,13 @@ class ExportController:
                 self, "已取消", "已导出的文件仍在导出目录。", "warn", succeeded, total
             )
             self.log(f"已取消：完成 {succeeded} / {total} 个串，用时 {elapsed:.1f} 秒。")
-            self.log("已导出的文件都还在，剩下的串没有处理。")
+            self.log("已保留导出的文件，剩余的串未处理。")
             self.refresh_cache_info()
             messagebox.showinfo(
                 "已取消导出",
-                f"已取消。取消前完成 {succeeded} / {total} 个串。\n\n"
-                f"已经导出的文件在：\n{output_dir}\n\n"
-                "没导的串下次可以重来。启用缓存时可复用已保存的页。",
+                f"取消前完成 {succeeded} / {total} 个串。\n\n"
+                f"已经导出的文件保存在：\n{output_dir}\n\n"
+                "可重新导出未完成的串。启用缓存后可复用已保存的页面。",
             )
             return
         self.progress_var.set(f"完成：成功 {succeeded} / {total} 个串，用时 {elapsed:.0f} 秒")
@@ -620,11 +588,11 @@ class ExportController:
             )
             messagebox.showwarning(
                 "部分失败",
-                f"成功 {succeeded} / {total} 个串。\n\n失败 {len(failed)} 个，原因见日志区，"
-                f"可点「重试失败项」重跑。\n\n导出目录：\n{output_dir}",
+                f"成功 {succeeded} / {total} 个串，失败 {len(failed)} 个。\n\n"
+                f"请查看日志了解原因，再点击「重试失败项」。\n\n导出目录：\n{output_dir}",
             )
         else:
-            gui.App._present_activity(self, "已完成", "可打开导出目录查看成品。", "ok", succeeded, total)
+            gui.App._present_activity(self, "已完成", "可在导出目录查看文件。", "ok", succeeded, total)
             messagebox.showinfo(
-                "完成", f"成功导出 {succeeded} / {total} 个串。\n\n文件在：\n{output_dir}"
+                "完成", f"成功导出 {succeeded} / {total} 个串。\n\n导出目录：\n{output_dir}"
             )

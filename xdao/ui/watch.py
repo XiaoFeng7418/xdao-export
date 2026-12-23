@@ -47,32 +47,32 @@ def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bo
     if not once and app.notify_var.get():
         notifier = gui.Notifier(min_interval=app.settings.notify_interval)
         if not notifier.available():
-            app.log("提示：当前环境发不出桌面通知，更新只会写进这份日志。")
+            app.log("提示：桌面通知不可用，更新信息仅记录在运行日志中。")
 
     def worker() -> None:
         try:
             if once:
-                app.watch_queue.put("正在检查监控列表（一次性）…")
+                app.watch_queue.put("正在检查监控列表（单次）…")
                 for target in targets:
                     cancel.check(stop_event)
                     result = gui.check_once(app.client, target, Path(output_dir), **options)
                     app.watch_queue.put(result)
             else:
-                # 经典界面统一在主线程发通知，不让 watch_forever 再发一次。
+                # 桌面通知由主线程统一发送，避免重复。
                 gui.watch_forever(
                     app.client, targets, Path(output_dir), interval,
                     on_result=app.watch_queue.put, **options,
                 )
         except cancel.ExportCancelled:
             pass
-        except Exception as exc:  # noqa: BLE001 —— 监控线程也不能把 traceback 弹给用户
+        except Exception as exc:  # noqa: BLE001 - 将错误交给主线程记录
             app.watch_queue.put(f"监控出错：{type(exc).__name__}: {exc}")
         finally:
             if not once or stop_event.is_set():
                 app.watch_queue.put("监控已停止。")
             app.watch_queue.put(gui._WATCH_STOPPED)
 
-    # start 失败时不接管忙态；后台线程只投递消息，不自行修改界面标志。
+    # 仅在线程启动成功后标记为监控中。
     try:
         gui.threading.Thread(target=worker, daemon=True).start()
     except RuntimeError as exc:
@@ -126,7 +126,7 @@ class WatchController:
         return _start_watch(self, None)
 
     def _poll_watch(self) -> None:
-        """把监控线程的消息写进日志（主窗口始终生效，不依赖监控窗口是否打开）。"""
+        """主窗口持续处理监控消息，关闭监控窗口不影响日志记录。"""
         from .. import gui
 
         got = False
@@ -137,8 +137,7 @@ class WatchController:
                 break
             got = True
             if item is gui._WATCH_STOPPED:
-                # 监控线程真的收手了（正常结束、出错、用户点停止三条路都会走到这里）。
-                # 这就是「监控状态」的唯一收口：线程没在跑，标志就一定不能是 True。
+                # 收到线程结束消息后统一重置状态，包括出错和取消两种情况。
                 self._watching = False
                 self._watch_stopping = False
                 self._watch_stop = None
@@ -155,7 +154,7 @@ class WatchController:
             else:
                 self.log(f"监控 No.{target.label}：{item.reason or '无更新'}")
             if gui.notify_result(self._watch_notifier, item):
-                self.log(f"    ↳ 已弹桌面通知（No.{target.label}）")
+                self.log(f"    ↳ 已发送桌面通知（No.{target.label}）")
         if got:
             self.refresh_cache_info()
             self.refresh_watch_status()

@@ -23,12 +23,7 @@ class ActivityView:
     """任务摘要、进度和可定位的运行日志。"""
 
     def _build_activity_card(self, parent: ttk.Frame) -> None:
-        """右栏的任务摘要与日志各有独立高度，日志占满剩余空间。
-
-        进度卡从上到下分四层：标题 + 阶段胶囊 → 大号百分比 + 「已完成 / 总数 · 约剩」→
-        进度条 → 这一步在做什么。字号与颜色逐层减弱，扫一眼先看到「做到哪了」。
-        两张卡的内边距与左栏卡片同为 ``gap(3)``，左右两栏的标题落在同一条缩进线上。
-        """
+        """进度区按内容调整高度，日志占用右栏剩余空间。"""
         from .. import gui
 
         column = ttk.Frame(parent)
@@ -56,7 +51,7 @@ class ActivityView:
         self._activity_detail.bind("<Button-1>", self._show_activity_detail)
         self._activity_detail.bind("<Return>", self._show_activity_detail)
         phase, detail, tone, done, total, eta = getattr(
-            self, "_activity_state", ("待命", "粘贴一个或多个串地址，选择格式后点「开始导出」。", "muted", 0, 0, 0)
+            self, "_activity_state", ("待命", "输入网址或串号，选择格式后点击「开始导出」。", "muted", 0, 0, 0)
         )
         self._present_activity(phase, detail, tone, done, total, eta)
         self.progress_bar.set_value(done, total)
@@ -104,7 +99,7 @@ class ActivityView:
             takefocus=True, wrap="char", yscrollcommand=scrollbar.set,
         )
         scrollbar.configure(command=self.log_text.yview)
-        # 时间戳退到最弱的一档：一屏几十行，每行开头那串数字不该比内容还抢眼。
+        # 降低时间戳对比度，突出日志正文。
         for tag, color in (
             ("time", gui._PAL.faint), ("info", gui._PAL.text), ("ok", gui._PAL.ok),
             ("warn", gui._PAL.warn), ("danger", gui._PAL.danger),
@@ -119,7 +114,7 @@ class ActivityView:
         log_body.bind("<Configure>", lambda _e: self._fit_log_height())
 
     def _build_log_toolbar(self, parent: tk.Frame) -> None:
-        """窄窗按用途折行，留出整片日志阅读区。升级期间按钮也会变宽。"""
+        """工具栏按功能分组换行，适应窄窗口和升级时的按钮宽度变化。"""
         from .. import gui
 
         head = ttk.Frame(parent, style="Card.TFrame")
@@ -206,7 +201,7 @@ class ActivityView:
         self.progress_bar.set_tone(tone)
 
     def _fit_activity(self, _event=None) -> None:
-        """短窗口合并进度标题与百分比，详情最多占一行；常规窗口最多两行。"""
+        """窗口较矮时将标题与百分比并排显示，详情缩至一行。"""
         from .. import gui
 
         phase, detail, _, done, total, eta = self._activity_state
@@ -235,7 +230,7 @@ class ActivityView:
 
         # Tk 的 wraplength 无法限制行数，超长文件名会把下方整张日志卡挤出窗口。
         if compact and phase == "待命":
-            detail = "粘贴串地址，点击「开始导出」。"
+            detail = "输入网址或串号，点击「开始导出」。"
         tail = " ".join(detail.splitlines())
         lines = []
         limit = available - theme.gap(1)
@@ -321,7 +316,7 @@ class ActivityView:
     def save_log(self) -> None:
         content = self.log_text.get("1.0", "end").strip()
         if not content:
-            messagebox.showinfo("提示", "日志是空的。")
+            messagebox.showinfo("提示", "暂无可保存的日志。")
             return
         path = filedialog.asksaveasfilename(
             title="保存日志",

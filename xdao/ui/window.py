@@ -19,12 +19,7 @@ class WindowView:
         self._widget_roots.append(widget)
 
     def _build_ui(self, log_text: str = "", log_tags: dict[str, tuple] | None = None) -> None:
-        """按当前配色把整个界面画一遍（切换主题时也会再调一次）。
-
-        原生控件在创建时就保存了当时的颜色，所以换肤不能
-        只改 ``theme.PALETTE``：必须销毁旧控件、按新配色重画。用户填过的
-        串网址、日志正文等状态存在 ``StringVar``/文本里，由调用方传进来。
-        """
+        """原生控件会保留创建时的配色。切换主题时重建控件并恢复输入和日志。"""
         outer = ttk.Frame(self.root, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(1, weight=1)
@@ -35,8 +30,7 @@ class WindowView:
         self._build_settings_column(outer)
         self._build_activity_card(outer)
         if log_text:
-            # 日志框建出来就是 disabled（只读），直接 insert 什么也写不进去，
-            # 所以先开门、写完再关上 —— 切换主题时旧日志才不会丢。
+            # 临时解除只读状态以恢复日志。
             self.log_text.config(state="normal")
             self.log_text.insert("1.0", log_text)
             for tag, ranges in (log_tags or {}).items():
@@ -59,12 +53,7 @@ class WindowView:
         }
 
     def switch_theme(self, name: str, *, persist: bool = True) -> bool:
-        """换配色并立刻重画界面。返回是否真的换了（同一个主题返回 False）。
-
-        导出/监控正在跑时**不要**调它：工作线程还在往旧控件投递消息，中途重建
-        界面容易丢一条进度或弹一半的对话框（``_poll_export`` 还在按旧控件刷进度）。
-        这条判断在 :meth:`_on_theme_selected` 里做（那里能提示用户）。
-        """
+        """切换配色并重建控件。调用方需在导出或监控期间禁止切换，以免中断进度更新。"""
         from .. import gui
 
         palette = theme.palette(name)
@@ -83,22 +72,19 @@ class WindowView:
         try:
             keep_log = self.log_text.get("1.0", "end-1c")
             keep_tags = self._log_color_ranges()
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
+        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
             pass
         try:
-            # 重建会把输入框清空，用户手打的串网址得留下来
             keep_urls = self.urls_text.get("1.0", "end-1c")
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
+        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
             pass
 
         theme.set_palette(palette)
         self.style = gui.apply_theme(self.root, palette)
-        # 旧配色对象要在 refresh_colors() 之前拿到：那一步会把 _PAL 换成新的，
-        # 之后再拿"旧色"就只能拿到新色，对话框迁移会整个失效。
+        # 在 refresh_colors() 替换全局配色前保留旧值，以便更新已打开的对话框。
         previous = gui._PAL
         gui.refresh_colors()
         self.root.configure(bg=gui._PAL.bg)
-        # 已打开的对话框不在重建范围内，单独迁移它们的颜色
         gui.refresh_open_dialogs(self.root, previous, palette)
 
         for widget in self._widget_roots:
@@ -115,7 +101,7 @@ class WindowView:
         return True
 
     def sync_theme_selector(self) -> None:
-        """把下拉框的显示值对齐当前主题（切换后要回写，否则显示不同步）。"""
+        """同步主题下拉框的显示名称。"""
         from .. import gui
 
         var = getattr(self, "_theme_var", None)
@@ -127,7 +113,7 @@ class WindowView:
             label_var.set(label)
 
     def _on_theme_label_selected(self, _event: object = None) -> None:
-        """下拉框里选的是中文名：先换回 light / dark 写进 ``_theme_var``，再走原来的切换逻辑。"""
+        """将中文配色名称转换为配置中的 light 或 dark。"""
         from .. import gui
 
         label_var = getattr(self, "_theme_label_var", None)
@@ -148,9 +134,8 @@ class WindowView:
             return
         if self.is_busy():
             messagebox.showinfo(
-                "正在忙",
-                "导出或监控正在跑，等它结束再换配色吧。\n"
-                "（中途换配色会重建界面，进度和日志容易错位。）",
+                "任务进行中",
+                "请在导出或监控结束后更改配色。",
             )
             self.sync_theme_selector()
             return
@@ -159,12 +144,7 @@ class WindowView:
     # ---------- 界面搭建 ----------
 
     def _scaled_window_size(self, width: int, height: int) -> tuple[int, int]:
-        """把窗口尺寸按当前界面字号比例放大，但不许大过屏幕。
-
-        字号调大后控件跟着变大，窗口不放大就会满屏滚动条；可窗口比屏幕还大又
-        根本没法用（1366x768 的笔记本很常见）。所以放大之后跟屏幕比一次，
-        取小的那个 —— 宁可滚动，也不给一个点不到的窗口。
-        """
+        """按界面字号缩放窗口，最大尺寸不超过屏幕。"""
         scale = theme.font_scale() * theme.dpi_scale()
         scaled = (int(round(width * scale)), int(round(height * scale)))
         try:
@@ -175,16 +155,7 @@ class WindowView:
         return min(scaled[0], max_width), min(scaled[1], max_height)
 
     def switch_font_scale(self, scale, *, persist: bool = True) -> bool:
-        """换界面字号比例并立刻重画界面。返回是否真的换了。
-
-        需要重建整个界面：Tk 的全局 scaling 只对**之后**新建的控件生效，
-        已经建好的控件不会重新排版（2026-10-16 实测：把 ``tk scaling`` 调到
-        2.0，原控件的请求尺寸一个像素都没变）。所以换字号和换配色是同一件事 ——
-        改全局比例 → 销毁旧控件 → 按新尺寸重画一遍。
-
-        注意：**已经打开的对话框不会跟着变**（它们的控件也是旧尺寸），换完字号
-        再打开一次就对了 —— 和换配色时的处理一致。
-        """
+        """Tk 的缩放设置仅对新控件生效。重建主窗口后，已打开的对话框需重新打开。"""
         from .. import gui
 
         value = theme.set_font_scale(scale)
@@ -203,17 +174,17 @@ class WindowView:
         try:
             keep_log = self.log_text.get("1.0", "end-1c")
             keep_tags = self._log_color_ranges()
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
+        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
             pass
         try:
             keep_urls = self.urls_text.get("1.0", "end-1c")
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
+        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
             pass
 
         # 字体别名（模块级）→ ttk 样式 → 重建控件，顺序与启动时一致。
         gui.refresh_fonts(self.root)
         self.style = gui.apply_theme(self.root, theme.palette(self._theme_name))
-        # 窗口下限跟着字号走：字大了窗口却卡在旧下限，内容会被挤成滚动条。
+        # 最小窗口尺寸随字号调整。
         self.root.minsize(*self._scaled_window_size(940, 680))
 
         for widget in self._widget_roots:
@@ -230,7 +201,7 @@ class WindowView:
         return True
 
     def sync_font_selector(self) -> None:
-        """把字号下拉框的显示值对齐当前比例（切换后要回写，否则显示不同步）。"""
+        """同步字号下拉框的显示名称。"""
         var = getattr(self, "_font_scale_var", None)
         label = theme.font_scale_label()
         if var is not None and var.get() != label:
@@ -245,9 +216,8 @@ class WindowView:
             return
         if self.is_busy():
             messagebox.showinfo(
-                "正在忙",
-                "导出或监控正在跑，等它结束再换字号吧。\n"
-                "（中途换字号会重建界面，进度和日志容易错位。）",
+                "任务进行中",
+                "请在导出或监控结束后更改字号。",
             )
             self.sync_font_selector()
             return
@@ -258,8 +228,6 @@ class WindowView:
         from .. import gui
 
         header = ttk.Frame(parent)
-        # 顶栏与下方两栏之间留 8px，与两栏之间、卡片之间的间距同一档。
-        # 别再加大：1028x728（1366x768 屏幕把窗口夹小后的尺寸）下左栏只剩几像素余量。
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, theme.gap(2)))
         header.columnconfigure(0, weight=1)
 
@@ -289,8 +257,7 @@ class WindowView:
             side="left", fill="y", padx=(theme.gap(2.5), theme.gap(1)), pady=theme.gap(1)
         )
 
-        # 配色开关：立即生效（重建界面），不忙的时候才允许切。
-        # 显示中文名，``_theme_var`` 里仍是 light / dark（切换逻辑与配置都认它）。
+        # 下拉框显示中文名称，配置仍使用 light 和 dark。
         ttk.Label(appearance, text="配色", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(1.5), theme.gap(1))
         )
@@ -307,8 +274,6 @@ class WindowView:
         theme_box.pack(side="left")
         theme_box.bind("<<ComboboxSelected>>", self._on_theme_label_selected)
 
-        # 字号开关：和配色一样是"改了立刻重建界面"，忙的时候不让切。
-        # 档位存在 theme.FONT_SCALE_CHOICES —— 那里是界面字号的唯一真源。
         ttk.Label(appearance, text="字号", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(2), theme.gap(1))
         )
@@ -323,8 +288,6 @@ class WindowView:
         )
         font_box.pack(side="left")
         font_box.bind("<<ComboboxSelected>>", self._on_font_scale_selected)
-        # 存一份：重建界面后用例（tests/test_gui_entry.py）要核对档位表本身，
-        # 而不只是核对那个 StringVar 的当前值。
         self._font_scale_box = font_box
         # 滚过顶栏时不要意外触发全窗重绘。
         for box in (theme_box, font_box):
@@ -333,7 +296,6 @@ class WindowView:
 
         status_row = ttk.Frame(header)
         status_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(theme.gap(0.5), 0))
-        # 登录状态在弹窗里改，这里不重复造按钮，只留提示
         ttk.Label(
             status_row,
             text="公开串可直接导出，受限版块请先登录。",

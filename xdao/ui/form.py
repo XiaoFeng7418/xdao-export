@@ -43,11 +43,7 @@ class ExportForm:
     """输入与格式选择、筛选条件和滚动布局。"""
 
     def _build_settings_column(self, parent: ttk.Frame) -> None:
-        """左栏：输入串 → 抓取选项 → 导出目录 → 开始按钮 → 进度。
-
-        窗口太矮时左栏可以滚动（小屏笔记本上 1366x768 很常见），
-        所以内容放在 :meth:`_scroll_area` 里，而不是直接挂在 ``parent`` 上。
-        """
+        """创建左栏的滚动表单和固定操作栏。"""
         from .. import gui
 
         preferred = theme.settings_column_width()
@@ -94,7 +90,7 @@ class ExportForm:
         bind_form_text(self.urls_text, self._start_from_input)
         self._add_context_menu(self.urls_text)
 
-        # 高频选择留在首屏；指定饼干与精细范围收进可展开区域。
+        # 筛选条件默认折叠，优先显示常用选项。
         fields = ttk.Frame(input_card.body, style="Card.TFrame")
         fields.pack(fill="x", pady=(theme.gap(2.5), 0))
         fields.columnconfigure(1, weight=1)
@@ -115,7 +111,7 @@ class ExportForm:
             style="Segment.TRadiobutton",
         )
         author = ttk.Radiobutton(
-            scope_row, text="只抓 PO 发言", variable=self.scope_var, value="po",
+            scope_row, text="仅 PO 发言", variable=self.scope_var, value="po",
             style="Segment.TRadiobutton",
         )
         _pair_fields(everyone, author, spacing=0.5)
@@ -246,9 +242,7 @@ class ExportForm:
         cache_row.pack(fill="x", pady=(theme.gap(1), 0))
         cache_info = self.cache_info_var.get() if hasattr(self, "cache_info_var") else ""
         self.cache_info_var = tk.StringVar(master=self.root, value=cache_info)
-        # 按钮先 pack：右边那块位置先占住。这一行在窄窗口里放不下「整句缓存信息
-        # + 两个按钮」，要是先放标签，它会吃掉整行，把两个按钮挤到卡片外面
-        # （实际运行环境 940 宽时就是这样，「打开目录」「清空缓存」都看不见、点不到）。
+        # 优先为按钮预留空间，避免窄窗口中长路径将按钮挤出可视区域。
         cache_buttons = ttk.Frame(cache_row, style="Card.TFrame")
         cache_buttons.pack(side="right")
         ttk.Button(
@@ -260,8 +254,7 @@ class ExportForm:
             style="Card.Ghost.TButton",
             command=self.clear_cache,
         ).pack(side="right", padx=(0, theme.gap(1)))
-        # 剩下的宽度才是标签的：给它一个保守的初始换行宽度，再跟着实际宽度走，
-        # 缓存目录再长也能整个看到（换行，而不是被切掉）。
+        # 缓存信息根据剩余宽度自动换行。
         self.cache_label = ttk.Label(
             cache_row,
             textvariable=self.cache_info_var,
@@ -304,7 +297,7 @@ class ExportForm:
         self.retry_button.pack(side="left", padx=(theme.gap(1), 0))
 
     def _update_input_hint(self, event: tk.Event) -> None:
-        """与实际导出使用相同的非空行规则，避免把无效行数误称为有效串数。"""
+        """按非空行计数，串号的有效性在导出时检查。"""
         if event.widget.edit_modified():
             event.widget.edit_modified(False)
             count = len(self._collect_urls())
@@ -315,18 +308,10 @@ class ExportForm:
             self.start()
 
     def _scroll_area(self, parent: ttk.Frame) -> ttk.Frame:
-        """造一个"装不下就滚动"的纵向容器，返回可往里塞内容的内层 Frame。
+        """返回可滚动的表单容器。
 
-        用法：``inner = self._scroll_area(column)``，然后往 ``inner`` 里 grid 内容。
-
-        画布高度写死（不跟着内容走）是关键：``tk.Canvas`` 的"请求高度"会跟着
-        内嵌窗口的实际高度跑，一旦跟着内容长高，父容器就会被撑成内容那么高，
-        左边栏不再滚动、右边日志栏还会被挤成一条缝。高度固定后行为才可预期。
-
-        用 ``grid`` 不用 ``pack``：调用方（左栏）的底部按钮区也是 ``grid`` 进来的，
-        同一个容器里两种布局管理器各画各的 —— 曾经因此在最小窗口下把
-        「开始导出」压在导出目录卡片上，缓存那一行永远看不到。``row=0`` 配
-        ``column.rowconfigure(0, weight=1)`` 才能让滚动区真的让出底部按钮的高度。
+        固定画布的请求高度，避免内容撑大窗口。滚动区与底部操作栏共用 grid，
+        高度不足时仅缩小滚动区。
         """
         from .. import gui
 
@@ -358,8 +343,7 @@ class ExportForm:
             content = inner.winfo_reqheight()
             if width > 1:
                 canvas.itemconfigure(window, width=width)
-            # 不给内容锁死高度，否则折叠区展开后 Tk 不会再发 Configure。
-            # 画布只负责视口，额外空白用 scrollregion 补齐。
+            # 内容高度保持自适应，确保展开筛选区时能收到 Configure 事件。
             canvas.configure(scrollregion=(0, 0, width, max(content, height)))
             needed = height > 1 and content > height + 1
             if needed != self._scroll_needed:
@@ -389,19 +373,15 @@ class ExportForm:
         return "embed"
 
     def _log_image_mode_note(self) -> None:
-        """「存到同名目录」只有 HTML 与 Markdown 能真落盘：其它格式按内嵌处理，日志里说一句。
-
-        下拉框里四个选项对所有带图格式都露着（不按格式变来变去，好理解），
-        所以选错了不报错，只在开跑时告诉用户这一次实际是怎么处理的。
-        """
+        """旧设置中存在当前格式不支持的图片模式时，说明实际处理方式。"""
         if self.current_image_mode() == "folder" and self.current_format() not in (
             "html",
             "markdown",
         ):
-            self.log("「存到同名目录」只对 HTML 与 Markdown 生效，这次按内嵌处理。")
+            self.log("「存到同名目录」只对 HTML 与 Markdown 生效，本次将内嵌图片。")
 
     def _sync_advanced_options(self) -> None:
-        """同步精细筛选区的可见状态与可读展开提示。"""
+        """同步筛选区和按钮上的筛选摘要。"""
         panel = getattr(self, "_advanced_panel", None)
         if panel is None:
             return
@@ -423,16 +403,12 @@ class ExportForm:
         self._advanced_toggle_var.set(label)
 
     def toggle_advanced_options(self) -> None:
-        """展开或收起低频筛选项；换肤或字号重绘时保留用户当前选择。"""
+        """切换筛选区，重建窗口时保留展开状态。"""
         self._advanced_options_open = not self._advanced_options_open
         self._sync_advanced_options()
 
     def _sync_image_mode(self) -> None:
-        """图片模式对 HTML / PDF / EPUB 有意义：选它们时露出来，其它格式收起来。
-
-        「存到同名目录」只在 HTML 与 Markdown 下露出来（见 :func:`image_mode_options`）：
-        这两种格式真的能落盘同名目录，PDF 在内存里渲染、EPUB 是 zip，露出来也是白选。
-        """
+        """按导出格式更新图片选项，仅 HTML 与 Markdown 支持同名目录。"""
         from .. import gui
 
         format_key = self.current_format()
@@ -440,13 +416,13 @@ class ExportForm:
         keys, labels = gui.image_mode_options(format_key)
         current = self.current_image_mode()
         if current not in keys:
-            # 换到不认「同名目录」的格式时自动退回「内嵌图片」，别留一个选中却不生效的值。
+            # 切换格式后，原选择不可用时改为内嵌图片。
             current = "embed"
         self._image_mode_keys = keys
         self.image_mode_box.configure(values=labels, state="readonly" if enabled else "disabled")
         self.image_mode_box.current(keys.index(current))
         if not hasattr(self, "_scroll_needed"):
-            return  # 界面还没搭完（构造过程中会调用一次）
+            return  # 首次调用时控件可能尚未创建
         if enabled:
             self.image_mode_frame.grid()
         else:

@@ -1214,7 +1214,7 @@ def test_gui_export_skips_threads_after_the_cutoff(artifacts_dir, monkeypatch):
 def test_gui_export_warns_when_the_cutoff_blocks_every_thread(
     artifacts_dir, monkeypatch
 ):
-    """截止把列表挡光时：明确弹一句（含它规则），并且一个串都不去抓。"""
+    """所有串号超过上限时，提示截止串号包含在导出范围内并停止抓取。"""
     calls = _patch_gui_export(monkeypatch)
     popped = _messagebox_calls(monkeypatch)
     settings = AppSettings(_path=artifacts_dir / "config.json")
@@ -1227,7 +1227,8 @@ def test_gui_export_warns_when_the_cutoff_blocks_every_thread(
 
     assert calls == []
     assert popped and popped[0][0] == "showwarning"
-    assert "含它" in popped[0][2]
+    assert "小于或等于截止串号" in popped[0][2]
+    assert "调大或清空「截止串号」" in popped[0][2]
 
 
 class _FakeWatchApp:
@@ -2252,7 +2253,7 @@ def test_upgrade_worker_keeps_the_old_copy_when_the_selftest_fails(
     assert spy.discarded == [spy.staging], "没换成，暂存要清掉"
     ok, message, _ = messages[-1][1]
     assert ok is False
-    assert "不换" in message
+    assert "已保留当前版本" in message
 
 
 def test_upgrade_worker_does_not_swap_when_the_user_says_no(
@@ -2291,7 +2292,7 @@ def test_upgrade_worker_survives_a_dead_network(dialog_root, tmp_path, monkeypat
 def test_upgrade_worker_stops_when_the_release_has_no_package(
     dialog_root, tmp_path, monkeypatch
 ):
-    """发布里没挂 zip 就别去下，直接告诉用户手工下载。"""
+    """缺少免安装包时提示手动下载。"""
     from xdao import updater
 
     app = _UpdateApp(dialog_root)
@@ -2303,7 +2304,7 @@ def test_upgrade_worker_stops_when_the_release_has_no_package(
     assert spy.discarded == [spy.staging]
     ok, message, _ = messages[-1][1]
     assert ok is False
-    assert "手工下载" in message
+    assert "手动下载" in message
 
 
 def test_upgrade_progress_asks_once_more_before_swapping(dialog_root, monkeypatch):
@@ -2386,7 +2387,7 @@ def test_end_self_for_upgrade_quits_the_loop_and_ends_the_process(
 
     assert app.quits == [True], "先正常退出事件循环"
     assert exited == [0], "再把进程结束掉，不然帮手永远等不到"
-    assert any("让给新版本" in line for line in app.logged)
+    assert any("正在退出程序以安装新版本" in line for line in app.logged)
 
 
 @pytest.fixture
@@ -2423,7 +2424,7 @@ def test_upgrade_finish_calls_the_end_self_step_on_success(dialog_root, no_popup
     gui.App._upgrade_finish(app, True, "新版本 0.13.0 已就位。", "exit")
 
     assert app.end_self_calls == [True], "换成功了就必须走「结束自己」这一步"
-    assert app._update_button.text == "升级完成"
+    assert app._update_button.text == "准备重启"
 
 
 def test_upgrade_finish_does_not_end_the_process_when_it_failed(
@@ -2514,7 +2515,7 @@ def test_finish_after_cancel_says_what_was_kept(tmp_path, monkeypatch):
     assert app._exporting is False
     assert app._export_stop is None
     assert app.progress_bar.calls == [("stop", None), ("set_value", 2, 5)]
-    assert any("已导出的文件都还在" in line for line in app.logs)
+    assert any("已保留导出的文件" in line for line in app.logs)
 
 def test_finish_after_failures_lists_what_failed_and_where_the_rest_went(tmp_path, monkeypatch):
     """有失败项时的汇总：弹「部分失败」、日志里点名哪几个失败、文件在哪。"""
@@ -2557,13 +2558,13 @@ def test_finish_warns_about_threads_that_were_only_partly_fetched(tmp_path, monk
 
     gui.App._finish(app, 8, 8, [], 40.0, notes)
 
-    assert warnings and warnings[0][0] == "有串没抓全"
+    assert warnings and warnings[0][0] == "部分页面未能导出"
     body = warnings[0][1]
     assert "其中 7 个" in body
     assert "第 1 串只抓到一半" in body
     assert "…" in body, "只列前五条，剩下的用省略号收尾"
     assert "第 7 串只抓到一半" not in body
-    assert any("有 7 个串没能抓全" in line for line in app.logs)
+    assert any("7 个串缺页：" in line for line in app.logs)
     assert sum(1 for line in app.logs if "只抓到一半" in line) == 7, "日志里要逐条记全"
 
 
@@ -2638,7 +2639,7 @@ def test_watch_edit_dialog_rejects_a_bad_page_cap(dialog_root, artifacts_dir, mo
         edit._save()
 
         assert warnings, "填坏了要提示，不能悄悄忽略"
-        assert "页数上限认不出" in warnings[0][1]
+        assert "页数上限无效" in warnings[0][1]
         assert target.max_pages == 3, "坏值不该写进目标"
         assert app.persisted == 0
         assert edit.winfo_exists(), "窗口要留着，别把人填的其它项一起丢掉"
@@ -2957,7 +2958,7 @@ def test_login_worker_writes_the_attempt_notes_when_every_candidate_fails(
 
 
 def test_settings_dialog_saves_skip_existing(dialog_root, artifacts_dir):
-    """勾上「成品已存在就跳过」要写进配置——不然下次启动又变回关闭。"""
+    """保存「跳过已有的非空文件」选项以便下次启动时恢复。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
 
     dialog = _open_settings(dialog_root, settings)
@@ -2988,7 +2989,7 @@ def test_gui_export_passes_skip_existing_and_says_so(artifacts_dir, monkeypatch)
     gui.App.start(app, ["https://www.nmbxd1.com/t/50000001"])
 
     assert [kwargs["skip_existing"] for kwargs in recorded] == [True]
-    assert any("已存在就跳过" in line for line in app.logs)
+    assert any("已开启「跳过已有的非空文件」" in line and "同名空文件仍会重新导出" in line for line in app.logs)
 
 
 def test_gui_export_keeps_quiet_when_skip_existing_is_off(artifacts_dir, monkeypatch):
@@ -3004,7 +3005,7 @@ def test_gui_export_keeps_quiet_when_skip_existing_is_off(artifacts_dir, monkeyp
     gui.App.start(app, ["https://www.nmbxd1.com/t/50000001"])
 
     assert [kwargs["skip_existing"] for kwargs in recorded] == [False]
-    assert not any("已存在就跳过" in line for line in app.logs)
+    assert not any("已开启「跳过已有的非空文件」" in line for line in app.logs)
 
 # ------------------------------------------------------ 图片存到同名目录（v0.19.0）
 
@@ -3068,7 +3069,7 @@ def test_load_thread_list_appends_what_the_file_lists(
     text = live_app.urls_text.get("1.0", "end-1c")
     assert "7001002" in text
     assert "7001003" in text
-    assert "从清单读到 2 个串：新增 2 个，已有 0 个" in live_app.log_text.get("1.0", "end-1c")
+    assert "清单共 2 个串，新增 2 个，重复 0 个" in live_app.log_text.get("1.0", "end-1c")
 
 
 def test_load_thread_list_keeps_a_newline_before_the_new_entries(
@@ -3096,7 +3097,7 @@ def test_load_thread_list_skips_entries_that_are_already_there(
 
     body = live_app.urls_text.get("1.0", "end-1c")
     assert body.count("50000001") == 1
-    assert "新增 1 个，已有 1 个" in live_app.log_text.get("1.0", "end-1c")
+    assert "新增 1 个，重复 1 个" in live_app.log_text.get("1.0", "end-1c")
 
 
 def test_load_thread_list_says_so_when_nothing_new_is_added(
@@ -3108,7 +3109,7 @@ def test_load_thread_list_says_so_when_nothing_new_is_added(
 
     live_app.load_thread_list()
 
-    assert "都已经在输入框里了" in live_app.log_text.get("1.0", "end-1c")
+    assert "个串均已添加" in live_app.log_text.get("1.0", "end-1c")
 
 
 def test_load_thread_list_reports_a_bad_file_and_keeps_the_box(
@@ -3212,7 +3213,7 @@ def test_gui_export_merges_when_the_setting_is_on(artifacts_dir, monkeypatch):
     assert exporter.merged == [2]
     assert exporter.saved == []
     assert any("合并完成" in line for line in _drain_logs(app))
-    assert any("合并导出：这次导出的串写进同一份文件" in line for line in app.logs)
+    assert any("合并导出：所有串将保存到同一文件" in line for line in app.logs)
 
 
 @pytest.mark.parametrize("skip", [False, True])
@@ -3247,7 +3248,7 @@ def test_gui_failed_thread_keeps_old_output_and_retry_target(artifacts_dir, monk
     logs = "\n".join(payload for kind, payload in messages if kind == "log")
     assert "合并完成" not in logs
     if skip:
-        assert "跳过已有成品" in logs and "不完整" not in warnings[0][0]
+        assert "跳过已有文件" in logs and "不完整" not in warnings[0][0]
         assert not list(artifacts_dir.glob("导出报告-*.txt"))
         return
     assert "合并文件不完整" in warnings[0][0] and "B岛 No.7001002" in warnings[0][1]
@@ -3527,7 +3528,7 @@ def test_watch_dialog_check_now_triggers_one_round(dialog_root, artifacts_dir) -
         _close(dialog)
 
     assert app.checked == 1
-    assert "已触发" in text
+    assert "正在检查监控列表" in text
 
 # ---------- 监控窗口：编辑选中（v0.21.9）----------
 
@@ -3548,7 +3549,7 @@ def test_edit_selected_asks_to_pick_one_first(dialog_root, artifacts_dir, monkey
 
     assert opened == []
     assert calls and calls[0][0] == "showinfo"
-    assert "请先选中" in calls[0][2]
+    assert "请先选择要编辑的监控项" in calls[0][2]
 
 
 def test_edit_selected_opens_the_editor_for_the_chosen_row(
@@ -3751,7 +3752,7 @@ def test_refresh_cache_info_counts_threads_and_images(tmp_path, monkeypatch) -> 
     text = info.get()
     assert text.startswith("缓存：2 个串 · 2 张图片 · ")
     assert str(cache_dir) in text
-    assert "已自动改用这里" not in text
+    assert "已自动切换目录" not in text
 
 # ---------- 致命错误兜底、监控窗复用、下载页（v0.21.10）----------
 
@@ -4076,7 +4077,7 @@ def test_watch_add_from_input_refuses_with_an_empty_box(dialog_root, artifacts_d
     finally:
         _close(dialog)
 
-    assert calls == [("showwarning", "提示", "请先在主窗口的输入框里填写串网址。")]
+    assert calls == [("showwarning", "提示", "请先在主窗口输入串网址或串号。")]
     assert app.persisted == 0
 
 
@@ -4116,7 +4117,7 @@ def test_watch_add_from_input_says_when_nothing_was_added(dialog_root, artifacts
     finally:
         _close(dialog)
 
-    assert calls == [("showinfo", "提示", "没有新增（可能已存在，或网址无法识别）。")]
+    assert calls == [("showinfo", "提示", "未添加新串。输入的串已在监控列表中，或无法识别。")]
     assert app.watch_targets == []
 
 
@@ -4224,7 +4225,7 @@ def test_watch_import_of_an_empty_file_says_so(dialog_root, artifacts_dir, monke
     finally:
         _close(dialog)
 
-    assert shown and "（文件里一条都没有。）" in shown[0]
+    assert shown and "文件中没有监控项。" in shown[0]
 
 
 def test_watch_edit_refuses_the_hashes_scope_without_any_hash(dialog_root, artifacts_dir, monkeypatch):
@@ -4253,7 +4254,7 @@ def test_watch_edit_refuses_a_negative_page_cap(dialog_root, artifacts_dir, monk
         edit.pages_var.set("-3")
         edit._save()
 
-        assert ("showwarning", "提示", "页数上限不能是负数（0 表示不限）。") in calls
+        assert ("showwarning", "提示", "页数上限不能为负数（0 表示不限）。") in calls
         assert app.persisted == 0
     finally:
         _close(edit)
@@ -4383,17 +4384,18 @@ def test_refresh_cache_info_explains_a_fallback_directory(tmp_path, monkeypatch)
     app.refresh_cache_info()
 
     assert "（原目录" in info.get()
-    assert "已自动改用这里" in info.get()
+    assert "不可写，已自动切换目录" in info.get()
 
 
 def test_offer_download_offers_the_in_place_upgrade(dialog_root, monkeypatch):
-    """能原地升级时先问一句「现在下载并安装吗」，同意就走升级流程。"""
+    """支持原地升级时，确认下载后开始升级。"""
     from types import SimpleNamespace
 
     from xdao import updater
 
     monkeypatch.setattr(updater, "plan_upgrade", lambda: SimpleNamespace(possible=True, reason=""))
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    prompts = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, text: prompts.append(text) or True)
     app = _UpdateApp(dialog_root)
 
     class _Result:
@@ -4406,6 +4408,8 @@ def test_offer_download_offers_the_in_place_upgrade(dialog_root, monkeypatch):
 
     gui.App._offer_download(app, _Result())
 
+    assert "现在下载新版本（12.0 MB）吗？" in prompts[0]
+    assert "自检通过后，需再次确认安装" in prompts[0]
     assert len(app.upgrades_started) == 1
 
 
@@ -4653,7 +4657,7 @@ def test_gui_does_not_attach_new_notes_to_skipped_documents(artifacts_dir, monke
     done = next(payload for kind, payload in messages if kind == "done")
     assert done[:3] == (2, 2, []) and not done[4]
     assert not list(out.glob("导出报告-*.txt"))
-    assert any("跳过已有成品" in str(msg) for kind, msg in messages if kind == "log")
+    assert any("跳过已有文件" in str(msg) for kind, msg in messages if kind == "log")
 
 
 def test_gui_export_writes_no_report_when_everything_is_clean(artifacts_dir, monkeypatch):
@@ -4717,7 +4721,7 @@ def test_a_rate_limited_export_remembers_the_serial_fallback(artifacts_dir, monk
     assert settings.page_workers == 2
     # 开跑前会先存一次（里面还是 4），退回之后又存一次 —— 最后一次才是结果。
     assert persisted[-1] == 2
-    assert any("并行抓页已退回 2 路" in line for line in app.logs)
+    assert any("已将并行抓页调至 2 路" in line for line in app.logs)
 
 
 def test_gui_batch_collision_with_same_title(artifacts_dir, monkeypatch):
