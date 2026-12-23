@@ -197,9 +197,14 @@ class BrowserDialogView(tk.Toplevel):
             parts.append(self._jar_note)
         if self._http_note:
             parts.append(f"站点响应：{self._http_note}")
-        if not parts:
-            return ""
-        return "（" + "；".join(parts) + "）"
+        return "\n".join(parts)
+
+    @staticmethod
+    def _append_diagnosis(message: str, diagnosis: str) -> str:
+        """补齐检查记录中缺少的诊断，保留站点响应内的换行和标点。"""
+        parts = [diagnosis] if diagnosis.startswith("站点响应：") else diagnosis.split("\n", 1)
+        extra = [part for part in parts if part and part not in message]
+        return "\n".join([message.rstrip("\n"), *extra])
 
     def start(self) -> None:
         """启动浏览器登录。当前任务结束前忽略重复请求。"""
@@ -291,8 +296,7 @@ class BrowserDialogView(tk.Toplevel):
                 message = "浏览器窗口已关闭，登录未完成。"
             else:
                 message = str(payload)
-            diagnosis = self._diagnosis()
-            self.failure = message if message.endswith(diagnosis) else message + diagnosis
+            self.failure = self._append_diagnosis(message, self._diagnosis())
             summary = message.partition("\n")[0]
             self._set_status(summary if len(summary) <= 90 else "登录未完成，请查看详情。")
             self.tip_var.set(

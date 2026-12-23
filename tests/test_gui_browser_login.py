@@ -307,7 +307,7 @@ def no_real_live_windows_for_dialog(monkeypatch):
     monkeypatch.setattr(
         browser_login,
         "write_jar_dump",
-        lambda data, *, stamp: Path(tempfile.gettempdir()) / "xdao-读罐详单-测试占位.json",
+        lambda data, *, stamp: Path(tempfile.gettempdir()) / "xdao-登录诊断-测试占位.json",
     )
     # 模拟页面列表，保留 describe_page_targets 的格式化逻辑。
     monkeypatch.setattr(
@@ -1269,7 +1269,7 @@ def test_the_shared_jar_count_is_written_even_when_it_is_zero(
 def test_the_timeout_writes_a_readable_jar_dump(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """超时时保存带窗口号的登录诊断摘要，并在对话框中提示路径。"""
+    """超时时保存匿名登录诊断摘要，并在对话框中提示路径。"""
     monkeypatch.setattr(gui, "BROWSER_LOGIN_TIMEOUT", 0.3)
     written: list[tuple[object, str]] = []
     monkeypatch.setattr(
@@ -1283,16 +1283,16 @@ def test_the_timeout_writes_a_readable_jar_dump(
     monkeypatch.setattr(
         browser_login,
         "write_jar_dump",
-        lambda data, *, stamp: written.append((data, stamp)) or Path("C:/tmp/xdao-读罐详单-X.json"),
+        lambda data, *, stamp: written.append((data, stamp)) or Path("C:/tmp/xdao-登录诊断-测试.json"),
     )
     dialog = open_dialog()
     assert _wait_for(
         root_window,
         lambda: "登录诊断摘要已保存至" in dialog.hint_var.get() or "登录诊断摘要已保存至" in dialog.status_var.get(),
         timeout=15.0,
-    ), f"详单路径没报出来：{dialog.hint_var.get()!r} / {dialog.status_var.get()!r}"
-    assert written, "详单一次都没落盘"
-    assert written[0][1], "落盘时没带窗口号"
+    ), f"未显示诊断摘要路径：{dialog.hint_var.get()!r} / {dialog.status_var.get()!r}"
+    assert written, "超时后未保存诊断摘要"
+    assert written[0][1] == dialog._stamp, "保存接口应保留兼容参数 stamp"
     dialog._on_cancel()
 
 
@@ -1434,12 +1434,14 @@ def test_the_diagnosis_joins_what_the_program_learned() -> None:
     dialog._http_note = ""
     assert dialog._diagnosis() == ""
     dialog._jar_note = "浏览器饼干：PHPSESSID（缺少 userhash）。"
-    assert dialog._diagnosis() == "（浏览器饼干：PHPSESSID（缺少 userhash）。）"
+    assert dialog._diagnosis() == dialog._jar_note
     dialog._http_note = "服务端说：这块饼干已经过期了"
     assert dialog._diagnosis() == (
-        "（浏览器饼干：PHPSESSID（缺少 userhash）。；"
-        "站点响应：服务端说：这块饼干已经过期了）"
+        "浏览器饼干：PHPSESSID（缺少 userhash）。\n"
+        "站点响应：服务端说：这块饼干已经过期了"
     )
+    dialog._jar_note = ""
+    assert dialog._diagnosis() == "站点响应：服务端说：这块饼干已经过期了"
 
 
 def test_the_failure_reason_carries_the_diagnosis(
@@ -1477,9 +1479,9 @@ def test_the_failure_reason_carries_the_diagnosis(
     assert _wait_for(root_window, lambda: bool(dialog.failure), timeout=10.0), "没写 failure"
     failure = dialog.failure
     assert "调试连接断了" in failure, failure
-    assert "浏览器饼干" in failure, failure
+    assert failure.count("\n浏览器饼干") == 1, failure
     # 页面请求和 HTTP 请求的提示可能合并显示，分别检查标签与站点原文。
-    assert "站点响应：" in failure, failure
+    assert failure.count("\n站点响应：") == 1, failure
     assert "服务端说：这块饼干已经过期了" in failure, failure
 
 
@@ -1896,29 +1898,21 @@ def test_joined_leaf_notes_only_joins_when_both_have_something_to_say() -> None:
 
 def test_the_timeout_message_carries_the_diagnosis_too() -> None:
     """超时详情应同时保留尝试步骤、Cookie 状态和站点响应。"""
-    text = gui.BrowserLoginDialog._timeout_message(
-        [
-            "浏览器饼干：PHPSESSID（缺少 userhash）。",
-            "走 HTTP 领饼干：X 岛把请求弹回了登录页。",
-        ],
-        "（走 HTTP 领饼干：X 岛说这块饼干不认）",
-    )
-    assert "登录超时" in text
-    assert "① 浏览器饼干：PHPSESSID" in text
-    assert "② 走 HTTP 领饼干" in text
-    assert "走 HTTP 领饼干：X 岛说这块饼干不认" in text
+    timeout = gui.BrowserLoginDialog._timeout_message
+    jar = "浏览器饼干：PHPSESSID（缺少 userhash）。"
+    response = "站点未确认登录。\n请重新登录！"
+    diagnosis = f"{jar}\n站点响应：{response}"
+    text = timeout([jar, response], diagnosis)
+    assert text.startswith("登录超时")
+    assert text.partition("\n")[2] == f"检查记录：\n① {jar}\n② 站点响应：{response}"
 
     # 只有一步时省略序号，保留诊断。
-    one = gui.BrowserLoginDialog._timeout_message(
-        ["浏览器饼干：PHPSESSID（缺少 userhash）。"], "（x）"
-    )
-    assert "①" not in one
-    assert "检查结果：" in one
+    one = timeout([jar], diagnosis)
+    assert one.partition("\n")[2] == f"检查结果：{jar}\n站点响应：{response}"
 
     # 没有尝试记录时仍应保留诊断。
-    alone = gui.BrowserLoginDialog._timeout_message([], "（无法读取浏览器饼干：连接断了）")
-    assert "程序试过" not in alone
-    assert "连接断了" in alone
+    assert timeout([], diagnosis).partition("\n")[2] == diagnosis
+    assert "\n" not in timeout([], "")
 
 
 def test_http_leaf_cookie_rescues_a_tab_parked_on_the_login_form(
@@ -1994,7 +1988,10 @@ def test_http_leaf_cookie_detail_reaches_the_timeout_message(
     )
     assert marker not in dialog.status_var.get()
     status = dialog.failure
-    assert marker in status, status
+    assert status.count(marker) == 1, status
+    assert status.count("站点响应：") == 1, status
+    assert status.count("浏览器饼干：") == 1, status
+    assert "。；" not in status and "\n\n" not in status
     # 按实际尝试顺序，站点响应应排在浏览器诊断之后。
     assert status.index(marker) > status.index("userhash"), status
 
@@ -2078,6 +2075,9 @@ def test_waiting_status_says_how_long_and_which_window_counts() -> None:
     assert "窗口号" not in text
     stamped = gui._waiting_status(42, "3F7A")
     assert "窗口号 3F7A" in stamped and "42 秒" in stamped
+    assert gui._waiting_status(15, "3F7A", "Chrome") == (
+        "等待登录 · Chrome · 窗口号 3F7A · 已等待 15 秒"
+    )
     assert "核对底部的窗口号" in gui.BROWSER_INTRO
     assert "日常浏览器" in gui.BROWSER_INTRO and "自动返回" in gui.BROWSER_INTRO
     assert len(stamped) < 40
@@ -2087,13 +2087,20 @@ def test_waiting_status_says_how_long_and_which_window_counts() -> None:
 def test_long_wait_keeps_telling_the_user_how_long_and_where_to_log_in(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """等待状态原地更新，保留登录窗口号。"""
+    """切换到备用浏览器后，等待状态应保留实际浏览器名称和窗口号。"""
+    original_start = browser_login.LoginBrowser.start
+
+    def start_with_fallback(browser):
+        original_start(browser)
+        browser.info = browser_login.BrowserInfo(name="Chrome", path="chrome.exe")
+
+    monkeypatch.setattr(browser_login.LoginBrowser, "start", start_with_fallback)
     monkeypatch.setattr(gui, "BROWSER_PROGRESS_SECONDS", 0.05)
     dialog = open_dialog()
 
     assert _wait_for(root_window, lambda: "已等待" in dialog.status_var.get())
     status = dialog.status_var.get()
-    assert status.startswith("等待登录"), status
+    assert status.startswith("等待登录 · Chrome · "), status
     assert f"窗口号 {dialog._stamp}" in status
     dialog._on_cancel()
 
@@ -2326,7 +2333,7 @@ def test_the_dump_is_written_early_when_the_page_is_past_the_login(
 ):
     """离开登录页后仍未检测到登录信息时，应在超时前保存诊断摘要并显示路径。"""
     monkeypatch.setattr(gui, "BROWSER_EARLY_DUMP_SECONDS", 0.1)
-    dump_path = Path(tempfile.gettempdir()) / "xdao-读罐详单-提前落盘.json"
+    dump_path = Path(tempfile.gettempdir()) / "xdao-登录诊断-提前保存.json"
     monkeypatch.setattr(browser_login, "write_jar_dump", lambda data, *, stamp: dump_path)
     dumps: list[str | None] = []
     real_dump = gui.BrowserLoginDialog._write_jar_dump
@@ -2355,7 +2362,7 @@ def test_the_dump_is_written_early_when_the_page_is_past_the_login(
         root_window,
         lambda: "登录诊断摘要已保存至" in dialog.hint_var.get(),
         timeout=15.0,
-    ), f"没提前落详单：{where()}"
+    ), f"未提前保存诊断摘要：{where()}"
     assert str(dump_path) in dialog.hint_var.get(), where()
     # 同一轮内的后续消息可能覆盖 hint_var，运行日志也需保留摘要路径。
     assert _wait_for(
@@ -2428,8 +2435,8 @@ def test_the_stale_cookie_verdict_also_goes_into_the_run_log(
 def test_closing_the_window_before_the_timeout_still_leaves_the_jar_dump(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """超时前关闭窗口也应保存带窗口号的诊断摘要，并将路径写入运行日志。"""
-    dump_path = Path(tempfile.gettempdir()) / "xdao-读罐详单-关窗也留.json"
+    """超时前关闭窗口也应保存匿名诊断摘要，并将路径写入运行日志。"""
+    dump_path = Path(tempfile.gettempdir()) / "xdao-登录诊断-关闭窗口.json"
     monkeypatch.setattr(browser_login, "write_jar_dump", lambda data, *, stamp: dump_path)
     real_dump = gui.BrowserLoginDialog._write_jar_dump
     calls: list[tuple[str, str]] = []
@@ -2446,11 +2453,11 @@ def test_closing_the_window_before_the_timeout_still_leaves_the_jar_dump(
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     _pump(root_window, 0.5)
     dialog._on_cancel()
-    assert calls, "关窗前没落详单"
-    assert calls[-1][0], f"落盘时没有窗口号：{calls!r}"
+    assert calls, "关闭窗口前未保存诊断摘要"
+    assert calls[-1][0] == dialog._stamp, "保存接口应保留兼容参数 stamp"
     joined = "\n".join(lines)
     assert "登录诊断摘要已保存至" in joined and str(dump_path) in joined, (
-        f"日志里没说现场写到哪了：{lines!r}"
+        f"运行日志中缺少诊断摘要路径：{lines!r}"
     )
 
 
@@ -2586,7 +2593,7 @@ class _PollDialog:
         dialog._set_browser_note = lambda text: dialog.notes.__setitem__("browser", text)
         dialog._set_hint = lambda text: dialog.notes.__setitem__("hint", text)
         dialog._set_http_note = lambda text: dialog.notes.__setitem__("http", text)
-        dialog._diagnosis = lambda: "（诊断）"
+        dialog._diagnosis = lambda: "诊断内容。"
         dialog._shutdown = lambda: dialog.shut_down.append(True)
         dialog.destroy = lambda: dialog.destroyed.append(True)
         dialog.after = lambda delay, func: dialog.scheduled.append(delay)
@@ -2664,16 +2671,25 @@ def test_login_poll_says_the_browser_window_was_closed() -> None:
     dialog = _PollDialog([("browser_closed", "")]).run()
 
     assert "浏览器窗口已关闭" in dialog.status_var.get()
-    assert "浏览器窗口已关闭" in dialog.failure
-    assert dialog.failure.endswith("（诊断）")
+    assert dialog.failure == "浏览器窗口已关闭，登录未完成。\n诊断内容。"
 
 
 def test_login_poll_writes_other_errors_into_the_failure_line() -> None:
     dialog = _PollDialog([("fail", "读不到调试端口")]).run()
 
     assert dialog.status_var.get() == "读不到调试端口"
-    assert dialog.failure == "读不到调试端口（诊断）"
+    assert dialog.failure == "读不到调试端口\n诊断内容。"
     assert str(dialog.retry_button.state) == "normal"
+
+
+def test_login_poll_appends_only_missing_diagnostics() -> None:
+    dialog = _PollDialog([("error", "登录超时。\n检查结果：诊断内容。")]).run()
+    assert dialog.failure == "登录超时。\n检查结果：诊断内容。"
+    assert dialog.status_var.get() == "登录超时。"
+
+    pending = _PollDialog([("error", "登录未完成。")])
+    pending.dialog._diagnosis = lambda: ""
+    assert pending.run().failure == "登录未完成。"
 
 
 def test_login_poll_does_not_schedule_after_the_window_is_closing() -> None:

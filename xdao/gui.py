@@ -457,11 +457,14 @@ def _find_login_browser(settings: AppSettings | None = None) -> object:
     return backend.find_browser(explicit or None)
 
 
-def _waiting_status(waited: int, stamp: str = "") -> str:
-    """显示已等待的时间，只在有窗口号时提示核对。"""
+def _waiting_status(waited: int | None, stamp: str = "", browser_name: str = "") -> str:
+    """登录就绪和后续计时共用浏览器名称与窗口号。"""
     stamp = str(stamp or "").strip()
     target = f"窗口号 {stamp}" if stamp else "独立浏览器窗口"
-    return f"等待登录 · {target} · 已等待 {waited} 秒"
+    if browser_name:
+        target = f"{browser_name} · {target}"
+    elapsed = f" · 已等待 {waited} 秒" if waited is not None else ""
+    return f"等待登录 · {target}{elapsed}"
 
 
 def verify_userhash_live(client, userhash: str) -> str | None:
@@ -569,12 +572,9 @@ class BrowserLoginDialog(BrowserDialogView):
             if not self._stop.is_set():
                 self._queue.put(("error", f"打开浏览器失败，请检查浏览器设置。\n{exc}"))
             return
-        self._queue.put(
-            (
-                "ready",
-                f"等待登录 · {getattr(getattr(browser, 'info', None), 'name', info.name)} · 窗口号 {stamp}",
-            )
-        )
+        # 启动期间可能切换到备用浏览器，以最终启动的实例为准。
+        browser_name = getattr(getattr(browser, "info", None), "name", None) or info.name
+        self._queue.put(("ready", _waiting_status(None, stamp, browser_name)))
 
         started = time.monotonic()
         deadline = started + BROWSER_LOGIN_TIMEOUT
@@ -912,7 +912,7 @@ class BrowserLoginDialog(BrowserDialogView):
             now = time.monotonic()
             if now >= next_progress:
                 next_progress = now + BROWSER_PROGRESS_SECONDS
-                self._queue.put(("status", _waiting_status(int(now - started), stamp)))
+                self._queue.put(("status", _waiting_status(int(now - started), stamp, browser_name)))
             if not nudged and now - started >= BROWSER_PASTE_NUDGE_SECONDS:
                 nudged = True
                 self._queue.put(("paste_nudge", None))
@@ -978,20 +978,22 @@ class BrowserLoginDialog(BrowserDialogView):
     @staticmethod
     def _timeout_message(steps: list[str], diagnosis: str, waited: float | None = None) -> str:
         """首行显示超时状态，后续诊断仅在展开详情时显示。"""
-        if not steps:
-            tail = ""
-        elif len(steps) == 1:
-            tail = f"检查结果：{steps[0]}"
-        else:
-            numbered = " ".join(
-                f"{'①②③'[index]} {text}" for index, text in enumerate(steps)
-            )
-            tail = f"检查记录：{numbered}"
         waited_minutes = (
             BROWSER_LOGIN_TIMEOUT if waited is None else max(waited, BROWSER_LOGIN_TIMEOUT)
         ) / 60
         elapsed = f"（已等待 {waited_minutes:.0f} 分钟）" if waited_minutes >= 1 else ""
-        return f"登录超时{elapsed}。\n{tail}{diagnosis}"
+        lines = [f"登录超时{elapsed}。"]
+        # 检查记录保存站点原文，补上与诊断一致的标签，避免重复显示。
+        records = [
+            f"站点响应：{step}" if diagnosis.endswith(f"站点响应：{step}") else step
+            for step in steps
+        ]
+        if len(records) == 1:
+            lines.append(f"检查结果：{records[0]}")
+        elif records:
+            lines.append("检查记录：")
+            lines.extend(f"{number} {text}" for number, text in zip("①②③", records, strict=False))
+        return BrowserDialogView._append_diagnosis("\n".join(lines), diagnosis)
 
     @staticmethod
     def _read_userhash(backend, session) -> tuple[str | None, str]:
