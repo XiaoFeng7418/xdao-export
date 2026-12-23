@@ -114,7 +114,8 @@ class ExportController:
 
         # 串号截止在这里就切好：过滤只做一次，后面计数、进度、导出全用切过的那份，
         # 不会出现"进度显示 5 个、实际导 3 个"这种对不上的情况。
-        kept, skipped = filter_until_thread_id(urls, self.until_thread_id())
+        until_thread_id = self.until_thread_id()
+        kept, skipped = filter_until_thread_id(urls, until_thread_id)
         if not kept:
             messagebox.showwarning(
                 "没有要导出的串",
@@ -132,7 +133,6 @@ class ExportController:
         # max_pages=0 表示不限，抓取层仍会用自己那道安全阀；
         # until_thread_id 的过滤已经在上面做完了。
         max_pages = self.max_pages_limit()
-        until_thread_id = self.until_thread_id()
         # 导出目录存到实例上：_finish()（结束汇总/弹窗）跑在主线程，
         # 拿不到 start() 里的局部变量。曾经这里只写局部变量，导致
         # 一整趟导出结束后弹「NameError: name 'output_dir' is not defined」
@@ -143,6 +143,23 @@ class ExportController:
         self.persist_prefs()
         self.apply_settings_to_client()
 
+        # Tk 控件和可变设置只在主线程读取，日志与后台任务共用本次选择。
+        scope = self.scope_var.get()
+        format_key = self.current_format()
+        image_mode = self.current_image_mode()
+        include_hashes = self.parse_hashes()
+        use_cache = bool(self.use_cache_var.get())
+        cache_dir = self.settings.resolved_cache_dir(output_dir)
+        page_workers = self.settings.page_workers
+        template = self.settings.filename_template or None
+        merge_requested = bool(self.settings.merge_export)
+        skip_existing = self.settings.skip_existing
+        font_size = self.settings.export_font_size
+        browser_path = self.settings.pdf_browser or None
+        pdf_options = pdf_opts.from_settings(self.settings)
+        client = self.client
+        send = self._export_queue.put
+
         self._exporting = True
         # 当前批次导出的停止位：传给抓取层与导出器，点「取消」时举起来。
         stop_event = gui.threading.Event()
@@ -152,66 +169,57 @@ class ExportController:
         self.progress_var.set("开始导出…")
         gui.App._present_activity(self, "准备中", "正在准备抓取与导出", "accent")
         self.log(
-            f"开始导出：{len(urls)} 个串，格式 {self.current_format()}，"
-            f"缓存 {'启用' if self.use_cache_var.get() else '关闭'}。"
+            f"开始导出：{len(urls)} 个串，格式 {format_key}，"
+            f"缓存 {'启用' if use_cache else '关闭'}。"
         )
         self.log(f"导出目录：{output_dir}")
         self.log(gui._describe_export_range(max_pages, until_thread_id, skipped))
-        if self.current_format() in ("html", "pdf", "epub"):
+        if format_key in ("html", "pdf", "epub"):
             # TXT / Markdown 是纯文本，没有字号可言 —— 那种格式下不提这一行。
-            self.log(f"正文字号：{self.settings.export_font_size} CSS 像素。")
-        if self.settings.skip_existing:
+            self.log(f"正文字号：{font_size} CSS 像素。")
+        if skip_existing:
             # 开着的时候说一句：不然用户看到「成功 8 / 8」会以为全都重新导了一遍。
             self.log("已存在就跳过：同名成品非空时不重做。")
-        if self.settings.merge_export:
+        if merge_requested:
             self.log("合并导出：这次导出的串写进同一份文件。")
         self._log_image_mode_note()
-        if self.current_format() == "pdf":
+        if format_key == "pdf":
             # 只在真的改过纸张/边距/背景/页码时说一声，全默认不必占一行。
-            pdf_options = pdf_opts.from_settings(self.settings)
             if pdf_options.needs_cdp or not pdf_options.background:
                 self.log(f"PDF 设置：{pdf_options.describe()}")
 
-        def worker_body() -> None:
-            scope = self.scope_var.get()
-            format_key = self.current_format()
-            include_hashes = self.parse_hashes()
-            template = self.settings.filename_template or None
-            merge_export = bool(self.settings.merge_export)
-            use_cache = bool(self.use_cache_var.get())
-            cache_dir = self.current_cache_dir()
-            # 图片缓存跟着导出目录走，重复导出同一串时不再下载图片。
-            self.client.image_cache_dir = (cache_dir / "images") if use_cache else None
+        def queue_log(message: str) -> None:
+            send(("log", message))
 
+        def worker_body() -> None:
+            merge_export = merge_requested
             fetcher = gui.CachedThreadFetcher(
-                self.client,
+                client,
                 cache_dir=cache_dir,
-                progress=lambda msg: self._export_queue.put(("log", msg)),
+                progress=queue_log,
                 use_cache=use_cache,
                 stop=stop_event,
-                page_workers=self.settings.page_workers,
+                page_workers=page_workers,
             )
+            # 抓取器在后台探测可写目录，图片与页面使用同一个实际缓存位置。
+            actual_cache_dir = getattr(fetcher, "cache_dir", cache_dir)
+            client.image_cache_dir = actual_cache_dir / "images" if use_cache else None
             exporter = gui.create_exporter(
                 format_key,
-                self.client,
-                progress=lambda msg: self._export_queue.put(("log", msg)),
+                client,
+                progress=queue_log,
                 filename_template=template,
-                image_mode=self.current_image_mode(),
-                browser_path=self.settings.pdf_browser or None,
-                pdf_options=pdf_opts.from_settings(self.settings),
-                font_size=self.settings.export_font_size,
+                image_mode=image_mode,
+                browser_path=browser_path,
+                pdf_options=pdf_options,
+                font_size=font_size,
                 stop=stop_event,
-                skip_existing=self.settings.skip_existing,
+                skip_existing=skip_existing,
                 batch=len(urls) > 1,
             )
             if merge_export and not getattr(exporter, "supports_merge", False):
                 # 勾了合并却选了不支持的格式：说一声再按一串一份走。
-                self._export_queue.put(
-                    (
-                        "log",
-                        f"提示：{format_key} 不支持合并导出，仍按一个串一份文件保存。",
-                    )
-                )
+                queue_log(f"提示：{format_key} 不支持合并导出，仍按一个串一份文件保存。")
                 merge_export = False
             merged_threads: list[ThreadData] = []
 
@@ -235,7 +243,7 @@ class ExportController:
                 if done_before > 0:
                     spent = time.time() - started
                     eta = spent / done_before * (len(urls) - done_before)
-                self._export_queue.put(
+                send(
                     (
                         "progress",
                         (done_before, len(urls), f"[{index}/{len(urls)}] {url}", eta),
@@ -253,71 +261,59 @@ class ExportController:
                         site=getattr(result.meta, "site", "xdao"),
                         has_failed_pages=bool(getattr(result, "failed_pages", None)),
                     )
-                    self._export_queue.put(
-                        (
-                            "log",
-                            f"[{index}/{len(urls)}] No.{thread.thread_id} "
-                            f"{len(thread.posts)} 楼 · {result.reason}",
-                        )
+                    queue_log(
+                        f"[{index}/{len(urls)}] No.{thread.thread_id} "
+                        f"{len(thread.posts)} 楼 · {result.reason}"
                     )
                     missing = incomplete_note(result)
                     if missing:
-                        self._export_queue.put(("log", f"[{index}/{len(urls)}] 注意：{missing}"))
+                        queue_log(f"[{index}/{len(urls)}] 注意：{missing}")
                     elif getattr(result, "retry_note", ""):
-                        self._export_queue.put(("log", f"[{index}/{len(urls)}] {result.retry_note}"))
+                        queue_log(f"[{index}/{len(urls)}] {result.retry_note}")
                     if getattr(result, "cache_warning", ""):
                         # 缓存出问题意味着这次抓取可能没留下断点续传的成果（换个目录继续、
                         # 或者干脆没写成），必须说清楚，否则用户会以为下次能续上。
-                        self._export_queue.put(
-                            (
-                                "log",
-                                f"[{index}/{len(urls)}] 提示：{result.cache_warning}",
-                            )
-                        )
+                        queue_log(f"[{index}/{len(urls)}] 提示：{result.cache_warning}")
                     report = ReportEntry(
                         label=f"No.{thread.thread_id}", title=thread.title, posts=len(thread.posts),
                         note=missing,
                     )
                     if merge_export:
                         merged_threads.append(thread)
-                        self._export_queue.put(
-                            ("log", f"[{index}/{len(urls)}] 已收进合并文件的待写队列")
-                        )
+                        queue_log(f"[{index}/{len(urls)}] 已收进合并文件的待写队列")
                     else:
                         path = exporter.save(
                             thread, scope, Path(output_dir), include_hashes=include_hashes
                         )
                         succeeded += 1
                         if getattr(exporter, "last_skipped", False):
-                            self._export_queue.put(("log", f"[{index}/{len(urls)}] 跳过已有成品：{path.name}"))
+                            queue_log(f"[{index}/{len(urls)}] 跳过已有成品：{path.name}")
                             continue
                         report.output = path.name
                         report.missing_images = take_missing_images(exporter)
                         action = "已保存部分内容（缺页）" if missing else "完成"
-                        self._export_queue.put(("log", f"[{index}/{len(urls)}] {action}：{path.name}"))
+                        queue_log(f"[{index}/{len(urls)}] {action}：{path.name}")
                     report_entries.append(report)
                     if report.note:
                         incomplete.append(f"{thread.thread_id}：{report.note}")
                 except ExportCancelled:
                     # 取消不是失败：已经导出的文件保留，剩下的串不再处理。
                     cancelled = True
-                    self._export_queue.put(
-                        ("log", f"[{index}/{len(urls)}] 已取消，这一项没导完")
-                    )
+                    queue_log(f"[{index}/{len(urls)}] 已取消，这一项没导完")
                     break
                 except Exception as exc:
                     failed.append(url)
                     take_missing_images(exporter)
                     detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
-                    self._export_queue.put(("log", f"[{index}/{len(urls)}] 失败：{detail}"))
+                    queue_log(f"[{index}/{len(urls)}] 失败：{detail}")
 
             # 抓页时撞上限流会自动退回串行；把这个结果带回主线程记进配置，
             # 免得下次又先开两路、再被限流一次才退。线程里不碰 Tk 变量，
             # 所以这里只投消息，落盘交给 _poll_export。
             # 取不到 page_workers 的抓取替身（测试用）当作没退回。
             demoted = getattr(fetcher, "page_workers", None)
-            if isinstance(demoted, int) and demoted < self.settings.page_workers:
-                self._export_queue.put(("workers_demoted", demoted))
+            if isinstance(demoted, int) and demoted < page_workers:
+                send(("workers_demoted", demoted))
 
             if merge_export and merged_threads:
                 try:
@@ -331,21 +327,21 @@ class ExportController:
                     )
                 except ExportCancelled:
                     cancelled = True
-                    self._export_queue.put(("log", "已取消：合并文件没有生成"))
+                    queue_log("已取消：合并文件没有生成")
                 except Exception as exc:
                     # 单一成品未生成，按原顺序重试全部输入，不能把网址换成数字串号。
                     failed = list(urls)
                     detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
-                    self._export_queue.put(("log", f"合并失败：{detail}"))
+                    queue_log(f"合并失败：{detail}")
                 else:
                     succeeded = len(merged_threads)
                     finish_merged_report(report_entries, exporter, merged_path)
                     if getattr(exporter, "last_skipped", False):
                         incomplete.clear()
-                        self._export_queue.put(("log", f"跳过已有成品：{merged_path.name}"))
+                        queue_log(f"跳过已有成品：{merged_path.name}")
                     else:
                         action = "合并文件有缺页" if incomplete else "合并完成"
-                        self._export_queue.put(("log", f"{action}：{merged_path.name}"))
+                        queue_log(f"{action}：{merged_path.name}")
                 if not succeeded:
                     report_entries.clear()
                     incomplete.clear()
@@ -355,13 +351,11 @@ class ExportController:
                 report_path = write_report(Path(output_dir), report_entries)
             except OSError as exc:
                 report_path = None
-                self._export_queue.put(("log", f"缺页/缺图清单没能写入：{exc}"))
+                queue_log(f"缺页/缺图清单没能写入：{exc}")
             if report_path is not None:
-                self._export_queue.put(
-                    ("log", f"缺页/缺图的清单已写入：{report_path.name}")
-                )
+                queue_log(f"缺页/缺图的清单已写入：{report_path.name}")
 
-            self._export_queue.put(
+            send(
                 ("done", (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled))
             )
 
@@ -371,12 +365,8 @@ class ExportController:
             try:
                 worker_body()
             except Exception as exc:  # noqa: BLE001 —— 兜住线程里的一切
-                self._export_queue.put(
-                    ("log", f"导出没能开始/继续：{type(exc).__name__}: {exc}")
-                )
-                self._export_queue.put(
-                    ("done", (0, len(urls), list(urls), 0.0, [], False))
-                )
+                queue_log(f"导出没能开始/继续：{type(exc).__name__}: {exc}")
+                send(("done", (0, len(urls), list(urls), 0.0, [], False)))
 
         gui.threading.Thread(target=worker, daemon=True).start()
         self.root.after(50, self._poll_export)
