@@ -245,7 +245,7 @@ def build_window(width: int, height: int, *, demo: str | None = None):
             "导出完成 · 已保存 3 个串",
         ):
             app.log(message)
-        app._present_activity("已完成", "可打开导出目录查看成品。", "ok", 3, 3)
+        app._present_activity("已完成", "可在导出目录查看文件。", "ok", 3, 3)
         app.progress_bar.set_value(3, 3)
     else:
         gui.App(root)

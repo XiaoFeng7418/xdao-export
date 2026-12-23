@@ -50,7 +50,7 @@ Get-Content .\xdao-export-v0.26.0-win64.zip.sha256
 <details>
 <summary>登录方式、支持的浏览器与独立资料目录</summary>
 
-登录使用由本程序管理的独立浏览器资料目录，不读取日常浏览器的资料目录；通常新建临时窗口，也可能复用本程序已有窗口或备用资料目录并保留站点登录状态。验证码仍需自行完成。浏览器登录仅支持 Edge / Chrome / Chromium / Brave 等 Chromium 浏览器（**Firefox 不行**）。找不到兼容浏览器时，可使用粘贴 Cookie 或账号密码登录。
+登录使用由本程序管理的独立浏览器资料目录，不读取日常浏览器的资料目录；通常新建临时窗口，也可能复用本程序已有窗口或备用资料目录并保留站点登录状态。验证码仍需自行完成。浏览器登录支持 Edge、Chrome、Chromium 和 Brave，不支持 Firefox。找不到兼容浏览器时，可使用粘贴 Cookie 或账号密码登录。
 
 </details>
 

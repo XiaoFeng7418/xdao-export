@@ -787,7 +787,7 @@ def test_start_is_refused_while_watching(live_app, monkeypatch):
     live_app.start()
 
     assert calls and calls[0][0] == "showinfo"
-    assert calls[0][1] == "正在忙"
+    assert calls[0][1] == "任务进行中"
     assert "监控" in calls[0][2]
     # 一点都没开：没有停止位、没有线程、界面也没被切到「取消导出」。
     assert live_app._exporting is False
@@ -800,7 +800,7 @@ def test_watching_is_refused_while_exporting(live_app, monkeypatch):
 
     live_app.start_watching(60.0)
 
-    assert calls and calls[0][1] == "正在忙"
+    assert calls and calls[0][1] == "任务进行中"
     assert "导出" in calls[0][2]
     assert live_app._watching is False
 
@@ -811,7 +811,7 @@ def test_checking_watch_once_is_refused_while_exporting(live_app, monkeypatch):
 
     live_app.check_watch_once()
 
-    assert calls and calls[0][1] == "正在忙"
+    assert calls and calls[0][1] == "任务进行中"
 
 
 def test_watch_thread_end_clears_the_watching_flag(live_app):
@@ -950,7 +950,7 @@ class _FakeApp:
         pass
 
     def _refuse_when_busy(self, doing: str) -> bool:
-        """真 ``App`` 上这条会弹「正在忙」；假窗口永远不忙，放行。"""
+        """真 ``App`` 上这条会弹「任务进行中」；假窗口永远不忙，放行。"""
         return False
 
     def start(self, urls=None) -> None:
@@ -1255,7 +1255,7 @@ class _FakeWatchApp:
         pass
 
     def _refuse_when_busy(self, doing: str) -> bool:
-        """真 ``App`` 上这条会弹「正在忙」；假窗口永远不忙，放行。"""
+        """真 ``App`` 上这条会弹「任务进行中」；假窗口永远不忙，放行。"""
         return False
 
     def _poll_watch(self) -> None:
@@ -2796,7 +2796,7 @@ def test_login_worker_releases_the_browser_when_starting_fails(live_app, monkeyp
                 queued.append(dialog._queue.get_nowait())
             except queue.Empty:
                 break
-        assert ("error", "打开浏览器失败：端口一直没接上") in queued
+        assert ("error", "打开浏览器失败，请检查浏览器设置。\n端口一直没接上") in queued
     finally:
         try:
             if dialog.winfo_exists():

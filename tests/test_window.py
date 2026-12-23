@@ -900,7 +900,7 @@ def test_theme_switch_repaints_and_keeps_what_the_user_typed(
     assert app.switch_theme("light") is True
     app.root.update_idletasks()
     assert gui.CARD == theme.LIGHT.surface
-    assert not requests, "没在忙，不该弹「正在忙」"
+    assert not requests, "没在忙，不该弹「任务进行中」"
 
 
 def test_theme_switch_is_skipped_for_the_same_palette(app: gui.App) -> None:
@@ -2166,7 +2166,7 @@ def test_login_worker_says_what_to_use_when_the_component_is_missing(
 
     kind, text = _drain(dialog)[0]
     assert kind == "error"
-    assert "缺少「浏览器登录」组件" in text
+    assert "缺少浏览器登录组件" in text
     assert "直接粘贴饼干登录" in text
 
 
@@ -2185,7 +2185,7 @@ def test_login_worker_explains_a_browser_lookup_failure(
 
     kind, text = _drain(dialog)[0]
     assert kind == "error"
-    assert "没能找到浏览器：注册表读不出来" in text
+    assert "查找浏览器失败。\n注册表读不出来" in text
 
 
 def test_login_worker_says_what_to_do_when_no_browser_is_installed(
@@ -2199,8 +2199,8 @@ def test_login_worker_says_what_to_do_when_no_browser_is_installed(
 
     kind, text = _drain(dialog)[0]
     assert kind == "error"
-    assert "没找到 Edge 或 Chrome" in text
-    assert "Firefox 走不了这条路" in text
+    assert "未找到可用的浏览器" in text
+    assert "不支持 Firefox" in text
 
 
 def test_login_worker_does_not_open_a_browser_after_cancel(
@@ -2271,7 +2271,7 @@ def test_login_worker_releases_the_browser_and_writes_the_notes_when_start_fails
     kinds = [kind for kind, _ in items]
     assert "error" in kinds
     error = next(text for kind, text in items if kind == "error")
-    assert "打开浏览器失败：端口没起来" in error
+    assert "打开浏览器失败，请检查浏览器设置。\n端口没起来" in error
     assert "ready" not in kinds
 
 def test_login_worker_stops_the_browser_when_cancel_lands_during_startup(
@@ -2446,7 +2446,7 @@ def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypa
 
     app.open_login()
 
-    assert warned and "没存下来" in warned[0][0]
+    assert warned and "未能保存登录配置" in warned[0][0]
     assert "abcdef" not in warned[0][1]
 
 
@@ -3045,7 +3045,7 @@ def test_worker_says_so_when_the_browser_component_is_missing(monkeypatch) -> No
 
     items = _drain(dialog)
     assert items and items[0][0] == "error"
-    assert "缺少「浏览器登录」组件" in items[0][1]
+    assert "缺少浏览器登录组件" in items[0][1]
 
 
 def test_worker_reports_why_no_browser_could_be_found(monkeypatch) -> None:
@@ -3063,7 +3063,7 @@ def test_worker_reports_why_no_browser_could_be_found(monkeypatch) -> None:
 
     items = _drain(dialog)
     assert items and items[0][0] == "error"
-    assert items[0][1] == "没能找到浏览器：注册表读不出来"
+    assert items[0][1] == "查找浏览器失败。\n注册表读不出来"
 
 
 def test_worker_suggests_the_paste_route_when_no_browser_is_installed(monkeypatch) -> None:
@@ -3077,7 +3077,7 @@ def test_worker_suggests_the_paste_route_when_no_browser_is_installed(monkeypatc
 
     items = _drain(dialog)
     assert items and items[0][0] == "error"
-    assert "没找到 Edge 或 Chrome" in items[0][1]
+    assert "未找到可用的浏览器" in items[0][1]
     assert "直接粘贴饼干" in items[0][1]
 
 
@@ -3722,7 +3722,7 @@ def test_try_leaf_cookie_rejects_a_value_of_the_wrong_shape() -> None:
     value, detail, navigated = gui.BrowserLoginDialog._try_leaf_cookie(
         _Backend(), object(), navigate=True, waiting_for_login=False
     )
-    assert value is None and "形状不像" in detail and navigated is True
+    assert value is None and "userhash 格式无效" in detail and navigated is True
 
 
 def test_try_leaf_cookie_accepts_a_good_value() -> None:
@@ -3916,7 +3916,8 @@ def test_worker_notes_a_failed_login_page_navigation(monkeypatch) -> None:
 
     items = _drain(dialog)
     notes = "".join(str(item[1]) for item in items if item[0] == "note")
-    assert "没能把浏览器窗口切到登录页" in notes
+    assert "打开登录页失败" in notes
+    assert any(kind == "notice" and "登录页未能自动打开" in text for kind, text in items)
     assert "Page.navigate 失败" in notes
     kinds = [item[0] for item in items]
     assert "ready" in kinds, "导航失败不该掐掉整条登录流程"
@@ -4059,7 +4060,7 @@ def test_read_userhash_notes_a_hidden_cookie_without_where_it_was() -> None:
     value, note = gui.BrowserLoginDialog._read_userhash(backend, session)
 
     assert value == "ABCDEF"
-    assert note == "按地址读饼干漏了 userhash，是整罐读补上的。"
+    assert note == "已从站点饼干中补充读取 userhash。"
 
 
 def test_read_userhash_prefers_the_address_read() -> None:
@@ -4322,7 +4323,7 @@ def test_settings_save_failure_is_reported_once(app: gui.App, monkeypatch) -> No
     assert app.save_settings() is False
     app.save_settings()  # 第二次不再重复念同一句
     text = app.log_text.get("1.0", "end-1c")
-    assert text.count("设置没能写进") == 1
+    assert text.count("无法保存设置至") == 1
 
 
 def test_settings_save_failure_is_repeated_when_it_is_loud(app: gui.App, monkeypatch) -> None:
@@ -4330,7 +4331,7 @@ def test_settings_save_failure_is_repeated_when_it_is_loud(app: gui.App, monkeyp
     app._settings_save_warned = True
     assert app.save_settings(loud=True) is False
     text = app.log_text.get("1.0", "end-1c")
-    assert text.count("设置没能写进") == 1
+    assert text.count("无法保存设置至") == 1
 
 
 def test_upgrade_poll_does_nothing_without_a_queue(app: gui.App) -> None:
@@ -4385,13 +4386,13 @@ def test_dialog_colors_do_nothing_without_a_mapping(root_window: tk.Tk) -> None:
 
 def test_login_error_explains_a_missing_account() -> None:
     title, text = gui.describe_login_failure("账号不存在")
-    assert title == "账号有问题"
+    assert title == "账号信息有误"
     assert "请确认邮箱地址" in text
 
 
 def test_login_error_explains_an_empty_cookie_jar() -> None:
     title, text = gui.describe_login_failure("饼干列表是空的")
-    assert title == "这个账号还没有饼干"
+    assert title == "当前账号暂无饼干"
     assert "领取并应用一块饼干" in text
 
 
