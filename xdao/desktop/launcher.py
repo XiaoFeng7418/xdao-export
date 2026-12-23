@@ -73,6 +73,21 @@ def navigation_guard(html: str):
     return guard
 
 
+def _clear_runtime(root: Path, delays: tuple[float, ...]) -> bool:
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        try:
+            shutil.rmtree(root)
+            return True
+        except FileNotFoundError:
+            if not root.exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 @contextmanager
 def _runtime_storage():
     """Keep each private WebView2 session in its own temporary directory."""
@@ -80,19 +95,16 @@ def _runtime_storage():
     try:
         yield root / "runtime"
     finally:
-        # WebView2 can hold a cache file briefly after the window has closed.
-        # Retry only this session; never hide a renderer exception on cleanup.
-        for delay in (0, 0.05, 0.15, 0.35, 0.65, 0.8):
-            if delay:
-                time.sleep(delay)
+        # WebView2 can keep a metrics file open for several seconds. Let the
+        # classic window start while we finish cleaning only this session.
+        if not _clear_runtime(root, (0, 0.05, 0.15, 0.35)):
             try:
-                shutil.rmtree(root)
-                break
-            except FileNotFoundError:
-                if not root.exists():
-                    break
-            except OSError:
-                continue
+                threading.Thread(
+                    target=_clear_runtime, args=(root, (0.65, 0.8, 1.25, 1.75)), daemon=False,
+                ).start()
+            except RuntimeError:
+                # An interpreter already shutting down may reject new threads.
+                _clear_runtime(root, (0,))
 
 
 def _open(webview, probe: str) -> bool:

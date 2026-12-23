@@ -187,7 +187,7 @@ def test_only_the_initial_packaged_navigation_is_accepted():
 def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks):
     import shutil
 
-    calls, waits = [], []
+    calls, waits, pending = [], [], []
     original = shutil.rmtree
     neighbor = artifacts_dir / 'other'
     neighbor.mkdir()
@@ -198,10 +198,15 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks)
             raise PermissionError('busy')
         original(path)
 
+    def defer(*, target, args, daemon):
+        assert not daemon
+        return SimpleNamespace(start=lambda: pending.append((target, args)))
+
     with monkeypatch.context() as patch:
         patch.setattr(launcher.tempfile, 'tempdir', str(artifacts_dir))
         patch.setattr(launcher.shutil, 'rmtree', remove)
         patch.setattr(launcher.time, 'sleep', waits.append)
+        patch.setattr(launcher.threading, 'Thread', defer)
         with pytest.raises(RuntimeError, match='renderer failed'):
             with launcher._runtime_storage() as runtime:
                 assert runtime.parent.parent == artifacts_dir
@@ -209,11 +214,32 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks)
                 (runtime / 'cache').write_bytes(b'example')
                 raise RuntimeError('renderer failed')
     assert neighbor.is_dir() and set(calls) == {runtime.parent}
-    assert len(calls) == len(waits) + 1 <= 6 and sum(waits) <= 2
+    assert len(calls) == len(waits) + 1 <= 4 and sum(waits) < 0.6
     if locks < 100:
-        assert not runtime.parent.exists() and len(waits) == locks
+        assert not pending and not runtime.parent.exists() and len(waits) == locks
     else:
         assert 1 < len(calls) and runtime.exists()
+        (target, args), = pending
+        # WebView2 released the handle only after the handoff to Tk.
+        locks = 6
+        with monkeypatch.context() as patch:
+            patch.setattr(launcher.shutil, 'rmtree', remove)
+            patch.setattr(launcher.time, 'sleep', waits.append)
+            target(*args)
+        assert len(calls) == 7 and 2 < sum(waits) <= 5
+        assert not runtime.parent.exists() and neighbor.is_dir()
+
+
+def test_runtime_cleanup_gives_up_on_persistent_lock(monkeypatch, artifacts_dir):
+    waits = []
+    def busy(path):
+        raise PermissionError('busy')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.shutil, 'rmtree', busy)
+        patch.setattr(launcher.time, 'sleep', waits.append)
+        assert not launcher._clear_runtime(artifacts_dir / 'locked', (0.25, 0.5))
+    assert waits == [0.25, 0.5]
 
 
 def test_runtime_cleanup_already_removed(monkeypatch):
