@@ -981,6 +981,20 @@ def userhash_across_contexts(
     return value, notes
 
 
+_LOGIN_DIAGNOSTIC_STEPS = ("按地址读", "整罐读", "页面JS", "浏览器级", "目标")
+
+
+def _diagnostic_count(read: Callable[[], list]) -> dict:
+    """只保留返回的条目数，异常也不记录原文或类型。"""
+    try:
+        rows = read()
+    except Exception:  # noqa: BLE001
+        return {"状态": "出错"}
+    if type(rows) is not list:
+        return {"状态": "出错"}
+    return {"状态": "完成", "条目数": len(rows)}
+
+
 def jar_dump(
     session: "CDPSession",
     *,
@@ -989,85 +1003,50 @@ def jar_dump(
     profile_path: str = "",
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> dict:
-    """把「这一刻程序实际读到了什么」原样抄成一份可以拿去比对的数据（v0.13.47）。
+    """返回登录诊断摘要。为兼容旧调用保留 profile_path，但不记录资料路径。
 
-    增加该处理步骤的原因是：复现时，同一扇窗、同一个端口，F12 有
-    ``userhash``、程序四条读法全无。日志里只有**名字**，对不出「域、路径、分区键、
-    哪一份罐、哪条读法」实际差在哪 —— 名字一样的两块饼干可以分属不同上下文，
-    F12 那份和程序那份都可能各自成立。这里把每条读法的**原始返回**（含域、路径、
-    ``partitionKey``、``browserContextId`` 等全部字段）都抄下来，读不出来的字段写
-    出错原因，然后由 :func:`write_jar_dump` 落盘。
-
-    v0.13.48 多抄两样（复现时的怀疑：程序读的那扇页面 ≠ 用户眼前那扇，而
-    目录名又分不出「常驻罐」还是「一次性罐」）：
-
-    * ``罐路径``（``profile_path``）：这次真正在用的资料目录**完整路径**；
-    * ``目标``：浏览器里每个目标的原始 ``targetInfos``（含 ``type`` / ``url`` /
-      ``browserContextId``）—— 「同一扇窗、两份罐、各自读得到什么」逐字段对账要靠它。
-
-    里面**有饼干值**（会话凭据），只写在临时目录、只在等超时那一刻写一次，
-    内容仅用于诊断；函数本身只组装数据，不落盘。
+    浏览器级按返回的列表份数计，目标按页面数计。页面 JS 只记录步骤状态。
     """
-    dump: dict[str, object] = {
-        "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "页面地址": [],
-        "按地址读": None,
-        "整罐读": None,
-        "页面JS": None,
-        "浏览器级": [],
-        "罐路径": str(profile_path or ""),
-        "目标": [],
-    }
+    dump = {key: {"状态": "未执行"} for key in _LOGIN_DIAGNOSTIC_STEPS}
     urls = list(page_urls or [])
+    if urls:
+        dump["按地址读"] = _diagnostic_count(lambda: session.read_cookies(urls))
+    dump["整罐读"] = _diagnostic_count(session.read_all_cookies)
     try:
-        dump["按地址读"] = session.read_cookies(urls) if urls else None
-    except Exception as exc:  # noqa: BLE001 —— 这条读挂了要写下来，不能吞
-        dump["按地址读"] = f"出错（{type(exc).__name__}）：{exc}"
-    try:
-        dump["整罐读"] = session.read_all_cookies()
-    except Exception as exc:  # noqa: BLE001
-        dump["整罐读"] = f"出错（{type(exc).__name__}）：{exc}"
-    try:
-        dump["页面JS"] = session.evaluate("document.cookie")
-        dump["页面地址"] = [session.evaluate("location.href")]
-    except Exception as exc:  # noqa: BLE001
-        dump["页面JS"] = f"出错（{type(exc).__name__}）：{exc}"
-    rows: list[dict] = []
-    for label, jar in browser_level_jars(browser_ws_url, timeout=timeout):
-        rows.append({"罐": label, "饼干": jar})
-    dump["浏览器级"] = rows
-    # v0.13.48：浏览器里每个目标的原始信息（含 browserContextId）—— 「页=1 却有两扇
-    # 窗」这种矛盾，只有把目标表原样抄下来才定得了案（见 browser_page_targets）。
-    targets: list[dict] = []
-    for row in browser_page_targets(browser_ws_url, timeout=timeout):
-        targets.append(
-            {
-                "地址": row.get("url", ""),
-                "上下文": row.get("context", ""),
-                "目标": row.get("targetId", ""),
-            }
+        session.evaluate("document.cookie")
+        session.evaluate("location.href")
+        dump["页面JS"] = {"状态": "完成"}
+    except Exception:  # noqa: BLE001
+        dump["页面JS"] = {"状态": "出错"}
+    if browser_ws_url:
+        dump["浏览器级"] = _diagnostic_count(
+            lambda: browser_level_jars(browser_ws_url, timeout=timeout)
         )
-    dump["目标"] = targets
+        dump["目标"] = _diagnostic_count(
+            lambda: browser_page_targets(browser_ws_url, timeout=timeout)
+        )
     return dump
 
 
 def write_jar_dump(data: dict, *, stamp: str) -> Path:
-    """把 :func:`jar_dump` 的数据写进 ``%TEMP%``，返回落盘路径（v0.13.47）。
-
-    写在临时目录里、文件名带窗口号（``xdao-读罐详单-<窗口号>.json``）：诊断完就能删，
-    也不会混进用户的文档目录。写不进去不值得误事 —— 调用方自己吞异常。
-
-    人话：这份文件**有饼干值**。它只写在本机 ``%TEMP%``、只在等超时那一刻写一次，
-    用途是让「程序读到的」和「F12 里看到的」能逐字段对上；贴给别人之前请自己掂量，
-    用户看着实在没法自己解决时再贴。
-    """
-    safe = "".join(ch for ch in str(stamp or "no-stamp") if ch.isalnum() or ch in "-_")
-    path = Path(tempfile.gettempdir()) / f"xdao-读罐详单-{safe or 'no-stamp'}.json"
-    path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2, default=str),
-        encoding="utf-8",
-    )
-    return path
+    """在临时目录新建匿名诊断文件。保留 stamp 参数以兼容旧调用，文件名使用随机串。"""
+    # 写入前按固定字段重建，防止旧格式或新增的原始字段被意外序列化。
+    summary: dict[str, dict] = {}
+    for key in _LOGIN_DIAGNOSTIC_STEPS:
+        item = data.get(key) if type(data) is dict else None
+        status = item.get("状态") if type(item) is dict else None
+        if type(status) is not str or status not in ("完成", "出错"):
+            summary[key] = {"状态": "未执行"}
+            continue
+        summary[key] = {"状态": status}
+        count = item.get("条目数")
+        if status == "完成" and key != "页面JS" and type(count) is int and 0 <= count <= 9999:
+            summary[key]["条目数"] = count
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix="xdao-登录诊断-", suffix=".json", delete=False,
+    ) as handle:
+        json.dump(summary, handle, ensure_ascii=False, indent=2)
+        return Path(handle.name)
 
 
 def _page_state(session: "CDPSession") -> dict:
@@ -1793,7 +1772,7 @@ WATCH_BANNER_ID = "__xdaoWatchBanner"
 
 
 def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
-    """给被盯的窗口钉一条「程序正在看这个窗口」的横条（v0.13.33）。
+    """在当前登录窗口底部显示登录和返回导出工具的提示。
 
     原因：登录这条路历史上一直分不清「用户在操作哪扇窗」—— 程序读的是它挂着
     的那个实例的饼干罐，用户在另一扇长得一模一样的窗口里登录、点「应用」，程序
@@ -1822,11 +1801,7 @@ def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
     worker 每一轮都注一次，绝不能越叠越厚）。全程吞异常：横幅是辅助说明，
     它出什么问题都不许把登录带崩。
     """
-    text = (
-        "串导出程序正在看这个窗口 —— 就在这里登录 X 岛；"
-        "登录成功站点会自己带上你当前的饼干；"
-        "十几秒还没拿到，就到「我的饼干」点一行『应用』。"
-    )
+    text = "X 岛串导出 · 请在此窗口登录。登录后会自动返回导出工具。"
     stamp = str(stamp or "").strip()
     if stamp:
         tail = f"【窗口号 {stamp}"

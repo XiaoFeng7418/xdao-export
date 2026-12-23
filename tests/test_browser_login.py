@@ -1838,69 +1838,115 @@ def test_jar_forensics_names_the_other_jars() -> None:
     assert len(bl.jar_forensics(session, contexts_tag=long_tag)) < 1000  # type: ignore[arg-type]
 
 
-def test_jar_dump_records_every_read_path_and_its_errors(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.fixture
+def isolated_jar_dump(monkeypatch: pytest.MonkeyPatch, artifacts_dir: Path) -> Path:
+    """诊断测试只接触虚构数据和该用例的临时目录。"""
+    monkeypatch.setattr(tempfile, "tempdir", str(artifacts_dir))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(artifacts_dir))
+    monkeypatch.setattr(bl, "browser_level_jars", lambda *a, **kw: [])
+    monkeypatch.setattr(bl, "browser_page_targets", lambda *a, **kw: [])
+    return artifacts_dir
+
+
+def test_jar_dump_only_counts_results(
+    isolated_jar_dump: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """读罐详单（v0.13.47）：四条读法的**原始返回**都抄下来，含浏览器级每一份额外的罐。
-
-    日志里只有名字，对不出「域、路径、分区键、哪一份罐」差在哪 —— 这份数据是唯一能
-    逐字段比对的东西（实际运行中：F12 有 70 字节 userhash、程序四条读法全无）。
-    """
-    ws = "ws://127.0.0.1:53051/devtools/browser/XY"
-    _JarWindow.mute = set()
-    _JarWindow.no_contexts = False
-    _JarWindow.default_jar = _site_cookies("PHPSESSID")
-    _JarWindow.contexts = ["3f2a1b77"]
-    _JarWindow.context_jars = {"3f2a1b77": _site_cookies("userhash")}
-    monkeypatch.setattr(bl, "CDPSession", _JarWindow)
-    session = _ScriptedSession(cookies=[_site_cookies("PHPSESSID")[0]], url=COOKIE_LIST_URL)
-    session.all_cookies = list(session.cookies)
-    session.document_cookie = "PHPSESSID=1; userhash=2"
-    data = bl.jar_dump(session, page_urls=[COOKIE_LIST_URL], browser_ws_url=ws)  # type: ignore[arg-type]
-    assert data["按地址读"] == [{"name": "PHPSESSID", "value": "v-PHPSESSID", "domain": ".nmbxd1.com", "path": "/"}]
-    assert data["整罐读"] == data["按地址读"]
-    assert data["页面JS"] == "PHPSESSID=1; userhash=2"
-    assert data["页面地址"] == [COOKIE_LIST_URL]
-    assert [
-        (row["罐"], [item["name"] for item in row["饼干"]]) for row in data["浏览器级"]  # type: ignore[union-attr]
-    ] == [("默认", ["PHPSESSID"]), ("上下文3f2a1b", ["userhash"])]
-
-
-def test_jar_dump_says_which_read_path_failed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """读挂了要**写下来**（不是吞掉）：详单里那一格写着出错类型，别的几路照旧有值。"""
-    ws = "ws://127.0.0.1:53051/devtools/browser/XY"
-    _JarWindow.mute = set()
-    _JarWindow.no_contexts = False
-    _JarWindow.default_jar = []
-    _JarWindow.contexts = []
-    _JarWindow.context_jars = {}
-    monkeypatch.setattr(bl, "CDPSession", _JarWindow)
-    session = _ScriptedSession(cookies=[{"name": "PHPSESSID"}], url=bl.LOGIN_URL)
-    session.read_all_error = bl.CdpError("整罐读挂了")
-    data = bl.jar_dump(session, page_urls=[bl.LOGIN_URL], browser_ws_url=ws)  # type: ignore[arg-type]
-    assert str(data["整罐读"]).startswith("出错（CdpError）：整罐读挂了")
-    assert data["按地址读"] == [{"name": "PHPSESSID"}]
-    assert data["浏览器级"] == [{"罐": "默认", "饼干": []}]
-
-
-def test_write_jar_dump_writes_a_readable_file() -> None:
-    """落盘那一步（v0.13.47）：写在临时目录、文件名带窗口号、内容是能读的 JSON。"""
-    path = bl.write_jar_dump(
-        {"时间": "2026-10-04 15:00:00", "别路": "上下文3f2a1b"}, stamp="AB2A"
+    row = {"name": "fake-name", "value": "fake-value", "domain": "sample.invalid"}
+    groups = [("fake-context", [row]), ("fake-other", [])]
+    monkeypatch.setattr(bl, "browser_level_jars", lambda *a, **kw: groups)
+    session = _ScriptedSession(cookies=[row], url="https://sample.invalid/private")
+    session.all_cookies = [row, {"name": "fake-other"}]
+    session.document_cookie = "fake-name=fake-value"
+    data = bl.jar_dump(
+        session,  # type: ignore[arg-type]
+        page_urls=[session.url],
+        browser_ws_url="ws://sample.invalid/fake-browser",
+        profile_path="C:/fake/profile",
     )
-    try:
-        assert path.parent == Path(tempfile.gettempdir())
-        assert path.name == "xdao-读罐详单-AB2A.json"
-        assert json.loads(path.read_text(encoding="utf-8"))["别路"] == "上下文3f2a1b"
-    finally:
-        path.unlink(missing_ok=True)
-    # 窗口号里有奇怪字符也不会跑出临时目录（只留字母数字和 -_）
-    odd = bl.write_jar_dump({}, stamp="../etc/passwd")
-    try:
-        assert odd.parent == Path(tempfile.gettempdir())
-        assert odd.name == "xdao-读罐详单-etcpasswd.json"
-    finally:
-        odd.unlink(missing_ok=True)
+    expected = {
+        "按地址读": {"状态": "完成", "条目数": 1},
+        "整罐读": {"状态": "完成", "条目数": 2},
+        "页面JS": {"状态": "完成"},
+        "浏览器级": {"状态": "完成", "条目数": 2},
+        "目标": {"状态": "完成", "条目数": 0},
+    }
+    assert data == expected
+    path = bl.write_jar_dump(data, stamp="fake-window")
+    assert path.parent == isolated_jar_dump
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+def test_jar_dump_says_which_read_path_failed(isolated_jar_dump: Path) -> None:
+    session = _ScriptedSession(cookies=[{"name": "fake"}], url="https://sample.invalid")
+    session.read_all_error = bl.CdpError("fake private error")
+    data = bl.jar_dump(session, page_urls=[session.url])  # type: ignore[arg-type]
+    assert data["整罐读"] == {"状态": "出错"}
+    assert data["按地址读"] == {"状态": "完成", "条目数": 1}
+    assert data["浏览器级"] == data["目标"] == {"状态": "未执行"}
+
+
+def test_jar_dump_does_not_count_characters_or_disclose_errors(
+    isolated_jar_dump: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_error(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("fake private detail")
+
+    monkeypatch.setattr(bl, "browser_level_jars", lambda *a, **kw: "fake private detail")
+    monkeypatch.setattr(bl, "browser_page_targets", raise_error)
+    data = bl.jar_dump(
+        _ScriptedSession(),  # type: ignore[arg-type]
+        browser_ws_url="ws://sample.invalid/fake-browser",
+    )
+    assert data["浏览器级"] == data["目标"] == {"状态": "出错"}
+
+
+def test_write_jar_dump_rejects_legacy_values_and_uses_unique_names(isolated_jar_dump: Path) -> None:
+    legacy = {
+        "时间": "fake-time",
+        "页面地址": ["https://sample.invalid/private"],
+        "按地址读": [{"name": "fake-name", "value": "fake-value"}],
+        "整罐读": "出错（FakeError）：private detail",
+        "页面JS": "fake-name=fake-value",
+        "浏览器级": [{"罐": "fake-context"}],
+        "罐路径": "C:/fake/profile",
+        "目标": [{"目标": "fake-id"}],
+    }
+    first = bl.write_jar_dump(legacy, stamp="../fake-window")
+    second = bl.write_jar_dump({}, stamp="../fake-window")
+    assert first != second
+    for path in (first, second):
+        assert path.parent == isolated_jar_dump
+        assert path.name.startswith("xdao-登录诊断-") and path.suffix == ".json"
+        assert "fake-window" not in path.name
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            key: {"状态": "未执行"} for key in ("按地址读", "整罐读", "页面JS", "浏览器级", "目标")
+        }
+
+
+@pytest.mark.parametrize("invalid_count", [True, -1, 2**63, 1.25, "fake count", ["fake"]])
+def test_write_jar_dump_filters_untrusted_summary_fields(
+    isolated_jar_dump: Path, invalid_count: object,
+) -> None:
+    class _Private:
+        def __str__(self) -> str:
+            raise AssertionError("诊断输出不应转换未知值")
+
+    data = {
+        "按地址读": {"状态": "完成", "条目数": invalid_count, "额外": _Private()},
+        "整罐读": {"状态": "出错", "条目数": 50, "错误": "fake private error"},
+        "页面JS": {"状态": "完成", "条目数": 1000},
+        "浏览器级": {"状态": "fake status", "条目数": 3},
+        "目标": {"状态": "完成", "条目数": 2, "目标": "fake-id"},
+        "未知": _Private(),
+    }
+    path = bl.write_jar_dump(data, stamp="fake-window")
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "按地址读": {"状态": "完成"},
+        "整罐读": {"状态": "出错"},
+        "页面JS": {"状态": "完成"},
+        "浏览器级": {"状态": "未执行"},
+        "目标": {"状态": "完成", "条目数": 2},
+    }
 
 
 class _ContextSession:
@@ -2079,48 +2125,20 @@ def test_jar_forensics_names_the_windows_and_the_jar_path() -> None:
     assert len(bl.jar_forensics(session, pages_tag=long_tag)) < 1000  # type: ignore[arg-type]
 
 
-def test_jar_dump_carries_the_jar_path_and_the_window_list(
-    monkeypatch: pytest.MonkeyPatch,
+def test_jar_dump_counts_targets_without_identifiers(
+    isolated_jar_dump: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """详单里还抄两样（v0.13.48）：这次用的目录**完整路径**、以及每扇窗各自在哪份罐。"""
-    asked: list[str] = []
-    monkeypatch.setattr(
-        bl,
-        "browser_page_targets",
-        lambda ws_url, **kwargs: asked.append(ws_url)
-        or (
-            [
-                {
-                    "url": "https://www.nmbxd1.com/Member/User/Index/index.html",
-                    "context": "3f2a1b77ab",
-                    "targetId": "T1",
-                    "ws": "ws://127.0.0.1:1/devtools/page/T1",
-                }
-            ]
-            if ws_url
-            else []
-        ),
+    rows = [{"targetId": "fake-target", "url": "https://sample.invalid", "context": "fake-context"}]
+    monkeypatch.setattr(bl, "browser_page_targets", lambda *a, **kw: rows)
+    data = bl.jar_dump(
+        _ScriptedSession(),  # type: ignore[arg-type]
+        browser_ws_url="ws://sample.invalid/fake-browser",
+        profile_path="C:/fake/profile",
     )
-    session = _ScriptedSession(cookies=[], url=bl.LOGIN_URL)
-    data = bl.jar_dump(  # type: ignore[arg-type]
-        session,
-        page_urls=[bl.LOGIN_URL],
-        browser_ws_url="ws://127.0.0.1:53051/devtools/browser/XY",
-        profile_path="C:\\Temp\\xdao-export-browser-profile-9-9-0",
-    )
-    assert data["罐路径"] == "C:\\Temp\\xdao-export-browser-profile-9-9-0"
-    assert data["目标"] == [
-        {
-            "地址": "https://www.nmbxd1.com/Member/User/Index/index.html",
-            "上下文": "3f2a1b77ab",
-            "目标": "T1",
-        }
-    ]
-    assert asked == ["ws://127.0.0.1:53051/devtools/browser/XY"]
-    # 没给路径 / 没给地址：格子照旧在（空值），不因为少一样就少一个键。
-    plain = bl.jar_dump(session)  # type: ignore[arg-type]
-    assert plain["罐路径"] == "" and plain["目标"] == []
-
+    assert data["按地址读"] == {"状态": "未执行"}
+    assert data["目标"] == {"状态": "完成", "条目数": 1}
+    assert "罐路径" not in data and "页面地址" not in data
+    assert "fake" not in json.dumps(data)
 
 
 def test_program_profile_lines_only_name_our_own_dirs(tmp_path: Path) -> None:
@@ -2299,21 +2317,10 @@ def test_profile_process_pids_counts_holders_of_the_jar(
 
 
 def test_watch_banner_script_carries_the_identity_line() -> None:
-    """横幅脚本要点齐三件事：id 幂等、只在站内出现、说清「自动带上/换一块才点应用」。
-
-    v0.13.34（复现现象）：口径改成「登录成功站点就自动带上当前饼干」，『应用』只留给
-    换饼干 —— 但这两个词仍要在句里，让人知道去哪换。
-    v0.13.35（复现现象）：旧窗口上冻着的横幅会装死，所以文案补「十几秒没拿到就点
-    『应用』」这句保底，且**已存在的横幅也要刷新文案**（脚本里得有赋值那一手）。
-    v0.13.46（复现现象）：横条从页面**顶上**挪到**窗底**（顶上的那条把「我的饼干」
-    列表的复选框与『应用』按钮压住了一半），并自带一个「×」收得起。
-    """
+    """横幅提示在当前窗口登录，并保留站内显示、幂等更新和关闭操作。"""
     script = bl.build_watch_banner_script()
     assert bl.WATCH_BANNER_ID in script
-    assert "程序正在看这个窗口" in script and "『应用』" in script
-    assert "自己带上" in script, "登录成功后应自动使用当前 cookie。"
-    assert "光登录不算完" not in script and "才算数" not in script
-    assert "十几秒还没拿到" in script, "点应用这条保底路要留在句里"
+    assert 'const text = "X 岛串导出 · 请在此窗口登录。登录后会自动返回导出工具。"' in script
     assert "窗口号" not in script, "没传号不许凭空造一个"
     assert "nmbxd1" in script, "站外的页面不该出现横幅"
     assert "getElementById" in script, "重复注入时应识别已有横幅"
@@ -6754,17 +6761,11 @@ def test_jar_forensics_names_a_page_js_read_that_failed(
     assert "页面JS=出错（RuntimeError）" in line, line
 
 
-def test_jar_dump_records_a_page_js_read_that_failed() -> None:
-    """对账数据里页面 JS 那一路抛错：写成「出错」，其余几路照旧。"""
-
-    class _BadJs(_ScriptedSession):
-        def evaluate(self, expression: str, await_promise: bool = False) -> str:
-            if expression == "document.cookie":
-                raise RuntimeError("JS 挂了")
-            return super().evaluate(expression, await_promise)
-
-    dump = bl.jar_dump(_BadJs(cookies=[], url=bl.COOKIE_SITE + "/"))  # type: ignore[arg-type]
-    assert "出错（RuntimeError）" in str(dump["页面JS"]), dump["页面JS"]
+def test_jar_dump_records_a_page_js_read_that_failed(isolated_jar_dump: Path) -> None:
+    session = _ScriptedSession()
+    session.document_cookie_error = RuntimeError("fake private error")
+    dump = bl.jar_dump(session)  # type: ignore[arg-type]
+    assert dump["页面JS"] == {"状态": "出错"}
 
 
 def test_stderr_tail_note_answers_empty_when_there_is_no_log() -> None:
