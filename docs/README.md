@@ -8,7 +8,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [Windows 桌面版](desktop.md) | WebView2 工作区、阅读预览、切换经典版与双界面构建 |
+| [Windows 桌面版](desktop.md) | 界面启动偏好、工作区原生登录、经典版快捷键与双界面构建 |
 | [使用指南](USAGE.md) | 登录、格式与图片模式、CLI 参数、监控、缓存和排错 |
 | [隐私说明 · Privacy policy](PRIVACY.md) | 中英文隐私说明、Cookie 保存及联网边界 |
 | [代码签名现状](SIGNING.md) | 当前未签名状态、完整性校验和历史流程 |
@@ -19,7 +19,8 @@
 ## 版本与维护记录
 
 - [更新记录](../CHANGELOG.md) · [贡献指南](../CONTRIBUTING.md) · [安全反馈](../SECURITY.md)
-- [v0.25.11 发布说明](releases/RELEASE_NOTES_v0.25.11.md)：当前版本说明与附件名称。
+- [v0.26.0 本地候选版说明](releases/RELEASE_NOTES_v0.26.0.md)介绍长串缺页处理、经典版界面和工作区登录。
+- [v0.25.11 发布说明](releases/RELEASE_NOTES_v0.25.11.md)介绍同批重名文件保护与续跑。
 - [v0.23.0 发布说明](releases/RELEASE_NOTES_v0.23.0.md)：历史版本的界面与文件名修复记录。
 - [官方发布](https://github.com/XiaoFeng7418/xdao-export/releases)：当前免安装包；历史变更说明见[历史归档](releases/)。
 - [维护规范](../MAINTENANCE.md)：架构、界面设计系统、公开材料约定、测试与发布护栏。
