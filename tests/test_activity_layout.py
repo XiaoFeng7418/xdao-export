@@ -83,7 +83,7 @@ def test_log_filter_keeps_multiline_entries_and_saves_everything(activity, monke
     app = activity
     app.log("准备开始\n准备第二行")
     app.log("已保存：结果")
-    app.log("警告：部分缺页\n需要重试")
+    app.log("部分缺图：图片下载中断\n需要重试")
     app.log("导出失败：第一条\n详情")
     original = app.log_text.get("1.0", "end-1c")
     _filter(app, "警告与错误")

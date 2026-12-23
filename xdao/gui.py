@@ -1806,7 +1806,7 @@ def _log_tone(message: str) -> str:
     ):
         return "danger"
     if summary.startswith(("警告", "提示", "已取消", "超时")) or any(
-        word in summary for word in ("限流", "缺页", "没能抓全", "未登录")
+        word in summary for word in ("限流", "缺页", "缺图", "没能抓全", "未登录")
     ):
         return "warn"
     if summary.startswith(("已保存", "完成", "导出完成", "全部处理完毕")) or any(
