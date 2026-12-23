@@ -1609,6 +1609,56 @@ def _wait_cache_cleanup(app: gui.App) -> None:
     assert app._cache_scan is None
 
 
+def test_cache_refreshes_once_when_the_edited_output_directory_is_committed(app, artifacts_dir, monkeypatch):
+    from xdao.ui import files
+
+    _wait_cache_cleanup(app)
+    scans = []
+
+    def summarize(requested, actual):
+        scans.append(actual)
+        return str(actual)
+
+    monkeypatch.setattr(files, "_cache_summary", summarize)
+    entry = app._output_entry
+    assert entry.bind("<Return>")
+    app.output_var.set(str(artifacts_dir / "fixed"))
+    entry.event_generate("<FocusOut>")  # 设置了独立缓存目录。
+    assert app._cache_scan is None
+
+    app.settings.cache_dir = ""
+    for name in ("n", "ne", "new"):
+        app.output_var.set(str(artifacts_dir / name))
+    assert app._cache_scan is None
+    entry.event_generate("<FocusOut>")
+    entry.event_generate("<FocusOut>")
+    _wait_cache_cleanup(app)
+    assert app.cache_info_var.get() == str(artifacts_dir / "new" / ".cache")
+    entry.event_generate("<FocusOut>")
+    assert app._cache_scan is None
+    monkeypatch.setattr(app, "_closing", True)
+    app.output_var.set(str(artifacts_dir / "closed"))
+    entry.event_generate("<FocusOut>")
+    assert app._cache_scan is None
+    assert scans == [artifacts_dir / "new" / ".cache"]
+
+
+def test_old_cache_result_does_not_trigger_scans_for_half_typed_paths(app, artifacts_dir, monkeypatch):
+    _wait_cache_cleanup(app)
+    entry = app._output_entry
+    monkeypatch.setattr(entry, "focus_get", lambda: entry)
+    app.settings.cache_dir = ""
+    app.output_var.set(str(artifacts_dir / "old"))
+    app.refresh_cache_info()
+    app.output_var.set(str(artifacts_dir / "half"))
+    _wait_cache_cleanup(app)
+    assert "回车" in app.cache_info_var.get()
+    app.output_var.set(str(artifacts_dir / "finished"))
+    entry.event_generate("<FocusOut>")
+    _wait_cache_cleanup(app)
+    assert str(artifacts_dir / "finished" / ".cache") in app.cache_info_var.get()
+
+
 @pytest.mark.parametrize("flag", ["_exporting", "_watching", "_watch_stopping", "_clearing_cache"])
 def test_clear_cache_is_refused_while_busy(app, monkeypatch, flag):
     notices = []
@@ -1722,13 +1772,27 @@ def test_clear_cache_preserves_the_directory_and_logs_removed_count(
     assert "0 个串" in app.cache_info_var.get()
 
 
+@pytest.mark.parametrize("busy_image", [False, True])
 def test_clear_cache_reports_a_failure_instead_of_pretending(
-    app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, busy_image: bool
 ) -> None:
     cache_dir = tmp_path / "cache"
     app.settings.cache_dir = str(cache_dir)
     blocked = ThreadCache(cache_dir, 123)
-    blocked.save()
+    if busy_image:
+        from tests import SAMPLE_JPEG
+        from xdao.sites.base import ThreadPage
+
+        post = make_post(123, img="busy", ext=".jpg")
+        blocked.store_page(1, ThreadPage(123, "", "", 0, 1, [post]).to_payload())
+        app.client.image_cache_dir = cache_dir / "images"
+        busy_path = app.client._cache_path(app.client.image_url("busy", ".jpg"))
+        assert busy_path is not None
+        busy_path.parent.mkdir(parents=True, exist_ok=True)
+        busy_path.write_bytes(SAMPLE_JPEG)
+    else:
+        blocked.save()
+        busy_path = blocked.path
     other = ThreadCache(cache_dir, 456)
     other.save()
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
@@ -1741,7 +1805,7 @@ def test_clear_cache_reports_a_failure_instead_of_pretending(
     unlink = Path.unlink
 
     def boom(path: Path, *args, **kwargs) -> None:
-        if path == blocked.path:
+        if path == busy_path:
             raise OSError("文件被占用")
         unlink(path, *args, **kwargs)
 
@@ -1750,8 +1814,13 @@ def test_clear_cache_reports_a_failure_instead_of_pretending(
     app.clear_cache()
     _wait_cache_cleanup(app)
 
-    assert blocked.path.exists() and not other.path.exists()
-    assert shown == [("未能完成清理", "已清理 1 个缓存文件。\n文件被占用")]
+    assert busy_path.exists() and not other.path.exists()
+    assert len(shown) == 1 and shown[0][0] == "未能完成清理"
+    assert "已清理 1 个缓存文件。" in shown[0][1] and "文件被占用" in shown[0][1]
+    assert "重试" in shown[0][1]
+    if busy_image:
+        assert blocked.page_path(1).exists()
+        assert "保留关联分页" in shown[0][1] and "无法确认来源" not in shown[0][1]
 
 
 class _FakeCheck:

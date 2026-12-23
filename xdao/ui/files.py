@@ -86,6 +86,7 @@ class FileActions:
     # ---------- 缓存 ----------
 
     _used_cache_location: tuple[Path, Path] | None = None
+    _cache_info_location: tuple[Path, Path] | None = None
     _cache_scan: tuple[tuple[Path, Path], queue.SimpleQueue] | None = None
 
     def current_cache_dir(self) -> Path:
@@ -102,6 +103,13 @@ class FileActions:
         used = self._used_cache_location
         return used if used and used[0] == requested else (requested, requested)
 
+    def _on_output_edited(self, _event: tk.Event) -> None:
+        # 回车后离焦、固定缓存目录等情况都无需再次扫描。
+        if self._closing or self._clearing_cache:
+            return
+        if self._cache_info_location != self._cache_location():
+            self.refresh_cache_info()
+
     def refresh_cache_info(self) -> None:
         from .. import gui
 
@@ -114,6 +122,7 @@ class FileActions:
             return
         results = queue.SimpleQueue()
         self._cache_scan = scan = (location, results)
+        self._cache_info_location = location
         self._cache_scan_again = False
         self.cache_info_var.set(f"正在统计缓存… {location[1]}")
 
@@ -133,7 +142,13 @@ class FileActions:
                 self.root.after(80, poll)
                 return
             self._cache_scan = None
-            if self._cache_scan_again or location != self._cache_location():
+            changed = location != self._cache_location()
+            entry = getattr(self, "_output_entry", None)
+            if changed and entry is not None and entry.focus_get() is entry:
+                # 旧统计返回时若仍在输入路径，等回车或离焦后再扫完整的目录。
+                self._cache_info_location = None
+                self.cache_info_var.set("按回车或移出输入框以更新缓存统计。")
+            elif self._cache_scan_again or changed:
                 self.refresh_cache_info()
             else:
                 self.cache_info_var.set(text)
@@ -190,7 +205,12 @@ class FileActions:
             self.refresh_cache_info()
             message = f"已清理 {report.removed} 个缓存文件。"
             if report.skipped:
-                message += f"已保留 {report.skipped} 项链接或无法确认来源的文件。"
+                if report.error:
+                    message += f"另有 {report.skipped} 项已跳过。图片清理失败时会保留关联分页。"
+                else:
+                    message += f"已保留 {report.skipped} 项链接或无法确认来源的文件。"
+            if report.error:
+                message += "请检查文件占用和访问权限，再点击「清空缓存」重试。"
             self.log(f"{message}目录：{cache_dir}")
             if report.error:
                 messagebox.showerror("未能完成清理", f"{message}\n{report.error}")

@@ -233,6 +233,8 @@ class ExportForm:
         folder_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         folder_row.pack(fill="x", pady=(theme.gap(1.25), 0))
         self._output_entry = ttk.Entry(folder_row, textvariable=self.output_var, font=gui.SMALL_FONT)
+        self._output_entry.bind("<FocusOut>", self._on_output_edited)
+        self._output_entry.bind("<Return>", self._on_output_edited)
         ttk.Button(
             folder_row, text="更改…", style="Secondary.TButton", command=self.choose_folder
         ).pack(side="right", padx=(theme.gap(1), 0))
