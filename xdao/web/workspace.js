@@ -77,16 +77,41 @@ function appendLog(events) {
   while (list.children.length > 500) list.firstChild.remove();
   if (pinned) list.scrollTop = list.scrollHeight;
 }
-function lock(active) {
-  for (const id of ["start","import","preview","watch","folder","settings","account","open"]) {
+function disableControls(active) {
+  for (const id of ["start","import","preview","watch","folder","settings","account","open","login","classic","save","cacheFolder"]) {
     $("#"+id).disabled = active;
   }
+}
+function lock(active) {
+  disableControls(active);
   $("#cancel").hidden = !active;
   $("#cancel").disabled = false;
   $("progress").hidden = !active;
 }
 let prefs;
 let revision = 0;
+function showAccount() {
+  const label = prefs.temporary_login ? "本次登录" : prefs.signed_in ? "已配置登录" : "登录 X 岛";
+  $("#account").replaceChildren(icon("person"),label);
+  $("#account").title = prefs.signed_in ? "重新登录 X 岛" : "打开本机登录窗口";
+  $("#login").replaceChildren(icon("person"),prefs.signed_in ? "重新登录 X 岛" : "登录 X 岛");
+}
+async function login() {
+  if ($("#account").disabled) return;
+  disableControls(true);
+  $("#theme").disabled = true;
+  try {
+    const status = await request("login");
+    if (!status) return;
+    Object.assign(prefs,status);
+    showAccount();
+    invalidate();
+    notify(status.temporary_login ? "登录信息仅在本次工作区有效" : "登录信息已保存");
+  } finally {
+    disableControls(false);
+    $("#theme").disabled = false;
+  }
+}
 function invalidate() {
   revision++;
   if (reading) showPreview(null);
@@ -151,7 +176,7 @@ async function connect() {
   destination(initial.directory);
   listTargets(initial.targets);
   $("#version").textContent = `X岛串导出 · v${initial.version}`;
-  $("#account").replaceChildren(icon("person"),prefs.signed_in ? "已登录" : "未登录");
+  showAccount();
   $("#thread").oninput = invalidate;
   for (const name of ["scope","include_hashes","until_thread_id"]) $(`[name=${name}]`).oninput = invalidate;
   $("#preferences").onclose = () => populate("#prefs",{...prefs,appearance:mode});
@@ -173,7 +198,8 @@ async function connect() {
   });
   bind("folder",async () => destination(await request("folder")));
   bind("open",() => request("open"));
-  for (const id of ["classic","account"]) bind(id,() => request("classic"));
+  bind("classic",() => request("classic"));
+  for (const id of ["account","login"]) bind(id,login);
   bind("import",async () => {
     const text = await request("import");
     if (text) {

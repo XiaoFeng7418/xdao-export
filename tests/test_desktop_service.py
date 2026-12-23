@@ -60,6 +60,80 @@ def test_init_and_logs_only_expose_public_fields(desktop):
     assert len(events) == 1 and 'private' not in events[0][3] and len(events[0][3]) == 1024
 
 
+@pytest.mark.parametrize('remember', [False, True])
+def test_login_reuses_native_client_without_exposing_or_implicitly_saving_it(desktop, monkeypatch, remember):
+    desktop.settings.userhash = 'previous-private'
+    desktop.settings.proxy = 'local-proxy'
+    desktop.settings.save()
+    clients, calls = [], []
+
+    def login(client, settings):
+        assert settings.userhash is None and settings.proxy == 'local-proxy'
+        clients.append(client)
+        return 'current-private', remember
+
+    def preview(settings, entry, *, client):
+        calls.append(('preview', settings.userhash, client))
+        return dict(id=entry)
+
+    def run(settings, entries, directory, pinned, task):
+        calls.append((task.kind, settings.userhash, task.client))
+        task.log('current-private local-proxy')
+        task.update(workers=1)
+
+    desktop.login = login
+    monkeypatch.setattr(tasks, 'preview', preview)
+    monkeypatch.setattr(tasks, 'export', run)
+    monkeypatch.setattr(tasks, 'monitor', run)
+    status = result(desktop, 'login')
+    assert status == dict(signed_in=True, temporary_login=not remember)
+    assert not desktop.switch_to_classic and not desktop.closing
+    result(desktop, 'preferences', options={'timeout': 31}, mode='light')
+    result(desktop, 'add', text='1000', options={})
+    for action in ['preview', 'export', 'once', 'watch']:
+        result(desktop, action, text='1000', options={})
+        state = join(desktop)
+        assert not state.get('failed') and calls[-1] == (action, 'current-private', clients[0])
+        public = json.dumps([state, result(desktop, 'init')])
+        assert 'private' not in public and 'local-proxy' not in public
+    data = json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))
+    assert data['userhash'] == ('current-private' if remember else 'previous-private')
+    assert data['page_workers'] == 1 and data['timeout'] == 31
+
+
+def test_reopening_native_login_cancel_and_failure_keep_active_client(desktop, monkeypatch):
+    desktop.login = lambda *args: ('temporary-private', False)
+    status = result(desktop, 'login')
+    client = desktop._client
+    assert not desktop.settings.config_path.exists()
+
+    def fail(candidate, settings):
+        assert candidate is not client
+        raise OSError('private dialog details')
+
+    desktop.login = lambda *args: None
+    assert result(desktop, 'login') is None
+    desktop.login = fail
+    assert 'private' not in desktop.command('login', {})['error']
+    desktop.login = lambda *args: ('', True)
+    assert 'error' in desktop.command('login', {})
+    desktop.login = lambda *args: ('another-private', True)
+    monkeypatch.setattr(AppSettings, 'save', lambda settings: False)
+    assert '设置写入失败' in desktop.command('login', {})['error']
+    assert desktop._client is client and desktop._login_status() == status
+    assert not desktop.settings.config_path.exists()
+
+
+def test_login_refuses_web_input_and_shutdown(desktop):
+    assert 'error' in desktop.command('login', {})
+    calls = []
+    desktop.login = lambda *args: calls.append(True)
+    assert 'error' in desktop.command('login', {'value': 'ignored'})
+    result(desktop, 'classic')
+    assert '等待' in desktop.command('login', {})['error']
+    assert not calls
+
+
 def test_appearance_and_preferences_preserve_unknown_fields(desktop):
     desktop.settings.extra = {'existing': 41}
     desktop.settings.userhash = 'local-only'
@@ -247,7 +321,7 @@ def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
     assert started.wait(3)
     try:
         result(desktop, 'cancel')
-        for action in ('watch', 'export', 'folder', 'add', 'classic'):
+        for action in ('watch', 'export', 'folder', 'add', 'classic', 'login'):
             assert '等待' in desktop.command(action, {})['error']
     finally:
         release.set()

@@ -25,7 +25,7 @@
   <main>
     <header class="row">
       <h1>新建导出</h1>
-      <button id="account" class="quiet" data-icon="person" title="在经典界面管理登录">未登录</button>
+      <button id="account" class="quiet" data-icon="person" title="打开本机登录窗口" disabled>登录 X 岛</button>
     </header>
     <form id="export" autocomplete="off">
       <div class="scroll form-body">
@@ -134,7 +134,8 @@
             <label><input type="checkbox" name="pdf_background">打印背景</label>
           </div>
         </details>
-        <button type="button" id="classic" data-icon="external">切换到经典版 · 登录、代理、自检与更新</button>
+        <button type="button" id="login" data-icon="person">登录 X 岛</button>
+        <button type="button" id="classic" data-icon="external">切换到经典版 · 代理、自检与更新</button>
       </div>
       <footer class="row"><small id="version"></small><button class="primary" id="save">保存设置</button></footer>
     </form>

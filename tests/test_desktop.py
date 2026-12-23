@@ -83,6 +83,23 @@ def test_host_is_lazy_and_reports_unavailable_platform(monkeypatch, capsys):
     assert "XDAO_UI" in capsys.readouterr().err
 
 
+def test_failed_native_login_reenables_the_owner(monkeypatch):
+    from xdao.desktop import login
+
+    restored = []
+    owner = SimpleNamespace(Enabled=True, Invoke=lambda action: action(), Activate=lambda: restored.append(owner.Enabled))
+
+    def fail(*args):
+        assert not owner.Enabled
+        raise RuntimeError('native problem')
+
+    monkeypatch.setitem(sys.modules, 'System', SimpleNamespace(Action=lambda f: f))
+    monkeypatch.setattr(login, '_show_dialog', fail)
+    with pytest.raises(RuntimeError, match='无法打开登录窗口'):
+        login.open_login(owner, None, None, 'dark')
+    assert owner.Enabled and restored == [True]
+
+
 @pytest.mark.parametrize(("value", "expected"), [
     ("12345678", {"site": "xdao", "id": "12345678"}),
     ("https://bog.ac/t/12345678/2?q=sample", {"site": "bog", "id": "12345678"}),
@@ -108,6 +125,7 @@ def test_document_only_loads_packaged_styles_and_scripts():
         assert f"'sha256-{digest}'" in doc
     assert "default-src 'none'" in doc and "'unsafe-inline'" not in doc
     assert len(doc.encode()) < 2 * 1024 * 1024
+    assert not any(key in doc.lower() for key in ('password', 'userhash', 'cookie', 'proxy'))
 
 
 def test_preview_is_opaque_and_uses_text_nodes():

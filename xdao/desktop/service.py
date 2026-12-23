@@ -28,14 +28,15 @@ def _clean(text, private) -> str:
 class Task:
     """One task per window. Retain bounded logs and give the view incremental snapshots."""
 
-    def __init__(self, kind: str, settings: AppSettings):
+    def __init__(self, kind: str, settings: AppSettings, client=None, *, saved_login=None):
         self.kind = kind
+        self.client = client
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.events = deque(maxlen=500)
         self.sequence = 0
         self.state = dict(kind=kind, running=True, message='正在准备…', done=0, total=0)
-        self._private = (settings.userhash, settings.proxy)
+        self._private = (settings.userhash, saved_login, settings.proxy)
 
     def clean(self, text) -> str:
         return _clean(text, self._private)
@@ -55,13 +56,16 @@ class Task:
 
 
 class Service:
-    def __init__(self, settings: AppSettings, choose, open_folder=None):
+    def __init__(self, settings: AppSettings, choose, open_folder=None, *, login=None):
         # Remember the first-run default before any action creates the settings file.
         self.settings = options.set_mode(settings, options.appearance(settings))
         self.directory = Path(settings.output_dir or Path.home() / 'Documents' / 'X岛备份')
         self.pinned = False
         self.choose = choose
         self.open_folder = open_folder
+        self.login = login
+        self._client = None
+        self._temporary_login = None
         self.task: Task | None = None
         self.worker: threading.Thread | None = None
         self.lock = threading.RLock()
@@ -80,8 +84,39 @@ class Service:
                 labels.append(f'{target.label} · {target.format_key.upper()} · {scope}')
             except (watch_list.WatchListError, ValueError, TypeError):
                 labels.append('无效的监控条目，请移除或在经典版检查')
-        return dict(version=VERSION, settings=options.public_settings(self.settings),
+        public = options.public_settings(self.settings)
+        public.update(self._login_status())
+        return dict(version=VERSION, settings=public,
                     directory=str(self.directory), targets=labels)
+
+    def _login_status(self):
+        return dict(signed_in=bool(self._temporary_login or self.settings.userhash),
+                    temporary_login=bool(self._temporary_login))
+
+    def _open_login(self, data):
+        if data or not self.login:
+            raise ValueError('登录操作不可用。')
+        # A cancelled dialog must not mutate the active client. Never expose native
+        # exceptions to the bridge, even when they include a value we haven't seen.
+        try:
+            candidate = replace(self.settings, userhash=None)
+            client = tasks.make_client(candidate)
+            result = self.login(client, candidate)
+            if not result:
+                return None
+            value, remember = result
+            if not isinstance(value, str) or not value.strip() or not isinstance(remember, bool):
+                raise ValueError
+        except Exception:
+            raise ValueError('无法完成登录，请重试或检查本机窗口环境。') from None
+        if remember:
+            try:
+                self._save(replace(self.settings, userhash=value))
+            except Exception:
+                raise ValueError('设置写入失败。请检查配置目录权限，或取消勾选「记住登录状态」后重试。') from None
+        self._temporary_login = None if remember else value
+        self._client = client
+        return self._login_status()
 
     def _save(self, settings):
         if not settings.save():
@@ -133,11 +168,15 @@ class Service:
             if not targets:
                 raise ValueError('请先添加要监控的串。')
             settings = options.validated(settings, data.get('options'), options.WATCH)
-        task = Task(kind, settings)
+        # Keep temporary credentials out of every settings save, including future
+        # preference changes, task defaults and automatic worker-count adjustments.
+        active = replace(settings, userhash=self._temporary_login) if self._temporary_login else settings
+        task = Task(kind, active, self._client, saved_login=settings.userhash)
         if kind != 'preview':
             if not settings.save():
                 task.log('偏好未能保存，本次仍使用所选设置。', 'warn')
             self.settings = settings
+        settings = active
         directory, pinned = self.directory, self.pinned
 
         def run():
@@ -145,7 +184,10 @@ class Service:
                 if kind == 'preview':
                     task.update(message='正在读取第一页…')
                     first = tasks.in_range(settings, entries, task)[0]
-                    result = tasks.preview(settings, first)
+                    if task.client is None:
+                        result = tasks.preview(settings, first)
+                    else:
+                        result = tasks.preview(settings, first, client=task.client)
                     cancel.check(task.stop)
                     task.update(preview=result, message='预览已就绪')
                 elif kind == 'export':
@@ -197,6 +239,8 @@ class Service:
             return None
         if self.busy or self.closing:
             raise ValueError('请等待当前任务结束。')
+        if action == 'login':
+            return self._open_login(data)
         if action in ('export', 'preview', 'watch', 'once'):
             return self._start(action, data)
         if action == 'preferences':
@@ -240,6 +284,6 @@ class Service:
             with self.lock:
                 return dict(result=self._command(action, data))
         except (ValueError, ThreadListError, watch_list.WatchListError, pdf_opts.PdfOptionsError, OSError) as exc:
-            return dict(error=_clean(exc, (self.settings.userhash, self.settings.proxy))[:512])
+            return dict(error=_clean(exc, (self._temporary_login, self.settings.userhash, self.settings.proxy))[:512])
         except Exception:
             return dict(error='桌面操作失败，请检查输入与本机环境。')

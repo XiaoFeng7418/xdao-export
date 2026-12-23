@@ -128,7 +128,14 @@ def _open(webview, probe: str) -> bool:
                                            save_filename=suggested_filename() if action == "saveWatch" else "")
         return result[0] if result else None
 
-    service = Service(settings, choose)
+    palette = settings.theme_name
+
+    def login(client, preferences):
+        from .login import open_login
+
+        return open_login(window.native, client, preferences, palette)
+
+    service = Service(settings, choose, login=login)
 
     def desktop(action, data):
         if action == "classic":
@@ -183,8 +190,10 @@ def _open(webview, probe: str) -> bool:
             window.native.Close()
 
     def set_theme(mode):
+        nonlocal palette
         if not hwnd or not isinstance(mode, str) or mode not in PALETTES:
             return False
+        palette = mode
         bg, text, border = PALETTES[mode]
         style_frame(hwnd, sys.getwindowsversion().build, is_dark=mode == "dark",
                     bg=bg, text=text, border=border)

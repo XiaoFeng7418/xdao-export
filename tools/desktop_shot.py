@@ -115,11 +115,31 @@ def inspect_window(window, out: Path) -> None:
     run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
 
 
+def exercise_login(window, attempts) -> None:
+    """Cancel, then complete a native dialog without losing the current workspace."""
+    read, run = window.evaluate_js, window.run_js
+    run('$("#preview").click()')
+    wait_for(window, '!!reading && !$("#start").disabled')
+    run('$("#account").click(); $("#account").click()')
+    wait_for(window, '!$("#account").disabled')
+    assert attempts == [True] and window.native.Enabled
+    assert read('!!reading && !prefs.signed_in && $("#thread").value === "1000"')
+    run('$("#settings").click(); $("[name=export_font_size]").value=17; $("#login").click()')
+    wait_for(window, '!$("#login").disabled && prefs.temporary_login')
+    assert attempts == [True, True] and window.native.Enabled
+    assert read('''$("#preferences").open && $("[name=export_font_size]").value === "17" &&
+        $("#thread").value === "1000" && !reading && $("#account").textContent === "本次登录"''')
+    assert not AppSettings.load().userhash
+    print("PASS: native login, cancellation, workspace and unsaved settings preserved", flush=True)
+
+
 def exercise_controls(window, output: Path, watching: threading.Event) -> None:
     run = window.run_js
-    run('$("#settings").click(); $("[name=export_font_size]").value=17; $("#save").click()')
+    run('$("#save").click()')
     wait_for(window, '!$("#preferences").open')
     assert AppSettings.load().export_font_size == 17
+    run('$("#preview").click()')
+    wait_for(window, '!!reading && !$("#start").disabled')
     run('$("[value=txt]").click(); window.dispatchEvent(new KeyboardEvent("keydown",{ctrlKey:true,key:"Enter"}))')
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
     assert len(list(output.glob("*.txt"))) == 1
@@ -132,7 +152,7 @@ def exercise_controls(window, output: Path, watching: threading.Event) -> None:
     wait_for(window, '!$("#start").disabled && $("output").textContent === "已停止监控"')
     run('$("#watch").click(); $("#targets button").click()')
     wait_for(window, '$("#loop").disabled && !$("#targets").children.length')
-    assert not AppSettings.load().watch_targets
+    assert not AppSettings.load().watch_targets and not AppSettings.load().userhash
     run('$("#monitor").close(); $("#settings").click(); $("#classic").click()')
     if not window.events.closed.wait(10):
         raise TimeoutError("切换经典界面超时")
@@ -151,8 +171,25 @@ def main() -> int:
     loaded = threading.Event()
     watching = threading.Event()
     classic = []
+    attempts = []
+    active_client = None
 
-    def preview(settings, entry):
+    def offline_dialog(dialog):
+        nonlocal active_client
+        # Runs instead of fetching the login form. Always close on the Tk thread.
+        try:
+            attempts.append(bool(dialog.winfo_viewable() and dialog.master.state() == "withdrawn"))
+            if len(attempts) == 2:
+                dialog.remember_var.set(False)
+                dialog.userhash = "offline-example"
+                active_client = dialog.client
+        except Exception as exc:
+            errors.append(AssertionError(type(exc).__name__))
+        finally:
+            dialog.destroy()
+
+    def preview(settings, entry, *, client=None):
+        assert client is active_client
         if entry == "1000":
             text = ">>No.12\n>>Po.34\n>>56\n>>No.78 is text\n<em>Post</em>"
             posts = [dict(SAMPLE["posts"][0], text=text, floor=i) for i in range(1, 31)]
@@ -195,6 +232,7 @@ def main() -> int:
             print("WebView2: document loaded", flush=True)
             try:
                 inspect_window(window, args.out)
+                exercise_login(window, attempts)
                 exercise_controls(window, output, watching)
             except Exception as exc:
                 errors.append(exc)
@@ -208,6 +246,7 @@ def main() -> int:
     original_app = gui.App
     with tempfile.TemporaryDirectory() as appdata, patch.dict(os.environ, APPDATA=appdata), \
             patch.object(webview, "create_window", create_test_window), patch.object(gui, "App", classic_app), \
+            patch.object(gui.LoginDialog, "_load_form", offline_dialog), \
             patch.object(tasks, "preview", preview), patch.object(tasks, "CachedThreadFetcher", SampleFetcher), \
             patch.object(tasks.watcher, "CachedThreadFetcher", WatchFetcher):
         output = Path(appdata) / "output"
