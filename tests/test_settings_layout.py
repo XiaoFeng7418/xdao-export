@@ -49,6 +49,35 @@ def _tab(dialog, index):
     return notebook.nametowidget(notebook.select())
 
 
+def test_settings_fields_use_the_dialog_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(tk.Toplevel, "grab_set", lambda _self: None)
+    first = make_root()
+    first.withdraw()
+    try:
+        root = make_root()
+        root.withdraw()
+        try:
+            settings = AppSettings(_path=tmp_path / "settings.json")
+            dialog = gui.SettingsDialog(root, settings)
+            dialog.withdraw()
+            option, = [
+                item for item in _widgets(dialog, ttk.Checkbutton) if item["text"] == "启动时优先打开经典版"
+            ]
+            option.invoke()
+            proxy, = [
+                item for item in _widgets(dialog, ttk.Entry) if str(item["textvariable"]) == str(dialog.proxy_var)
+            ]
+            proxy.delete(0, "end")
+            proxy.insert(0, "http://localhost:1234")
+            dialog._save()
+            assert settings.extra["prefer_classic"] is True
+            assert settings.proxy == "http://localhost:1234"
+        finally:
+            root.destroy()
+    finally:
+        first.destroy()
+
+
 def test_settings_dialog_saves_classic_preference_without_losing_other_options(dialog):
     root = dialog.master
     settings = dialog.settings

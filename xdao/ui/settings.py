@@ -145,7 +145,7 @@ class SettingsDialog(tk.Toplevel):
             side="right", padx=(0, theme.gap(2))
         )
         extra = settings.extra if isinstance(settings.extra, dict) else {}
-        self.prefer_classic_var = tk.BooleanVar(value=extra.get("prefer_classic") is True)
+        self.prefer_classic_var = tk.BooleanVar(master=self, value=extra.get("prefer_classic") is True)
         ttk.Checkbutton(
             buttons, text="启动时优先打开经典版", variable=self.prefer_classic_var,
         ).pack(side="left")
@@ -228,14 +228,14 @@ class SettingsDialog(tk.Toplevel):
 
     def _build_network(self, page: ttk.Frame) -> None:
         settings = self.settings
-        self.proxy_var = tk.StringVar(value=settings.proxy)
+        self.proxy_var = tk.StringVar(master=self, value=settings.proxy)
         self._line(page, "代理地址", self.proxy_var)
         self._hint(page, "例如 http://127.0.0.1:7890。留空时优先使用环境变量，未设置则直连。")
 
-        self.timeout_var = tk.StringVar(value=f"{settings.timeout:g}")
-        self.retries_var = tk.StringVar(value=str(settings.retries))
-        self.throttle_var = tk.StringVar(value=f"{settings.throttle:g}")
-        self.page_workers_var = tk.StringVar(value=str(settings.page_workers))
+        self.timeout_var = tk.StringVar(master=self, value=f"{settings.timeout:g}")
+        self.retries_var = tk.StringVar(master=self, value=str(settings.retries))
+        self.throttle_var = tk.StringVar(master=self, value=f"{settings.throttle:g}")
+        self.page_workers_var = tk.StringVar(master=self, value=str(settings.page_workers))
         ttk.Separator(page).pack(fill="x", pady=theme.gap(3))
         numbers = ttk.Frame(page, style="Card.TFrame")
         numbers.pack(fill="x")
@@ -259,31 +259,31 @@ class SettingsDialog(tk.Toplevel):
         )
 
     def _build_cache(self, page: ttk.Frame) -> None:
-        self.use_cache_var = tk.BooleanVar(value=self.settings.use_cache)
+        self.use_cache_var = tk.BooleanVar(master=self, value=self.settings.use_cache)
         ttk.Checkbutton(
             page, text="启用本地缓存", variable=self.use_cache_var, style="Card.TCheckbutton",
         ).pack(anchor="w")
         self._hint(page, "再次导出时复用已下载的页面和图片，中断后可以续传。")
         ttk.Separator(page).pack(fill="x", pady=(theme.gap(3), theme.gap(1)))
-        self.cache_var = tk.StringVar(value=self.settings.cache_dir)
+        self.cache_var = tk.StringVar(master=self, value=self.settings.cache_dir)
         self._line(page, "缓存目录", self.cache_var, self._choose_cache)
         self._hint(page, "留空时使用导出目录里的 .cache 文件夹。更换导出目录后，默认缓存位置也会随之改变。")
 
     def _build_export(self, page: ttk.Frame) -> None:
         settings = self.settings
-        self.template_var = tk.StringVar(value=settings.filename_template)
+        self.template_var = tk.StringVar(master=self, value=settings.filename_template)
         self._line(page, "文件名模板", self.template_var)
         self._hint(
             page, "{title} 标题、{id} 串号、{date} 日期、{po} PO 饼干、{count} 楼层数。\n"
             "例如 [{id}] {title}。留空时用标题，无标题时用首句。",
         )
-        self.browser_var = tk.StringVar(value=settings.pdf_browser)
+        self.browser_var = tk.StringVar(master=self, value=settings.pdf_browser)
         self._line(page, "PDF 浏览器", self.browser_var, self._choose_browser)
         self._hint(page, "用于导出 PDF 和浏览器登录。留空时先找默认浏览器，再找 Chrome 或 Edge。")
         font_row = ttk.Frame(page, style="Card.TFrame")
         font_row.pack(fill="x", pady=(theme.gap(2), 0))
         ttk.Label(font_row, text="正文字号", width=-11, style="CardHeading.TLabel").pack(side="left")
-        self.export_font_var = tk.StringVar(value=str(settings.export_font_size))
+        self.export_font_var = tk.StringVar(master=self, value=str(settings.export_font_size))
         ttk.Spinbox(
             font_row, from_=EXPORT_FONT_SIZE_MIN, to=EXPORT_FONT_SIZE_MAX,
             textvariable=self.export_font_var, width=4, font=theme.font(),
@@ -296,8 +296,8 @@ class SettingsDialog(tk.Toplevel):
 
         ttk.Separator(page).pack(fill="x", pady=theme.gap(2))
         ttk.Label(page, text="批量导出", style="CardHeading.TLabel").pack(anchor="w")
-        self.skip_existing_var = tk.BooleanVar(value=settings.skip_existing)
-        self.merge_export_var = tk.BooleanVar(value=settings.merge_export)
+        self.skip_existing_var = tk.BooleanVar(master=self, value=settings.skip_existing)
+        self.merge_export_var = tk.BooleanVar(master=self, value=settings.merge_export)
         for text, variable in (
             ("跳过已有的非空文件，接着上次的进度导出", self.skip_existing_var),
             ("合并为一个文件（不支持 EPUB）", self.merge_export_var),
@@ -314,14 +314,17 @@ class SettingsDialog(tk.Toplevel):
         self._orientation_keys = list(pdf_opts.ORIENTATION_LABELS)
         self._margin_keys = list(pdf_opts.MARGIN_PRESETS)
         self.pdf_paper_var = tk.StringVar(
+            master=self,
             value=_choice_text(pdf_opts.PAPER_LABELS, settings.pdf_paper, pdf_opts.PAPER_LABELS["default"])
         )
         self.pdf_orientation_var = tk.StringVar(
+            master=self,
             value=_choice_text(
                 pdf_opts.ORIENTATION_LABELS, settings.pdf_orientation, pdf_opts.ORIENTATION_LABELS["portrait"]
             )
         )
         self.pdf_margin_var = tk.StringVar(
+            master=self,
             value=_choice_text(pdf_opts.MARGIN_PRESETS, settings.pdf_margin, pdf_opts.MARGIN_PRESETS["default"])
         )
         for index, (text, variable, labels) in enumerate(
@@ -337,9 +340,9 @@ class SettingsDialog(tk.Toplevel):
                 width=1, font=theme.font(),
             ).pack(fill="x")
 
-        self.pdf_margin_mm_var = tk.StringVar(value=str(settings.pdf_margin_mm or ""))
-        self.pdf_scale_var = tk.StringVar(value=_scale_text(settings.pdf_scale))
-        self.pdf_pages_var = tk.StringVar(value=str(settings.pdf_page_ranges or ""))
+        self.pdf_margin_mm_var = tk.StringVar(master=self, value=str(settings.pdf_margin_mm or ""))
+        self.pdf_scale_var = tk.StringVar(master=self, value=_scale_text(settings.pdf_scale))
+        self.pdf_pages_var = tk.StringVar(master=self, value=str(settings.pdf_page_ranges or ""))
         for index, (text, variable) in enumerate(
             (
                 ("自定义边距（毫米）", self.pdf_margin_mm_var),
@@ -351,7 +354,7 @@ class SettingsDialog(tk.Toplevel):
             ttk.Entry(group, textvariable=variable, width=1, font=theme.font()).pack(fill="x")
         self._hint(page, "自定义边距优先于预设。页码可填 1-3,5，留空表示全部页。")
         ttk.Separator(page).pack(fill="x", pady=theme.gap(2))
-        self.pdf_background_var = tk.BooleanVar(value=bool(settings.pdf_background))
+        self.pdf_background_var = tk.BooleanVar(master=self, value=bool(settings.pdf_background))
         ttk.Checkbutton(
             page, text="打印网页底色和背景图片", variable=self.pdf_background_var, style="Card.TCheckbutton",
         ).pack(anchor="w")

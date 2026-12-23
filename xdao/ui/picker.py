@@ -40,7 +40,7 @@ class CookiePicker(tk.Toplevel):
         heading = ttk.Frame(outer)
         heading.pack(fill="x", pady=(0, theme.gap(2)))
         ttk.Label(heading, text="第一页的饼干", style="Section.TLabel").pack(side="left")
-        self._count_var = tk.StringVar()
+        self._count_var = tk.StringVar(master=self)
         ttk.Label(heading, textvariable=self._count_var, style="Badge.TLabel").pack(side="right")
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
@@ -80,7 +80,7 @@ class CookiePicker(tk.Toplevel):
             label = f"{cookie}（{count} 楼）"
             if cookie == po_hash:
                 label += "  ← PO"
-            var = tk.BooleanVar(value=cookie in existing)
+            var = tk.BooleanVar(master=self, value=cookie in existing)
             tk.Checkbutton(
                 inner,
                 text=label,

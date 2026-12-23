@@ -138,6 +138,31 @@ def test_watch_selection_actions_and_empty_hint_follow_live_list(app, monkeypatc
     assert pending not in app.root.tk.call("after", "info")
 
 
+def test_cookie_picker_uses_the_dialog_root(monkeypatch):
+    monkeypatch.setattr(tk.Toplevel, "grab_set", lambda _self: None)
+    first = make_root()
+    first.withdraw()
+    try:
+        root = make_root()
+        root.withdraw()
+        try:
+            target = tk.StringVar(root, "demo")
+            picker = gui.CookiePicker(root, {"demo": 5}, "demo", target)
+            picker.withdraw()
+            widgets = list(gui.Card._walk(picker))
+            choice, = [w for w in widgets if isinstance(w, tk.Checkbutton)]
+            badge, = [w for w in widgets if isinstance(w, ttk.Label) and str(w["style"]) == "Badge.TLabel"]
+            assert badge["text"] == "已选 1 / 1"
+            choice.invoke()
+            assert badge["text"] == "已选 0 / 1"
+            picker._apply()
+            assert target.get() == ""
+        finally:
+            root.destroy()
+    finally:
+        first.destroy()
+
+
 def test_cookie_picker_scrolls_over_choices_and_follows_keyboard_focus(app, monkeypatch):
     monkeypatch.setattr(tk.Toplevel, "grab_set", lambda _self: None)
     target = tk.StringVar(app.root, "demo1")
