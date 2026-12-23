@@ -114,6 +114,7 @@ function tab(logs) {
   $("#logTab").setAttribute("aria-pressed",String(logs));
   if (innerWidth <= 710) $("aside").scrollIntoView();
 }
+let mergePreference = false;
 function formatChanged() {
   const format = $("#export").elements.format_key.value;
   const images = $("[name=image_mode]");
@@ -121,6 +122,11 @@ function formatChanged() {
   folder.hidden = folder.disabled = !["html","markdown"].includes(format);
   if (folder.disabled && images.value === "folder") images.value = "embed";
   images.disabled = format === "txt";
+  const merge = $("[name=merge_export]");
+  if (!merge.disabled) mergePreference = merge.checked;
+  merge.disabled = format === "epub";
+  merge.checked = !merge.disabled && mergePreference;
+  $("#mergeLabel").textContent = merge.disabled ? "EPUB 逐串保存" : "合并导出";
 }
 $("#expand").onclick = () => focusReader(!document.body.classList.contains("focus"));
 $("#readTab").onclick = () => tab(false);
