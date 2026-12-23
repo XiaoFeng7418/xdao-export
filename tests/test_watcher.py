@@ -439,6 +439,33 @@ def test_failed_tail_refresh_retries_even_after_cache_count_advanced(artifacts_d
     assert target.exports == 2
 
 
+def test_watch_preserves_the_last_export_while_tail_data_lags(artifacts_dir, monkeypatch):
+    from xdao.cache import CachedThreadFetcher
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = build_three_page_api()
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    path = check_once(api, target, out, cache_dir=cache).exported
+    original = path.read_bytes()
+
+    api.pages[3]["Replies"] = [make_reply(105)]
+    verified = check_once(api, target, out, cache_dir=cache, verify_cached=True)
+    assert verified.ok and not verified.changed and verified.total_posts == 7
+    assert path.read_bytes() == original and target.exports == 1
+
+    api.pages[1]["ReplyCount"] = api.pages[3]["ReplyCount"] = 7
+    api.pages[3]["Replies"].append(make_reply(106))
+    stale = check_once(api, target, out, cache_dir=cache)
+    assert not stale.ok and "第 3 页" in stale.error
+    assert path.read_bytes() == original and target.exports == 1
+
+    api.pages[3]["Replies"].append(make_reply(107))
+    recovered = check_once(api, target, out, cache_dir=cache)
+    assert recovered.ok and recovered.new_posts == 1 and target.exports == 2
+    assert "回复 107" in path.read_text(encoding="utf-8")
+
+
 def test_first_incomplete_watch_does_not_publish_a_partial_file(artifacts_dir, monkeypatch):
     from tests.test_cache import FlakyApi
     from xdao.cache import CachedThreadFetcher

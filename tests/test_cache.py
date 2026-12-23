@@ -387,6 +387,45 @@ def test_repeated_tail_refresh_keeps_previous_snapshot_and_retries(artifacts_dir
     assert not recovered.truncated and len(recovered.posts) == replies + 1
 
 
+@pytest.mark.parametrize("old_ids", [(105,), (104, 105)])
+def test_verified_tail_subset_does_not_replace_the_full_page(artifacts_dir, old_ids):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    original = cache.page_path(3).read_bytes()
+    api.pages[3]["Replies"] = [make_reply(i) for i in old_ids]
+
+    result = fetcher.fetch(7001, verify_cached=True)
+    assert "校验失败" in result.reason and not result.changed
+    assert cache.page_path(3).read_bytes() == original
+    assert result.posts[-1].id == fetcher.fetch(7001).posts[-1].id == 106
+
+
+@pytest.mark.parametrize("old_ids", [(105,), (105, 106), (106, 105), (104, 105)])
+def test_growth_after_limited_export_requires_a_new_tail_id(artifacts_dir, old_ids):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[1]["ReplyCount"] = 7
+    fetcher.fetch(7001, max_pages=2)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    files = (cache.path, cache.page_path(1), cache.page_path(3))
+    original = [path.read_bytes() for path in files]
+    api.pages[3] = make_page(7001, 3, [make_reply(i) for i in old_ids], reply_count=7, page_count=3)
+    api.requests.clear()
+    failed = fetcher.fetch(7001)
+    assert failed.truncated and failed.failed_pages == [3]
+    assert api.requests == [(7001, 1)] + [(7001, 3)] * 3
+    assert [path.read_bytes() for path in files] == original
+
+    api.pages[3]["Replies"] = [make_reply(i) for i in (105, 106, 107)]
+    api.requests.clear()
+    recovered = fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 3)]
+    assert not recovered.truncated and recovered.new_posts == 1 and recovered.posts[-1].id == 107
+
+
 def test_main_post_edit_is_not_reported_again_from_old_middle_pages(artifacts_dir):
     api = build_three_page_api()
     fetcher = make_fetcher(api, artifacts_dir)
@@ -857,6 +896,59 @@ def long_thread_pages(total=104):
         )
         for page in range(1, total + 1)
     }
+
+
+@pytest.mark.parametrize("first_limit", [0, 100])
+def test_page_count_dropping_to_100_without_deletions_protects_the_snapshot(artifacts_dir, first_limit):
+    api = FakeApi(long_thread_pages())
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    fetcher.fetch(7001, max_pages=first_limit)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    snapshot = cache.path.read_bytes()
+    api.pages[1]["PageCount"] = 100
+    api.requests.clear()
+
+    with pytest.raises(XdaoError, match="100"):
+        fetcher.fetch(7001)
+    assert api.requests == [(7001, 1)] and cache.path.read_bytes() == snapshot
+    limited = fetcher.fetch(7001, max_pages=100)
+    assert limited.meta.pages == 100 and limited.truncated and not limited.failed_pages
+    assert ThreadCache.load(artifacts_dir, 7001).pages == (first_limit or 104)
+
+    api.pages[1]["PageCount"] = 104
+    api.requests.clear()
+    recovered = fetcher.fetch(7001)
+    assert not recovered.truncated and len(recovered.posts) == 1970
+    assert [page for _, page in api.requests] == ([1, 101, 102, 103, 104] if first_limit else [1])
+
+
+def test_new_empty_tail_can_fill_after_the_first_response(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[1].update(PageCount=4, ReplyCount=7)
+    api.pages[4] = make_page(7001, 4, [], reply_count=7, page_count=4)
+    empty = fetcher.fetch(7001)
+    assert not empty.truncated and not empty.failed_pages
+
+    api.pages[4]["Replies"] = [make_reply(107)]
+    api.requests.clear()
+    recovered = fetcher.fetch(7001)
+    assert api.requests == [(7001, 1), (7001, 4)]
+    assert recovered.changed and recovered.new_posts == 1 and recovered.posts[-1].id == 107
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts[-1].id == 107 and api.requests == [(7001, 1)]
+
+
+def test_empty_tail_without_missing_replies_still_costs_one_request(artifacts_dir):
+    api = build_three_page_api()
+    api.pages[1]["ReplyCount"] = 4
+    api.pages[3] = make_page(7001, 3, [], reply_count=4, page_count=3)
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.requests.clear()
+    result = fetcher.fetch(7001)
+    assert not result.truncated and not result.changed and api.requests == [(7001, 1)]
 
 
 @pytest.mark.parametrize("workers,use_cache", [(1, False), (4, True)])
