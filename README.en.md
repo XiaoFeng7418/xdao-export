@@ -78,6 +78,7 @@ python main.py
 - Select “预览” to fetch the first page of the first thread within the ID limit, without attachments. The list stays in input order. Filter by author or original poster, expand the reading pane or press `Ctrl+Enter` to export.
 - Copy any unsaved input before switching to classic mode via “设置 → 切换到经典版” for proxy settings, diagnostics or updates. Both interfaces share saved preferences.
 - To start in classic mode, check “启动时优先打开经典版” at the bottom of the classic settings dialog and save. Clear it to restore the default. Setting `XDAO_UI=tk` or `XDAO_UI=webview` overrides this preference.
+- Preview classic mode in [light](docs/classic.png) or [dark](docs/classic-dark.png) mode.
 - **CLI and classic mode** use only the Python 3.10+ standard library. Classic mode requires tkinter. `python main.py` falls back to classic mode if desktop components are unavailable. Set `$env:XDAO_UI = 'tk'` in PowerShell to select it directly.
 
 <details>
