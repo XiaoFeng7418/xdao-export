@@ -681,7 +681,7 @@ def test_is_frozen_is_false_when_running_from_source() -> None:
 def test_can_write_dir_returns_true_and_leaves_no_probe(tmp_path: Path) -> None:
     """能写就返回真，并且把探针文件删掉（别在用户目录里留垃圾）。"""
     assert updater.can_write_dir(tmp_path) is True
-    assert list(tmp_path.glob(".xdao-write-probe-*")) == []
+    assert not list(tmp_path.iterdir())
 
 
 def test_can_write_dir_returns_false_when_the_probe_cannot_be_written(
@@ -692,7 +692,7 @@ def test_can_write_dir_returns_false_when_the_probe_cannot_be_written(
     def refuse(self, *args, **kwargs):  # noqa: ANN001
         raise PermissionError(13, "拒绝访问")
 
-    monkeypatch.setattr(Path, "write_text", refuse)
+    monkeypatch.setattr(Path, "open", refuse)
 
     assert updater.can_write_dir(tmp_path) is False
 

@@ -798,27 +798,102 @@ def test_ensure_writable_creates_missing_directory(out_dir):
     assert target.is_dir()
 
 
+def test_ensure_writable_reports_directory_creation_failure(tmp_path):
+    from xdao.paths import OutputDirNotWritable
+
+    target = tmp_path / "existing.txt"
+    target.write_bytes(b"original")
+    with pytest.raises(OutputDirNotWritable, match="缓存目录无法创建") as exc:
+        ensure_writable(target, kind="缓存")
+    assert str(target) in str(exc.value)
+    assert target.read_bytes() == b"original"
+
+
+def _block_probe_writes(monkeypatch, suffixes=(".tmp", ".txt")):
+    real_open = Path.open
+    attempts = []
+
+    def guarded_open(self, mode="r", *args, **kwargs):
+        if mode in ("x", "w") and "xdao-write-test" in self.name:
+            attempts.append(self.suffix)
+            if self.suffix in suffixes:
+                raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    return attempts
+
+
+@pytest.mark.parametrize("operation", ["ensure", "probe", "fallback"])
+def test_write_checks_preserve_existing_files(tmp_path, monkeypatch, operation):
+    from xdao.paths import PROBE_ALT_NAME, PROBE_NAME, probe_writable
+
+    original = {PROBE_NAME: b"temporary data\x00", PROBE_ALT_NAME: b"user notes\n"}
+    for name, data in original.items():
+        (tmp_path / name).write_bytes(data)
+    if operation == "fallback":
+        _block_probe_writes(monkeypatch, (".tmp",))
+
+    if operation == "ensure":
+        assert ensure_writable(tmp_path) == tmp_path
+    else:
+        assert probe_writable(tmp_path) == (True, "")
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == original
+
+
+@pytest.mark.parametrize("subdir", [False, True])
+def test_probe_does_not_remove_a_file_created_by_another_writer(tmp_path, monkeypatch, subdir):
+    from xdao.paths import probe_writable
+
+    real_open = Path.open
+    existing = []
+
+    def create_before_open(path, mode="r", *args, **kwargs):
+        if mode in ("x", "w") and (path.parent != tmp_path) == subdir:
+            path.write_bytes(b"other writer")
+            existing.append(path)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", create_before_open)
+    ok, why = probe_writable(tmp_path)
+    assert not ok and why
+    assert len(existing) == 2
+    assert all(path.read_bytes() == b"other writer" for path in existing)
+
+
+def test_probe_cleans_up_partial_writes_and_reports_error(tmp_path, monkeypatch):
+    from xdao.paths import probe_writable
+
+    real_open = Path.open
+
+    def fail_on_write(path, mode="r", *args, **kwargs):
+        handle = real_open(path, mode, *args, **kwargs)
+        if mode == "x":
+            write = handle.write
+
+            def partial_write(data):
+                write(data[:1])
+                raise OSError(28, "Disk full")
+
+            handle.write = partial_write
+        return handle
+
+    monkeypatch.setattr(Path, "open", fail_on_write)
+    ok, why = probe_writable(tmp_path)
+    assert not ok and "Disk full" in why
+    assert not list(tmp_path.iterdir())
+
+
 def test_ensure_writable_tolerates_a_failed_probe(out_dir, monkeypatch):
     """探针写不动**不等于**目录不可写，导出不能被它拦下。
 
     实测过这个：目录用别的程序（甚至旧版本）都能写，只有本程序的探针文件
     被拦，于是程序直接弹「导出目录不可写」拒绝开工。
     """
-    from pathlib import Path as _Path
-
-    from xdao.exporters._shared import PROBE_NAME
-
-    real_write_text = _Path.write_text
-
-    def fake_write_text(self, *args, **kwargs):
-        if self.name == PROBE_NAME:
-            raise PermissionError(13, "Permission denied")
-        return real_write_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(_Path, "write_text", fake_write_text)
+    attempts = _block_probe_writes(monkeypatch)
     assert ensure_writable(out_dir) == out_dir
-    # 探针没留下垃圾
-    assert not (out_dir / PROBE_NAME).exists()
+    assert attempts == [".tmp"]
+    assert not list(out_dir.iterdir())
 
 
 def test_probe_file_looks_like_a_normal_export(out_dir):
@@ -876,34 +951,19 @@ def test_can_write_dir_retries_with_a_second_probe_name(out_dir, monkeypatch):
     「写不进去」，可磁盘、权限、盘符都正常，导出最后也照常写完了 ——
     错的是探针（名字被安全软件挡），不是目录。
     """
-    from xdao.exporters._shared import PROBE_ALT_NAME, PROBE_NAME, can_write_dir
+    from xdao.exporters._shared import can_write_dir
 
-    real_write_text = Path.write_text
-
-    def fake_write_text(self, *args, **kwargs):
-        if self.name.startswith(PROBE_NAME):
-            raise PermissionError(13, "Permission denied")
-        return real_write_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", fake_write_text)
-
+    attempts = _block_probe_writes(monkeypatch, (".tmp",))
     assert can_write_dir(out_dir) is True
-    assert not (out_dir / PROBE_NAME).exists()
-    assert not (out_dir / PROBE_ALT_NAME).exists()
+    assert attempts == [".tmp", ".txt", ".txt"]
+    assert not list(out_dir.iterdir())
 
 
 def test_probe_writable_reports_the_real_reason(out_dir, monkeypatch):
     """探不通必须说得出原因 —— 实际运行中只有「写不进去」四个字是没法排查的。"""
     from xdao.exporters._shared import PROBE_ALT_NAME, PROBE_NAME, probe_writable
 
-    real_write_text = Path.write_text
-
-    def fake_write_text(self, *args, **kwargs):
-        if self.name.startswith("xdao-write-test"):
-            raise PermissionError(13, "Permission denied")
-        return real_write_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", fake_write_text)
+    _block_probe_writes(monkeypatch)
 
     ok, why = probe_writable(out_dir)
     assert ok is False
@@ -1028,14 +1088,7 @@ def test_choose_writable_dir_puts_the_real_reason_in_the_note(tmp_path, monkeypa
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
     monkeypatch.setenv("TEMP", str(tmp_path / "Temp"))
-    real_write_text = Path.write_text
-
-    def fake_write_text(self, *args, **kwargs):
-        if self.name.startswith("xdao-write-test"):
-            raise PermissionError(13, "Permission denied")
-        return real_write_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", fake_write_text)
+    _block_probe_writes(monkeypatch)
 
     choice = _shared.choose_writable_dir(tmp_path / "导出")
 

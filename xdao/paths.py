@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -29,35 +30,30 @@ class OutputDirNotWritable(Exception):
     """导出目录不可写。提前抛出，避免白抓一遍再失败。"""
 
 
-# 写权限探针的文件名：故意用**普通文件名**而不是隐藏文件。
-# 2026-09-30 的教训：原来的探针叫 ``.xdao-write-probe``，被安全软件/策略挡掉后
-# 程序就拒绝导出，而用户真正的导出文件明明写得进去（0.1.0 能做的事 0.5.0 反而
-# 做不了）。探针要和真实导出物同类，结论才有意义。
+# 测试文件使用普通文件名。某些系统策略会限制隐藏文件或特定扩展名。
 PROBE_NAME = "xdao-write-test.tmp"
-
-# 探针的第二个名字：第一个名字被安全软件/策略单独挡掉时，换一个再探一次。
-# 2026-10-02 实际运行环境：用户的导出目录（文档下的自建文件夹）与 %LOCALAPPDATA% 兜底
-# **同时**被判「写不进去」，可磁盘、权限、盘符都正常，导出也照常跑完 ——
-# 一个名字被拦不等于目录不能写，所以不能只凭一次失败就下结论。
 PROBE_ALT_NAME = "xdao-write-test.txt"
 
 
+def _probe_path(target: Path, name: str) -> Path:
+    return target / f"{uuid.uuid4().hex[:12]}-{name}"
+
+
+def _write_probe(probe: Path) -> None:
+    """独占创建测试文件，仅在创建成功后清理本次文件。"""
+    handle = probe.open("x", encoding="utf-8")
+    try:
+        with handle:
+            handle.write("ok")
+    finally:
+        with suppress(OSError):
+            probe.unlink()
+
+
 def ensure_writable(output_dir: Path | str, kind: str = "导出") -> Path:
-    """确认导出目录可写，返回规范化后的目录。
+    """创建目录并尝试写入，仅在目录无法创建时提前报错。
 
-    抓一个长串可能要几分钟，如果最后才发现目录写不进去，那一趟就白跑了，
-    所以开始抓之前先探一次。目录不存在时会尝试创建。
-
-    **探针失败不再等于目录不可写**：0.5.0 之前只要有一步写不进去就直接拦下
-    导出，结果用户明明能正常写这个目录（用记事本、用旧版本都行），程序却弹出
-    「导出目录不可写」拒绝开工 —— 那是探针文件（``.xdao-write-probe``）自己被
-    安全软件/策略/只读介质挡了，跟真正的导出结果文件不是一回事。现在：
-
-    * 探针文件改成**和导出结果同类的普通文件**（``xdao-write-test.tmp``，不留
-      隐藏属性、不带前导点），写完立刻删掉 —— 它写不动往往意味着真的写不了；
-    * 即使这样探针还是失败，也**不拦下导出**：真实写盘失败会带着真实文件名和
-      真实 errno 报出来；
-    * 只有"目录连创建都做不到"才提前失败（那才是真的没法用）。
+    测试文件可能单独受限，实际导出失败时由调用方报告文件名和系统错误。
     """
     target = Path(output_dir)
     try:
@@ -68,14 +64,8 @@ def ensure_writable(output_dir: Path | str, kind: str = "导出") -> Path:
             "请换一个可写的目录，或检查该位置的权限。"
         ) from exc
 
-    probe = target / PROBE_NAME
-    try:
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-    except OSError:
-        # 探针写不动 —— 只是少了一层提前预警，不代表导出会失败
-        # （不同名的文件、已有的文件往往照样能写）。
-        probe.unlink(missing_ok=True)
+    with suppress(OSError):
+        _write_probe(_probe_path(target, PROBE_NAME))
     return target
 
 
@@ -86,34 +76,23 @@ def _probe_once(target: Path, name: str) -> str:
     （真实导出/缓存都会往下一层建目录，只探表层会把不可写的目录判成「能写」）。
     探针自己收拾干净，不留文件也不留目录。
     """
-    probe = target / name
+    probe = _probe_path(target, name)
     try:
-        probe.write_text("ok", encoding="utf-8")
+        _write_probe(probe)
     except OSError as exc:
-        return f"写 {name} 时：{exc}"
-    finally:
-        try:
-            probe.unlink(missing_ok=True)
-        except OSError:
-            pass
+        return f"写入测试文件 {probe.name} 时：{exc}"
     child = target / f"{name}.d{os.getpid()}-{uuid.uuid4().hex[:8]}"
     try:
         child.mkdir()
     except OSError as exc:
         return f"建子目录 {child.name} 时：{exc}"
     try:
-        (child / name).write_text("ok", encoding="utf-8")
+        _write_probe(child / probe.name)
     except OSError as exc:
         return f"在子目录 {child.name} 里写文件时：{exc}"
     finally:
-        try:
-            (child / name).unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
+        with suppress(OSError):
             child.rmdir()
-        except OSError:
-            pass
     return ""
 
 
