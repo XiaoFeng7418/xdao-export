@@ -847,7 +847,7 @@ class BrowserLoginDialog(BrowserDialogView):
                                 forensics_line = line
                                 self._queue.put(("forensics", line))
                     if not value:
-                        # 前面的检查可能耗时较长，等待下一轮前再确认一次。
+                        # 前面的检查可能耗时较长，休眠前再确认一次。
                         late_value, late_note = self._read_userhash(backend, session)
                         if late_value:
                             value = late_value

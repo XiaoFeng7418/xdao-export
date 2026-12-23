@@ -174,7 +174,7 @@ class ThreadCache:
                 json.dumps(payload, ensure_ascii=False), encoding="utf-8"
             )
         except (OSError, TypeError) as exc:
-            # 写入失败时保留错误信息，本轮导出仍可使用内存中的内容。
+            # 写入失败时记录错误，导出仍可使用内存中的内容。
             detail = f"{type(exc).__name__}: {exc}"
             if not self.write_error:
                 self.write_error = detail
@@ -728,7 +728,7 @@ class CachedThreadFetcher:
                     blocked = empty_page = page
                 break
             elif page in self._repeated_pages or (probe and page in (_XDAO_PAGE_BOUNDARY, probe)):
-                # 重复页和分页边界处的失败立即重试，普通网络错误在本轮结束后统一补抓。
+                # 重复页和分页边界处的失败立即重试，普通网络错误等其余页面抓取结束后统一补抓。
                 failed.discard(page)
                 pending = {page}
                 fetched += self._retry_failed_pages(
