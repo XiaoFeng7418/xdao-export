@@ -88,6 +88,10 @@ def test_draw_round_rect_returns_the_polygon_item_id(host: tk.Frame) -> None:
 
     item = draw_round_rect(canvas, 1, 1, 100, 40, 8, fill="red", outline="")
 
+    assert canvas.itemcget(item, "smooth") == "raw"
+    assert canvas.coords(item)[:2] == [9.0, 1.0]
+    assert canvas.coords(item)[12:14] == [100.0, 9.0]
+
     assert item == canvas.find_withtag("current") or canvas.type(item) == "polygon"
 
 
@@ -296,6 +300,17 @@ def test_status_pill_draws_nothing_when_it_has_no_text(window: tk.Tk) -> None:
     assert not pill.find_all()
 
 
+@pytest.mark.parametrize("tone", ["ok", "warn", "danger"])
+def test_status_pill_shows_a_symbol_in_addition_to_colour(window: tk.Tk, tone: str) -> None:
+    pill = _pill(window, text="状态", tone=tone)
+    pill._redraw()
+    assert pill.find_withtag("symbol")
+    assert pill.type(pill.find_withtag("symbol")[0]) == "line"
+    pill.set("待命", tone="muted")
+    assert not pill.find_withtag("symbol")
+    assert len(pill.find_all()) == 3
+
+
 # ---------------------------------------------------------------- 进度条
 
 
@@ -475,6 +490,25 @@ def test_flat_text_configure_syncs_the_inner_window(window: tk.Tk) -> None:
 
     assert int(field._canvas.itemcget(field._window, "width")) == 238
     assert list(field._canvas.coords(field._window)) == [1.0, 1.0]
+
+
+@pytest.mark.parametrize("padding", [0, 8])
+def test_flat_text_keeps_all_rows_visible_with_a_focus_line(window: tk.Tk, padding: int) -> None:
+    field = FlatText(window, height=2, padding=padding)
+    canvas = field._canvas
+    _place(canvas, width=240, height=int(canvas.cget("height")))
+    field._on_configure()
+    initial_height = int(canvas.itemcget(field._window, "height"))
+    field._set_focus(True)
+    assert canvas.find_withtag("focus-line")
+    assert int(canvas.itemcget(field._window, "height")) == initial_height
+    assert initial_height - 2 * int(field.text.cget("pady")) >= int(canvas.cget("height")) - 2 * padding - 2
+    field.set_enabled(False)
+    assert not canvas.find_withtag("focus-line")
+    field.set_enabled(True)
+    assert canvas.find_withtag("focus-line")
+    field._set_focus(False)
+    assert not canvas.find_withtag("focus-line")
 
 
 def test_flat_text_redraw_does_nothing_while_the_canvas_is_still_tiny(window: tk.Tk) -> None:

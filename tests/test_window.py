@@ -155,8 +155,10 @@ def test_login_pill_follows_the_saved_cookie(app: gui.App) -> None:
 
     app.settings.userhash = "TESTHASH"
     app.show_login_state()
-    assert app.status_var.get() == "已登录"
-    assert app.status_pill._text == "已登录"
+    assert app.status_var.get() == "已配置登录"
+    assert app.status_pill._text == "已配置登录"
+    app.switch_theme("dark", persist=False)
+    assert app.status_pill._text == "已配置登录"
 
 
 # ---------------------------------------------------------------- 左右两栏
@@ -214,6 +216,169 @@ def test_scroll_area_does_not_show_a_scrollbar_when_it_fits(app: gui.App) -> Non
         app.root.update_idletasks()
         app.root.update()
     assert app._scroll_needed is False  # noqa: SLF001
+
+
+@pytest.fixture
+def compact_app(app: gui.App):
+    """模拟 1024×768 桌面上能使用的最大窗口，字号调到最大。"""
+    scale = theme.font_scale()
+    try:
+        app.switch_font_scale(1.5, persist=False)
+        app.root.minsize(984, 688)
+        app.root.geometry("984x688")
+        app.toggle_advanced_options()
+        app.root.update()
+        yield app
+    finally:
+        theme.set_font_scale(scale)
+
+
+def test_large_font_keeps_room_for_the_log_and_export_options(compact_app: gui.App) -> None:
+    app = compact_app
+    right = _grid_child(app.root.winfo_children()[0], 1, 1)
+    assert right.winfo_width() >= 400
+    for widget in (app.format_box, app.image_mode_box, app._font_scale_box, app._output_entry):
+        assert _widget_font(widget)[1] >= theme.scaled(theme.SIZE_SMALL)
+        assert widget.winfo_ismapped()
+        assert widget.winfo_width() >= widget.winfo_reqwidth()
+
+
+def test_settings_focus_follows_keyboard_traversal(compact_app: gui.App) -> None:
+    app = compact_app
+    canvas = scroll_canvas(app)
+    assert not app.root.tk.getboolean(canvas.master.cget("takefocus"))
+    for target in (app._output_entry, app.urls_text):
+        target.event_generate("<FocusIn>")
+        app.root.update()
+        offset = target.winfo_rooty() - canvas.winfo_rooty()
+        assert 0 <= offset <= canvas.winfo_height() - target.winfo_height()
+
+
+@pytest.mark.parametrize("system_scale", (1.25, 1.5))
+def test_form_reflows_at_large_system_and_app_scale(app: gui.App, system_scale: float) -> None:
+    """低分屏同时放大系统和字号后，顶栏、格式、图片和范围控件仍有足够宽度。"""
+    root = app.root
+    scaling = root.tk.call("tk", "scaling")
+    dpi, font = theme.dpi_scale(), theme.font_scale()
+    try:
+        root.tk.call("tk", "scaling", system_scale * 96 / 72)
+        theme.set_dpi_scale(system_scale)
+        app.settings.userhash = "TESTHASH"
+        app.switch_font_scale(1.5, persist=False)
+        root.minsize(984, 688)
+        root.geometry("984x688")
+        app.toggle_advanced_options()
+        _settle(app)
+        for widget in (app.status_pill, app.format_box, app.image_mode_box, app._font_scale_box):
+            assert widget.winfo_ismapped(), widget
+            assert widget.winfo_width() >= widget.winfo_reqwidth(), widget
+        assert app.image_mode_box.winfo_rooty() > app.format_box.winfo_rooty()
+        for label in _widgets(scroll_canvas(app)):
+            if isinstance(label, (ttk.Label, ttk.Checkbutton, ttk.Radiobutton, ttk.Button)):
+                assert label.winfo_ismapped() and label.winfo_width() >= label.winfo_reqwidth(), label
+        app.format_box.current(app._format_keys.index("txt"))
+        app._sync_image_mode()
+        _settle(app)
+        assert not app.image_mode_box.winfo_ismapped()
+        app.format_box.current(app._format_keys.index("html"))
+        app._sync_image_mode()
+        _settle(app)
+        assert app.image_mode_box.winfo_width() >= app.image_mode_box.winfo_reqwidth()
+    finally:
+        root.tk.call("tk", "scaling", scaling)
+        theme.set_dpi_scale(dpi)
+        theme.set_font_scale(font)
+
+
+def test_thread_input_shortcut_only_starts_nonempty_idle_jobs(app: gui.App, monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(app, "start", lambda: calls.append("start"))
+    for sequence in ("<Tab>", "<Shift-Tab>", "<Control-Return>"):
+        assert app.urls_text.bind(sequence)
+    app._start_from_input()
+    app.urls_text.insert("1.0", "12345")
+    app._exporting = True
+    app._start_from_input()
+    assert not calls
+    app._exporting = False
+    app._start_from_input()
+    assert calls == ["start"]
+
+
+def test_settings_scroll_does_not_change_format_or_steal_text_scroll(compact_app: gui.App) -> None:
+    app = compact_app
+    canvas = scroll_canvas(app)
+    original = app.current_format()
+    app.format_box.event_generate("<MouseWheel>", delta=-120)
+    app.root.update()
+    assert app.current_format() == original
+    assert canvas.yview()[0] > 0
+
+    canvas.yview_moveto(0)
+    app.urls_text.insert("1.0", "12345\n" * 32)
+    app.urls_text.yview_moveto(0)
+    app.root.update()
+    app.urls_text.event_generate("<MouseWheel>", delta=-120)
+    app.root.update()
+    assert app.urls_text.yview()[0] > 0
+    assert canvas.yview()[0] == 0
+
+
+def test_form_counts_nonblank_lines_and_keeps_them_after_a_theme_change(app: gui.App) -> None:
+    app.urls_text.insert("1.0", "12345\n  \n67890\n")
+    app.root.update()
+    assert "2 行" in app._input_hint.get()
+    app.switch_theme("dark", persist=False)
+    app.root.update()
+    assert "2 行" in app._input_hint.get()
+    app.urls_text.delete("1.0", "end")
+    app.root.update()
+    assert "每行" in app._input_hint.get()
+
+
+def test_thread_input_uses_spare_height_without_scrolling_the_form(app: gui.App) -> None:
+    app.root.geometry("1060x760")
+    _settle(app)
+    app.urls_text.insert("1.0", "12345\n" * 4 + "67890")
+    _settle(app)
+    assert app.urls_text.yview() == (0.0, 1.0)
+    assert not app._scroll_needed
+
+
+@pytest.mark.parametrize(
+    ("sequence", "event_kwargs", "direction"),
+    [
+        ("<MouseWheel>", {"delta": -120}, 1),
+        ("<Button-4>", {}, -1),
+        ("<Button-5>", {}, 1),
+    ],
+)
+def test_scroll_area_mouse_wheel_works_over_its_content(
+    compact_app: gui.App, sequence: str, event_kwargs: dict, direction: int
+) -> None:
+    """小窗口展开高级项后，光标停在实际控件上也应能滚动左栏。"""
+    app = compact_app
+
+    canvas = scroll_canvas(app)
+    assert app._scroll_needed is True  # noqa: SLF001
+    if direction < 0:
+        canvas.yview_moveto(1)
+        app.root.update_idletasks()
+        app.root.update()
+    before = canvas.yview()
+
+    app._advanced_toggle.event_generate(sequence, **event_kwargs)
+    app.root.update_idletasks()
+    app.root.update()
+
+    moved = canvas.yview()
+    assert moved[0] < before[0] if direction < 0 else moved[0] > before[0]
+
+    # 日志等相邻区域不能误滚动左栏。
+    app.log_text.event_generate("<MouseWheel>", delta=-120)
+    app.root.update_idletasks()
+    app.root.update()
+    assert canvas.yview() == moved
 
 
 def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
@@ -2136,7 +2301,7 @@ def test_open_login_saves_the_new_cookie(app: gui.App, monkeypatch) -> None:
     assert record["userhash"] == "abcdef"
     assert app.settings.userhash == "abcdef"
     assert saved == [True]
-    assert "登录成功，饼干已保存。" in app.log_text.get("1.0", "end-1c")
+    assert "登录配置已保存。" in app.log_text.get("1.0", "end-1c")
 
 
 def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypatch) -> None:

@@ -7,6 +7,7 @@ from tkinter import ttk
 
 from .. import theme
 from ..widgets import Card
+from .scrolling import bind_scroll_area
 
 
 class CookiePicker(tk.Toplevel):
@@ -25,25 +26,32 @@ class CookiePicker(tk.Toplevel):
         gui._set_dialog_appearance(self)
         self.target_var = target_var
         self.title("挑选饼干")
-        self.geometry(f"{theme.gap(110)}x{theme.gap(110)}")
-        self.minsize(theme.gap(95), theme.gap(90))
+        size = theme.gap(110 * max(1.0, theme.font_scale()))
+        width = min(size, self.winfo_screenwidth() - theme.gap(10))
+        height = min(size, self.winfo_screenheight() - theme.gap(20))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, theme.gap(95)), min(height, theme.gap(90)))
         self.transient(master)
         self.grab_set()
 
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
 
-        ttk.Label(outer, text="第一页出现的饼干", style="Section.TLabel").pack(
-            anchor="w", pady=(0, theme.gap(2))
-        )
+        heading = ttk.Frame(outer)
+        heading.pack(fill="x", pady=(0, theme.gap(2)))
+        ttk.Label(heading, text="第一页的饼干", style="Section.TLabel").pack(side="left")
+        self._count_var = tk.StringVar()
+        ttk.Label(heading, textvariable=self._count_var, style="Badge.TLabel").pack(side="right")
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
-        ttk.Label(
+        hint = ttk.Label(
             card.body,
-            text="勾选后点「应用」，多个饼干会以空格分隔写入筛选框。",
+            text="可多选，应用后将填入筛选框。",
             style="CardMuted.TLabel",
             justify="left",
-        ).pack(anchor="w")
+        )
+        hint.pack(fill="x")
+        gui.wrap_to_width(hint)
 
         buttons = ttk.Frame(card.body, style="Card.TFrame")
         buttons.pack(side="bottom", fill="x", pady=(theme.gap(2.5), 0))
@@ -61,8 +69,9 @@ class CookiePicker(tk.Toplevel):
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width - 2))
         canvas.configure(yscrollcommand=scroll.set)
+        # 先保留滚动条的宽度，否则画布会在窄窗口占满整行。
+        scroll.pack(side="right", fill="y", padx=(theme.gap(1), 0))
         canvas.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
 
         existing = set(target_var.get().replace(",", " ").split())
@@ -76,6 +85,8 @@ class CookiePicker(tk.Toplevel):
                 inner,
                 text=label,
                 variable=var,
+                command=self._update_count,
+                takefocus=True,
                 bg=gui._PAL.surface,
                 activebackground=gui._PAL.surface_hover,
                 fg=gui._PAL.text,
@@ -89,6 +100,8 @@ class CookiePicker(tk.Toplevel):
                 font=gui.SMALL_FONT,
             ).pack(anchor="w", padx=theme.gap(2), pady=theme.gap(0.5), fill="x")
             self.vars[cookie] = var
+        self._update_count()
+        bind_scroll_area(canvas)
 
         cancel = ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy)
         apply = ttk.Button(buttons, text="应用", command=self._apply)
@@ -96,14 +109,19 @@ class CookiePicker(tk.Toplevel):
             buttons, text="全选", style="Secondary.TButton", command=lambda: self._set_all(True)
         )
         clear = ttk.Button(
-            buttons, text="全不选", style="Secondary.TButton", command=lambda: self._set_all(False)
+            buttons, text="全不选", style="Card.Ghost.TButton", command=lambda: self._set_all(False)
         )
-        gui.fold_buttons_when_narrow(buttons, [select_all, clear], [cancel, apply])
+        gui.fold_buttons_when_narrow(buttons, [select_all, clear], [apply, cancel])
         self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _update_count(self) -> None:
+        selected = sum(var.get() for var in self.vars.values())
+        self._count_var.set(f"已选 {selected} / {len(self.vars)}")
 
     def _set_all(self, value: bool) -> None:
         for var in self.vars.values():
             var.set(value)
+        self._update_count()
 
     def _apply(self) -> None:
         chosen = [cookie for cookie, var in self.vars.items() if var.get()]

@@ -36,7 +36,20 @@ def round_rect_points(x1: float, y1: float, x2: float, y2: float, r: float) -> l
 
 def draw_round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r: float, **kwargs) -> int:
     """在画布上画一个圆角矩形。"""
-    return canvas.create_polygon(round_rect_points(x1, y1, x2, y2, r), smooth=True, **kwargs)
+    # Tk 的默认平滑曲线从相邻点的中点起弧，实际半径只有设定值的一半。
+    # 每边一段直线加一段四分之一圆的三次贝塞尔近似，切点恰好落在指定位置。
+    points = round_rect_points(x1, y1, x2, y2, r)
+    points.extend(points[:2])
+    path = points[:2]
+    k = 0.55228475  # 4/3 * tan(π/8)
+    for i in range(0, 24, 6):
+        sx, sy, ax, ay, bx, by, cx, cy = points[i:i + 8]
+        path.extend([
+            sx, sy, ax, ay, ax, ay,
+            ax + k * (bx - ax), ay + k * (by - ay),
+            cx + k * (bx - cx), cy + k * (by - cy), cx, cy,
+        ])
+    return canvas.create_polygon(path, smooth="raw", **kwargs)
 
 
 class Card(tk.Frame):
@@ -202,7 +215,7 @@ class Card(tk.Frame):
 
 
 class StatusPill(tk.Canvas):
-    """状态胶囊：小圆点 + 文字，颜色跟着状态走。"""
+    """状态胶囊，成功、警告和错误各有独立符号。"""
 
     def __init__(self, master: tk.Misc, text: str = "", *, tone: str = "muted", **kwargs) -> None:
         pal = theme.PALETTE
@@ -267,10 +280,20 @@ class StatusPill(tk.Canvas):
         )
         pad = theme.gap(2)
         dot = theme.gap(1.5)
-        self.create_oval(
-            pad, (height - dot) / 2, pad + dot, (height + dot) / 2,
-            fill=foreground, outline="",
-        )
+        x, y = pad + dot / 2, height / 2
+        r = theme.gap(1)
+        line = dict(tags="symbol", fill=foreground, width=theme.gap(0.5), capstyle="round")
+        if self._tone == "ok":
+            self.create_line(x - r, y, x - r / 4, y + r * 0.75, x + r, y - r * 0.75, **line)
+        elif self._tone == "warn":
+            self.create_line(x, y - r, x, y + r / 4, **line)
+            self.create_oval(x - r / 4, y + r * 0.75, x + r / 4, y + r * 1.25,
+                             fill=foreground, outline="", tags="symbol")
+        elif self._tone == "danger":
+            self.create_line(x - r, y - r, x + r, y + r, **line)
+            self.create_line(x - r, y + r, x + r, y - r, **line)
+        else:
+            self.create_oval(pad, y - dot / 2, pad + dot, y + dot / 2, fill=foreground, outline="")
         self.create_text(
             pad + dot + theme.gap(1.5), height / 2, text=self._text, anchor="w",
             fill=foreground, font=self._font,
@@ -386,12 +409,17 @@ class FlatText(tk.Frame):
         super().__init__(master, bg=pal.surface, highlightthickness=0, bd=0, **kwargs)
         self._radius = theme.gap(theme.RADIUS_SMALL / theme.GAP_UNIT)
         pad = theme.gap(2) if padding is None else padding
+        # 用原有内边距为焦点底线留出空间，聚焦时不缩小文本区或截断最后一行。
+        self._bottom_inset = 2 if pad > 0 else 1
         self._focused = False
         self._hovered = False
         text_font = font or theme.font(theme.SIZE_BODY)
         linespace = self._measure_linespace(text_font)
         line_gap = theme.gap(0.5)
-        canvas_height = height * (linespace + line_gap) + pad * 2 + 2
+        self._minimum_lines = height
+        self._line_height = linespace + line_gap
+        self._height_padding = pad * 2 + 2
+        canvas_height = height * self._line_height + self._height_padding
 
         self._canvas = tk.Canvas(
             self, bg=pal.surface, highlightthickness=0, bd=0, width=1, height=canvas_height
@@ -414,7 +442,7 @@ class FlatText(tk.Frame):
             highlightthickness=0,
             font=text_font,
             padx=pad,
-            pady=pad,
+            pady=max(0, pad - 1),
         )
         self._window = self._canvas.create_window(0, 0, anchor="nw", window=self.text)
         self._canvas.bind("<Configure>", self._on_configure)
@@ -422,6 +450,14 @@ class FlatText(tk.Frame):
         self.text.bind("<FocusOut>", lambda _e: self._set_focus(False))
         self.text.bind("<Enter>", lambda _e: self._set_hover(True))
         self.text.bind("<Leave>", lambda _e: self._set_hover(False))
+
+    def fit_height(self, height: int, *, max_lines: int) -> None:
+        """按整行增减高度，保留初始行数作为下限。"""
+        available = (height - self._height_padding) // self._line_height
+        lines = max(self._minimum_lines, min(available, max_lines))
+        if lines != int(self.text.cget("height")):
+            self.text.configure(height=lines)
+            self._canvas.configure(height=lines * self._line_height + self._height_padding)
 
     def set_enabled(self, enabled: bool) -> None:
         """同时切换编辑状态和禁用配色。"""
@@ -471,7 +507,7 @@ class FlatText(tk.Frame):
         height = self._canvas.winfo_height()
         inset = 1
         self._canvas.itemconfigure(
-            self._window, width=max(1, width - inset * 2), height=max(1, height - inset * 2)
+            self._window, width=max(1, width - inset * 2), height=max(1, height - inset - self._bottom_inset)
         )
         self._canvas.coords(self._window, inset, inset)
         self._redraw()
@@ -484,7 +520,8 @@ class FlatText(tk.Frame):
             return
         pal = theme.PALETTE
         canvas.delete("border")
-        if self.text.cget("state") == tk.DISABLED:
+        enabled = self.text.cget("state") != tk.DISABLED
+        if not enabled:
             outline = pal.border
         elif self._focused:
             outline = pal.accent
@@ -496,6 +533,11 @@ class FlatText(tk.Frame):
             canvas, 0, 0, width - 1, height - 1, self._radius,
             fill=self.text.cget("bg"), outline=outline, width=1, tags="border",
         )
+        if enabled and self._focused and width > self._radius * 2:
+            canvas.create_line(
+                self._radius, height - 1, width - self._radius, height - 1,
+                fill=pal.accent, width=self._bottom_inset, capstyle="round", tags=("border", "focus-line"),
+            )
         canvas.tag_raise(self._window)
 
 

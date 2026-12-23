@@ -11,6 +11,7 @@ from .. import theme
 from ..client import XdaoClient
 from ..settings import AppSettings
 from ..widgets import Card
+from .scrolling import bind_form_text, bind_scroll_area
 
 if TYPE_CHECKING:
     from .. import gui
@@ -51,6 +52,10 @@ class PasteCookieDialog(tk.Toplevel):
         self.title("直接粘贴饼干登录")
         self.transient(master)
         self.minsize(560, 430)
+        self.geometry(
+            f"{min(theme.gap(150 * theme.font_scale()), self.winfo_screenwidth() - 40)}x"
+            f"{min(theme.gap(110 * theme.font_scale()), self.winfo_screenheight() - 80)}"
+        )
 
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
@@ -61,10 +66,23 @@ class PasteCookieDialog(tk.Toplevel):
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
 
-        # 两段说明都给保守的初始 wraplength：不给的话 Card 会按整句宽度把窗口
-        # 撑到屏幕外；给了再让 wrap_to_width 跟着窗口走（见 tests/test_window.py）。
+        # 特大字号会将两段说明撑到 300 多像素，只让说明区滚动，保留输入框与操作栏。
+        holder = ttk.Frame(card.body, style="Card.TFrame", takefocus=False)
+        holder.pack(fill="x")
+        viewport = tk.Canvas(
+            holder, bg=gui._PAL.surface, highlightthickness=0, borderwidth=0,
+            takefocus=False, width=1, height=1,
+        )
+        viewport.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(
+            holder, orient="vertical", command=viewport.yview, style="Card.Vertical.TScrollbar",
+        )
+        viewport.configure(yscrollcommand=scrollbar.set)
+        instructions = ttk.Frame(viewport, style="Card.TFrame")
+        window = viewport.create_window(0, 0, anchor="nw", window=instructions)
+
         why = tk.Label(
-            card.body,
+            instructions,
             text=PASTE_WHY,
             bg=gui._PAL.surface,
             fg=gui._PAL.muted,
@@ -77,7 +95,7 @@ class PasteCookieDialog(tk.Toplevel):
         gui.wrap_to_width(why, minimum=240)
 
         steps = tk.Label(
-            card.body,
+            instructions,
             text=PASTE_STEPS,
             bg=gui._PAL.surface,
             fg=gui._PAL.text,
@@ -91,7 +109,8 @@ class PasteCookieDialog(tk.Toplevel):
 
         self.text = tk.Text(
             card.body,
-            height=6,
+            width=1,
+            height=3,
             relief="flat",
             borderwidth=0,
             highlightthickness=1,
@@ -108,6 +127,25 @@ class PasteCookieDialog(tk.Toplevel):
             spacing2=theme.gap(0.5),
         )
         self.text.pack(fill="both", expand=True, pady=(theme.gap(2), 0))
+
+        def fit_instructions(_event: tk.Event) -> None:
+            width = viewport.winfo_width()
+            if width <= 1:
+                return
+            viewport.itemconfigure(window, width=width)
+            content = instructions.winfo_reqheight()
+            available = card.body.winfo_height() - 2 * theme.gap(3) - self.text.winfo_reqheight() - theme.gap(2)
+            viewport.configure(height=max(1, min(content, available)), scrollregion=(0, 0, width, content))
+            if content > available:
+                if not scrollbar.winfo_manager():
+                    scrollbar.pack(side="right", fill="y", before=viewport, padx=(theme.gap(1), 0))
+            elif scrollbar.winfo_manager():
+                scrollbar.pack_forget()
+
+        for widget in (card.body, instructions, viewport):
+            widget.bind("<Configure>", fit_instructions, add="+")
+        bind_scroll_area(viewport)
+
         # 这一步就是「贴进来」，右键菜单里没有「粘贴」说不过去。
         menu = gui._dialog_menu(self.text)
         menu.add_command(label="粘贴", command=lambda: self.text.event_generate("<<Paste>>"))
@@ -132,9 +170,9 @@ class PasteCookieDialog(tk.Toplevel):
 
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind("<Escape>", lambda _event: self.destroy())
-        # 焦点有时要等窗口映射完才给的进去，两头都试一次。
-        self.text.focus_set()
-        self.after(50, self.text.focus_set)
+        self.text.bind("<Map>", lambda _event: self.text.focus_set())
+
+        bind_form_text(self.text, self._confirm)
 
     def _confirm(self) -> None:
         """把粘贴框里的文字摘成 userhash；摘不出来就原地提示，不关窗口。"""
@@ -184,6 +222,7 @@ class LoginDialog(tk.Toplevel):
         from .. import gui
 
         super().__init__(master)
+        self._pending_poll: str | None = None
         gui._set_dialog_appearance(self)
         self.client = client
         # 「用浏览器登录」要知道把浏览器 profile 放哪、要不要走代理，都取自这份设置。
@@ -209,18 +248,37 @@ class LoginDialog(tk.Toplevel):
         ttk.Label(outer, text="登录 X 岛", style="Section.TLabel").pack(
             anchor="w", pady=(0, theme.gap(2))
         )
+        browser = Card(outer, padding=theme.gap(3))
+        browser.pack(fill="x", pady=(0, theme.gap(2)))
+        self.browser_button = ttk.Button(
+            browser.body, text="用浏览器登录", command=self._open_browser_login,
+        )
+        self.browser_button.pack(side="right", padx=(theme.gap(3), 0))
+        browser_info = ttk.Frame(browser.body, style="Card.TFrame")
+        browser_info.pack(fill="x", expand=True)
+        browser_title = ttk.Frame(browser_info, style="Card.TFrame")
+        browser_title.pack(anchor="w")
+        ttk.Label(browser_title, text="浏览器登录", style="CardHeading.TLabel").pack(side="left")
+        ttk.Label(browser_title, text="推荐", style="Badge.TLabel").pack(side="left", padx=(theme.gap(2), 0))
+        ttk.Label(
+            browser_info, text="使用独立的 Edge 或 Chrome 窗口。", style="CardMuted.TLabel",
+        ).pack(anchor="w", pady=(theme.gap(1), 0))
+
         card = Card(outer, padding=theme.gap(3))
         card.pack(fill="x")
+        ttk.Label(card.body, text="账号登录", style="CardHeading.TLabel").pack(
+            anchor="w", pady=(0, theme.gap(1)),
+        )
 
         form = ttk.Frame(card.body, style="Card.TFrame")
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
 
-        ttk.Label(form, text="账号（邮箱）", style="Card.TLabel").grid(
+        ttk.Label(form, text="邮箱", style="Card.TLabel").grid(
             row=0, column=0, sticky="w", pady=theme.gap(1)
         )
         self.email_var = tk.StringVar()
-        email_entry = ttk.Entry(form, textvariable=self.email_var)
+        email_entry = ttk.Entry(form, textvariable=self.email_var, font=gui.BODY_FONT, width=28)
         email_entry.grid(
             row=0, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1)
         )
@@ -229,7 +287,8 @@ class LoginDialog(tk.Toplevel):
             row=1, column=0, sticky="w", pady=theme.gap(1)
         )
         self.password_var = tk.StringVar()
-        ttk.Entry(form, textvariable=self.password_var, show="*").grid(
+        password_entry = ttk.Entry(form, textvariable=self.password_var, show="*", font=gui.BODY_FONT)
+        password_entry.grid(
             row=1, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1)
         )
 
@@ -237,25 +296,36 @@ class LoginDialog(tk.Toplevel):
             row=2, column=0, sticky="w", pady=theme.gap(1)
         )
         verify_row = ttk.Frame(form, style="Card.TFrame")
-        verify_row.grid(row=2, column=1, sticky="w", padx=(theme.gap(2), 0), pady=theme.gap(1))
+        verify_row.grid(row=2, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1))
         self.verify_var = tk.StringVar()
-        ttk.Entry(verify_row, textvariable=self.verify_var, width=14).pack(side="left")
+        verify_entry = ttk.Entry(verify_row, textvariable=self.verify_var, font=gui.BODY_FONT, width=8)
+        verify_entry.pack(side="left", fill="x", expand=True)
         self._captcha_image = None
         self.captcha_button = ttk.Button(
             verify_row, text="加载中…", style="Secondary.TButton", command=self._refresh_captcha
         )
         self.captcha_button.pack(side="left", padx=(theme.gap(2), 0))
+        email_entry.bind("<Return>", lambda _event: password_entry.focus_set())
+        password_entry.bind("<Return>", lambda _event: verify_entry.focus_set())
+        verify_entry.bind("<Return>", lambda _event: self.login_button.invoke())
+
+        account_actions = ttk.Frame(card.body, style="Card.TFrame")
+        account_actions.pack(fill="x", pady=(theme.gap(1), 0))
+        ttk.Label(account_actions, text="点击验证码图片可换一张。", style="CardMuted.TLabel").pack(side="left")
+        self.login_button = ttk.Button(
+            account_actions, text="登录", style="Secondary.TButton", command=self._do_login,
+        )
+        self.login_button.pack(side="right")
 
         self.remember_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            card.body,
+            outer,
             text="记住登录状态（本机保存 userhash）",
             variable=self.remember_var,
-            style="Card.TCheckbutton",
-        ).pack(anchor="w", pady=(theme.gap(1), 0))
+        ).pack(anchor="w", pady=(theme.gap(2), 0))
 
         buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(theme.gap(3), 0))
+        buttons.pack(fill="x", pady=(theme.gap(2), 0))
         ttk.Button(
             buttons,
             text="直接粘贴饼干登录",
@@ -265,20 +335,15 @@ class LoginDialog(tk.Toplevel):
         ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy).pack(
             side="right", padx=(theme.gap(1), 0)
         )
-        self.login_button = ttk.Button(buttons, text="登录", command=self._do_login)
-        self.login_button.pack(side="right")
-        # 最省事的一条路：开一个独立浏览器窗口去登录，程序在旁边把饼干取回来。
-        # 放在「登录」左边，因为实测账号密码这条路经常被验证码/跳转卡住。
-        self.browser_button = ttk.Button(
-            buttons,
-            text="用浏览器登录",
-            style="Secondary.TButton",
-            command=self._open_browser_login,
-        )
-        self.browser_button.pack(side="right", padx=(0, theme.gap(1)))
-        email_entry.focus_set()
+        self.browser_button.focus_set()
         self.bind("<Escape>", lambda _event: self.destroy())
-        self.after(50, self._load_form)
+        self._pending_poll = self.after(50, self._load_form)
+
+    def destroy(self) -> None:
+        if self._pending_poll:
+            self.after_cancel(self._pending_poll)
+            self._pending_poll = None
+        super().destroy()
 
     def _refresh_captcha(self) -> None:
         from .. import gui
@@ -288,15 +353,18 @@ class LoginDialog(tk.Toplevel):
         self._busy = True
         self.captcha_button.config(state="disabled", text="加载中…")
 
+        # 窗口关掉后请求可能还在路上，工作线程不能握住 Tk 对象的最后一个引用。
+        client, results = self.client, self._result_queue
+
         def work() -> None:
             try:
-                form = self.client.fetch_login_form()
-                self._result_queue.put(("form", form))
+                form = client.fetch_login_form()
+                results.put(("form", form))
             except Exception as exc:
-                self._result_queue.put(("form_error", str(exc)))
+                results.put(("form_error", str(exc)))
 
         gui.threading.Thread(target=work, daemon=True).start()
-        self.after(50, self._poll_form)
+        self._pending_poll = self.after(50, self._poll_form)
 
     def _load_form(self) -> None:
         self._refresh_captcha()
@@ -306,7 +374,7 @@ class LoginDialog(tk.Toplevel):
             kind, payload = self._result_queue.get_nowait()
         except queue.Empty:
             if self._busy:
-                self.after(50, self._poll_form)
+                self._pending_poll = self.after(50, self._poll_form)
             return
         self._busy = False
         if kind == "form_error":
@@ -336,18 +404,18 @@ class LoginDialog(tk.Toplevel):
         self._busy = True
         self.login_button.config(state="disabled", text="登录中…")
         self.update_idletasks()
+        client, results = self.client, self._result_queue
+        form_hash = self.form.hash_value
 
         def work() -> None:
             try:
-                userhash = self.client.login(
-                    email, password, verify, self.form.hash_value
-                )
-                self._result_queue.put(("ok", userhash))
+                userhash = client.login(email, password, verify, form_hash)
+                results.put(("ok", userhash))
             except Exception as exc:
-                self._result_queue.put(("fail", str(exc)))
+                results.put(("fail", str(exc)))
 
         gui.threading.Thread(target=work, daemon=True).start()
-        self.after(50, self._poll_login)
+        self._pending_poll = self.after(50, self._poll_login)
 
     def _poll_login(self) -> None:
         from .. import gui
@@ -356,7 +424,7 @@ class LoginDialog(tk.Toplevel):
             kind, payload = self._result_queue.get_nowait()
         except queue.Empty:
             if self._busy:
-                self.after(50, self._poll_login)
+                self._pending_poll = self.after(50, self._poll_login)
             return
         self._busy = False
         self.login_button.config(state="normal", text="登录")

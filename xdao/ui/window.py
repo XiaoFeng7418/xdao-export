@@ -27,7 +27,6 @@ class WindowView:
         """
         outer = ttk.Frame(self.root, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
-        outer.columnconfigure(0, minsize=theme.settings_column_width())
         outer.columnconfigure(1, weight=1)
         outer.rowconfigure(1, weight=1)
         self._remember_theme_widget(outer)
@@ -45,6 +44,7 @@ class WindowView:
                     self.log_text.tag_add(tag, *ranges)
             self.log_text.config(state="disabled")
             self.log_text.see("end")
+            self._apply_log_filter()
         self.sync_theme_selector()
         self.sync_font_selector()
         self.refresh_watch_status()
@@ -52,7 +52,10 @@ class WindowView:
     def _log_color_ranges(self) -> dict[str, tuple]:
         return {
             tag: tuple(str(index) for index in self.log_text.tag_ranges(tag))
-            for tag in ("time", "info", "ok", "warn", "danger")
+            for tag in (
+                "time", "info", "ok", "warn", "danger",
+                "line_info", "line_ok", "line_warn", "line_danger",
+            )
         }
 
     def switch_theme(self, name: str, *, persist: bool = True) -> bool:
@@ -251,7 +254,7 @@ class WindowView:
         self.switch_font_scale(theme.font_scale_for_label(chosen))
 
     def _build_header(self, parent: ttk.Frame) -> None:
-        """顶栏：标题 + 一句话说明 + 状态胶囊 + 三个入口按钮。"""
+        """顶栏按用途分组，把更多高度留给主操作区。"""
         from .. import gui
 
         header = ttk.Frame(parent)
@@ -262,12 +265,11 @@ class WindowView:
 
         title_box = ttk.Frame(header)
         title_box.grid(row=0, column=0, sticky="w")
-        ttk.Label(title_box, text=WINDOW_TITLE, style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            title_box,
-            text="串文导出、断点续传与更新监控",
-            style="Faint.TLabel",
-        ).pack(anchor="w", pady=(theme.gap(0.25), 0))
+        ttk.Label(title_box, text=WINDOW_TITLE, style="Title.TLabel").pack(side="left")
+        self.status_var = tk.StringVar()
+        self.status_pill = StatusPill(title_box)
+        self.show_login_state()
+        self.status_pill.pack(side="left", padx=(theme.gap(2), 0))
 
         actions = ttk.Frame(header)
         actions.grid(row=0, column=1, sticky="e")
@@ -278,38 +280,42 @@ class WindowView:
             side="left", padx=(theme.gap(0.5), 0)
         )
         ttk.Button(
-            actions, text="监控串更新", style="Secondary.TButton", command=self.open_watch
+            actions, text="监控更新", style="Secondary.TButton", command=self.open_watch
         ).pack(side="left", padx=(theme.gap(1), 0))
-        # 入口按钮与两个外观开关之间留一道竖线，分开「做事」与「看起来怎样」两组。
-        Divider(actions, orient="vertical").pack(
+        # 外观开关单独分组，避免在小屏大字号时挤掉标题和登录状态。
+        appearance = ttk.Frame(header)
+        appearance.grid(row=0, column=2, sticky="e")
+        Divider(appearance, orient="vertical").pack(
             side="left", fill="y", padx=(theme.gap(2.5), theme.gap(1)), pady=theme.gap(1)
         )
 
         # 配色开关：立即生效（重建界面），不忙的时候才允许切。
         # 显示中文名，``_theme_var`` 里仍是 light / dark（切换逻辑与配置都认它）。
-        ttk.Label(actions, text="配色", style="Faint.TLabel").pack(
+        ttk.Label(appearance, text="配色", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(1.5), theme.gap(1))
         )
         self._theme_var = tk.StringVar(value=self._theme_name)
         self._theme_label_var = tk.StringVar(value=gui.THEME_LABELS.get(self._theme_name, self._theme_name))
         theme_box = ttk.Combobox(
-            actions,
+            appearance,
+            font=gui.SMALL_FONT,
             textvariable=self._theme_label_var,
             values=[gui.THEME_LABELS.get(theme.palette(key).name, key) for key in theme.PALETTES],
             state="readonly",
-            width=5,
+            width=4,
         )
         theme_box.pack(side="left")
         theme_box.bind("<<ComboboxSelected>>", self._on_theme_label_selected)
 
         # 字号开关：和配色一样是"改了立刻重建界面"，忙的时候不让切。
         # 档位存在 theme.FONT_SCALE_CHOICES —— 那里是界面字号的唯一真源。
-        ttk.Label(actions, text="字号", style="Faint.TLabel").pack(
+        ttk.Label(appearance, text="字号", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(2), theme.gap(1))
         )
         self._font_scale_var = tk.StringVar(value=theme.font_scale_label())
         font_box = ttk.Combobox(
-            actions,
+            appearance,
+            font=gui.SMALL_FONT,
             textvariable=self._font_scale_var,
             values=[label for label, _ in theme.FONT_SCALE_CHOICES],
             state="readonly",
@@ -320,25 +326,33 @@ class WindowView:
         # 存一份：重建界面后用例（tests/test_gui_entry.py）要核对档位表本身，
         # 而不只是核对那个 StringVar 的当前值。
         self._font_scale_box = font_box
+        # 滚过顶栏时不要意外触发全窗重绘。
+        for box in (theme_box, font_box):
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                box.bind(sequence, lambda _e: "break")
 
         status_row = ttk.Frame(header)
-        status_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(theme.gap(1.25), 0))
-        self.status_var = tk.StringVar(value="已登录" if self.settings.userhash else "未登录")
-        self.status_pill = StatusPill(
-            status_row,
-            self.status_var.get(),
-            tone="ok" if self.settings.userhash else "muted",
-        )
-        self.status_pill.pack(side="left")
+        status_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(theme.gap(0.5), 0))
         # 登录状态在弹窗里改，这里不重复造按钮，只留提示
         ttk.Label(
             status_row,
-            text="登录后才能在受限版块里看帖；只看公开串可以不登录。",
-            style="Faint.TLabel",
-        ).pack(side="left", padx=(theme.gap(2), 0))
+            text="公开串可直接导出，受限版块请先登录。",
+            style="Muted.TLabel",
+        ).pack(side="left")
 
         self.watch_status_var = tk.StringVar(value="")
         self.watch_pill = StatusPill(status_row, "", tone="accent")
         ttk.Label(status_row, textvariable=self.watch_status_var, style="Faint.TLabel").pack(
             side="right"
         )
+
+        def fit_header(_event: tk.Event) -> None:
+            needed = sum(box.winfo_reqwidth() for box in (title_box, actions, appearance))
+            compact = header.winfo_width() < needed + theme.gap(1)
+            if int(appearance.grid_info()["row"]) != int(compact):
+                appearance.grid_configure(row=int(compact))
+                actions.grid_configure(columnspan=2 if compact else 1)
+                status_row.grid_configure(columnspan=2 if compact else 3)
+
+        header.bind("<Configure>", fit_header)
+        self.status_pill.bind("<Configure>", fit_header, add="+")

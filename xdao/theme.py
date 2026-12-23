@@ -19,6 +19,7 @@ import sys
 import zlib
 from dataclasses import dataclass, fields
 from functools import lru_cache
+from math import hypot
 
 from .dwm import _colorref as _colorref, style_frame
 from .theme_rules import (
@@ -75,68 +76,62 @@ class Palette:
     shadow: str  # 卡片投影
 
 
-#: 两套配色按 Windows 11 的「窗口底 → 卡片 → 输入区」三层来分：
-#:
-#: - 浅色：窗口底是带一点冷调的浅灰，卡片纯白，输入区比卡片再沉一档；
-#:   1px 描边很淡，只负责分区，悬停 / 可点的控件边界用 ``border_strong``（对白底 ≥ 3:1）。
-#: - 深色：深灰分层而不是死黑；正文用 #e8eaed 而不是纯白，长时间看日志不刺眼；
-#:   输入区比卡片更深（凹陷感），描边是低对比的灰，不出现发亮的白线。
-#: - 主色沿用 Windows 11 默认强调蓝（浅色 #005fb8）；深色的主色、语义色都提亮到能在
-#:   深底上读清。所有正文 / 语义色对三层底色的对比度都 ≥ 4.5（tests/test_theme.py 核对）。
+#: 冷灰窗口、明亮卡片和下沉的输入区分三层。常规描边只分区，交互边界在悬停时增强。
+#: 正文、辅助文字和状态文字对所在底色的对比度至少为 4.5，详见 tests/test_theme.py。
 LIGHT = Palette(
     name="light",
-    bg="#f3f4f6",
+    bg="#f1f3f7",
     surface="#ffffff",
-    surface_sunken="#f7f8fa",
-    surface_hover="#eef0f3",
-    border="#e1e4e9",
-    border_strong="#818b99",
-    text="#1b1f24",
-    muted="#4a5361",
-    faint="#5b6676",
-    accent="#005fb8",
-    accent_hover="#1a6fc0",
-    accent_active="#004c99",
-    accent_soft="#e3effb",
+    surface_sunken="#f8f9fb",
+    surface_hover="#edf0f6",
+    border="#dce1ea",
+    border_strong="#78859a",
+    text="#192131",
+    muted="#44516a",
+    faint="#5b6880",
+    accent="#2257cc",
+    accent_hover="#2c62d5",
+    accent_active="#1844aa",
+    accent_soft="#e7efff",
     on_accent="#ffffff",
-    ok="#0f7a3c",
-    ok_soft="#dff3e6",
-    warn="#8a5300",
-    warn_soft="#fff3d1",
-    danger="#c42b1c",
-    danger_soft="#fde7e9",
-    disabled_surface="#eceef1",
-    disabled_text="#8c939d",
-    track="#e2e5ea",
-    shadow="#d9dde3",
+    ok="#067050",
+    ok_soft="#def5eb",
+    warn="#8b5005",
+    warn_soft="#fff2d9",
+    danger="#b42438",
+    danger_soft="#fce8ed",
+    disabled_surface="#e8ebf1",
+    disabled_text="#737e90",
+    track="#e1e6ef",
+    shadow="#d7dce6",
 )
 
 DARK = Palette(
     name="dark",
-    bg="#1e2024",
-    surface="#282b30",
-    surface_sunken="#1a1c20",
-    surface_hover="#33373d",
-    border="#383c43",
-    border_strong="#737b87",
-    text="#e8eaed",
-    muted="#b3b9c2",
-    faint="#969da8",
+    bg="#15181f",
+    surface="#20242d",
+    surface_sunken="#181c24",
+    surface_hover="#2c313d",
+    border="#343b48",
+    border_strong="#717f95",
+    text="#ecf0f7",
+    muted="#bbc5d6",
+    faint="#9aa7bc",
     accent="#9bbcff",
     accent_hover="#b4ceff",
     accent_active="#84aaf7",
-    accent_soft="#263550",
+    accent_soft="#243755",
     on_accent="#0f1a2e",
-    ok="#6fcf97",
-    ok_soft="#1d3a2b",
+    ok="#71d6b0",
+    ok_soft="#173a32",
     warn="#f0c066",
     warn_soft="#43361d",
     danger="#ff9aa6",
     danger_soft="#472a31",
-    disabled_surface="#2d3035",
-    disabled_text="#7f8792",
-    track="#363a41",
-    shadow="#141518",
+    disabled_surface="#282d37",
+    disabled_text="#8894a9",
+    track="#363e4e",
+    shadow="#101218",
 )
 
 PALETTES = {LIGHT.name: LIGHT, DARK.name: DARK}
@@ -440,12 +435,14 @@ STYLE_NAMES = (
     "Card.Ghost.TButton",
     "Danger.TButton",
     "TEntry",
+    "TSpinbox",
     "TCombobox",
     "ComboboxPopdownFrame",
     "TCheckbutton",
     "Card.TCheckbutton",
     "TRadiobutton",
     "Card.TRadiobutton",
+    "Segment.TRadiobutton",
     "Treeview",
     "Treeview.Heading",
     "TNotebook",
@@ -640,60 +637,38 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
         padding=(gap(1.5), gap(0.5)),
     )
 
-    _style_buttons(style, pal)
+    _style_buttons(root, style, pal)
 
-    # 输入控件：悬停加强边界，焦点使用强调色，禁用态优先于其他状态。
+    # 原生输入控件共用状态优先级，避免数字框在深色主题下沿用系统白底。
     field_border = [("disabled", pal.border), ("focus", pal.accent), ("active", pal.border_strong)]
-    field_colors = [("disabled", pal.disabled_surface), ("active", pal.surface_hover)]
-    style.configure(
-        "TEntry",
-        fieldbackground=pal.surface_sunken,
-        foreground=pal.text,
-        bordercolor=pal.border,
-        lightcolor=pal.border,
-        darkcolor=pal.border,
-        insertcolor=pal.text,
-        padding=gap(1.5),
-    )
-    style.map(
-        "TEntry",
-        bordercolor=field_border,
-        lightcolor=field_border,
-        darkcolor=field_border,
-        fieldbackground=field_colors,
-        foreground=[("disabled", pal.disabled_text)],
-    )
-    style.configure(
-        "TCombobox",
-        fieldbackground=pal.surface_sunken,
-        background=pal.surface_sunken,
-        foreground=pal.text,
-        arrowcolor=pal.muted,
-        bordercolor=pal.border,
-        lightcolor=pal.border,
-        darkcolor=pal.border,
-        padding=(gap(1.5), gap(1)),
-    )
+    field_colors = [("disabled", pal.disabled_surface), ("focus", pal.surface), ("active", pal.surface_hover)]
+    for name, padding in (
+        ("TEntry", gap(1.5)),
+        ("TCombobox", (gap(1.5), gap(1))),
+        ("TSpinbox", gap(1.5)),
+    ):
+        style.configure(
+            name, fieldbackground=pal.surface_sunken, background=pal.surface_sunken,
+            foreground=pal.text, insertcolor=pal.text, arrowcolor=pal.muted,
+            bordercolor=pal.border, lightcolor=pal.surface_sunken, darkcolor=pal.surface_sunken,
+            padding=padding,
+        )
+        style.map(
+            name, bordercolor=field_border, fieldbackground=field_colors,
+            lightcolor=field_colors, darkcolor=field_colors,
+            foreground=[("disabled", pal.disabled_text)],
+            background=[("disabled", pal.disabled_surface), ("pressed", pal.accent_soft),
+                        ("active", pal.surface_hover)],
+            arrowcolor=[("disabled", pal.disabled_text), ("pressed", pal.accent), ("active", pal.accent)],
+        )
+    # 只读下拉框聚焦时保持整段文字可读，焦点由描边表示。
     style.map(
         "TCombobox",
-        bordercolor=field_border,
-        lightcolor=field_border,
-        darkcolor=field_border,
-        fieldbackground=field_colors,
-        # 箭头那一格与输入区同底，不再是一块突兀的灰方块；悬停与按下各有一档反馈。
-        background=[
-            ("disabled", pal.disabled_surface),
-            ("pressed", pal.accent_soft),
-            ("active", pal.surface_hover),
-        ],
-        foreground=[("disabled", pal.disabled_text)],
-        arrowcolor=[("disabled", pal.disabled_text), ("pressed", pal.accent), ("active", pal.accent)],
-        # 只读下拉框拿到焦点时不再把整段文字涂成主色块：焦点由描边表示，文字保持可读。
         selectbackground=[
-            ("readonly", "active", pal.surface_hover),
-            ("readonly", pal.surface_sunken),
+            ("disabled", pal.disabled_surface), ("readonly", "focus", pal.surface),
+            ("readonly", "active", pal.surface_hover), ("readonly", pal.surface_sunken),
         ],
-        selectforeground=[("readonly", pal.text)],
+        selectforeground=[("disabled", pal.disabled_text), ("readonly", pal.text)],
     )
     style.configure(
         "ComboboxPopdownFrame", background=pal.surface, bordercolor=pal.border_strong,
@@ -747,18 +722,23 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
 
     # 分段选择仍用真正的单选按钮，保留键盘、焦点和同一 StringVar 的互斥语义。
     segment = "Segment.TRadiobutton"
-    style.layout(segment, style.layout("TButton"))
     style.configure(
         segment, background=pal.surface_sunken, foreground=pal.muted, font=font(SIZE_BODY),
         bordercolor=pal.border, borderwidth=1, relief="flat", padding=(gap(2.5), gap(0.75)),
         focuscolor=pal.accent, focusthickness=1, anchor="center", width=0,
     )
-    segment_fill = [("selected", pal.accent_soft), ("active", pal.surface_hover), ("!active", pal.surface_sunken)]
+    segment_fill = [
+        ("disabled", pal.disabled_surface), ("pressed", mix(pal.accent_soft, pal.accent, 0.12)),
+        ("selected", "active", mix(pal.accent_soft, pal.accent, 0.05)),
+        ("selected", pal.accent_soft), ("active", pal.surface_hover), ("!active", pal.surface_sunken),
+    ]
     style.map(
         segment, background=segment_fill, lightcolor=segment_fill, darkcolor=segment_fill,
         foreground=[("disabled", pal.disabled_text), ("selected", pal.accent), ("active", pal.text)],
-        bordercolor=[("focus", pal.accent), ("selected", mix(pal.surface, pal.accent, 0.38))],
+        bordercolor=[("disabled", pal.border), ("focus", pal.accent),
+                     ("selected", mix(pal.surface, pal.accent, 0.38)), ("active", pal.border_strong)],
     )
+    _button_surface(root, style, segment, pal, segmented=True)
 
     # 表格（监控列表）
     style.configure(
@@ -875,7 +855,7 @@ def apply_theme(root: tk.Misc, pal: Palette | None = None) -> ttk.Style:
     return style
 
 
-def _style_buttons(style: ttk.Style, pal: Palette) -> None:
+def _style_buttons(root: tk.Misc, style: ttk.Style, pal: Palette) -> None:
     """四种按钮 + 卡片上的幽灵按钮。
 
     - 主按钮（``TButton``）：主色实底，悬停变浅、按下变深，禁用退成浅灰轨道色；
@@ -884,7 +864,7 @@ def _style_buttons(style: ttk.Style, pal: Palette) -> None:
       ``Ghost.TButton`` 放在窗口底上，``Card.Ghost.TButton`` 放在卡片上；
     - 焦点：描边换成主色，内圈再画一道 1px 焦点框，键盘操作时一眼看得出焦点在哪。
     """
-    # clam 的内层 focus 元素会绘制焦点框；主按钮用与文字相同的高对比色。
+    # 主按钮聚焦时使用与文字相同的高对比色。
     button_common = dict(borderwidth=1, focusthickness=1, relief="flat", anchor="center", width=0)
     secondary = pal.surface_hover
     for name, base, fg, hover, pressed, border, focus, padding, face in (
@@ -925,8 +905,75 @@ def _style_buttons(style: ttk.Style, pal: Palette) -> None:
                 ("disabled", pal.disabled_text),
                 ("active", pal.text if ghost else fg),
             ],
-            bordercolor=[("disabled", disabled), ("focus", focus), ("active", hover)],
+            bordercolor=[("disabled", disabled), ("focus", focus),
+                         ("active", pal.border_strong if name == "Secondary.TButton" else hover)],
         )
+        _button_surface(root, style, name, pal)
+
+
+@lru_cache(maxsize=128)
+def _button_tile(radius: int, base: str, fill: str, border: str, stroke: int, mark: str, rim: str) -> bytes:
+    """预画圆角和描边，ttk 将中间的横、竖条平铺至按钮的实际尺寸。"""
+    # Windows 下每次平铺都会触发一次 GDI 绘制。预填常见按钮大小的中心块，
+    # 避免用 1×1 像素的中心逐点绘制；图块不会参与控件的尺寸计算。
+    center_width, center_height = 96, 32
+    size = radius * 2 + 1
+    raw = bytearray()
+    for y in range(size):
+        row = bytearray([0])
+        for x in range(size):
+            # 到圆周的距离决定内外边缘的像素覆盖率，避免小圆角出现明显台阶。
+            depth = radius + 1 - hypot(x - radius, y - radius)
+            if depth < 1:
+                color = mix(base, rim or border, depth)
+            elif rim and depth < 2:
+                color = mix(rim, border, depth - 1)
+            elif mark and x == radius and y >= size - 2:
+                color = mark
+            else:
+                color = mix(border, fill, depth - stroke)
+            pixel = bytes.fromhex(color[1:]) + b"\xff"
+            row.extend(pixel * (center_width if x == radius else 1))
+        raw.extend(row * (center_height if y == radius else 1))
+    return _rgba_png(radius * 2 + center_width, radius * 2 + center_height, raw)
+
+
+def _button_surface(root: tk.Misc, style: ttk.Style, name: str, pal: Palette, *, segmented=False) -> None:
+    """保留 ttk 按钮的键盘、标签和状态逻辑，替换 clam 在 flat 样式下省略的描边。"""
+    owner = root._root()  # noqa: SLF001
+    images = getattr(owner, "_xdao_button_images", None)
+    if images is None:
+        images = owner._xdao_button_images = {}  # noqa: SLF001
+    base = pal.bg if name in ("TButton", "Ghost.TButton") else pal.surface
+    radius = gap(1.5)
+    states = [("disabled", "selected")] if segmented else []
+    states.extend([("disabled",), ("pressed", "focus"), ("pressed",)])
+    if segmented:
+        states.extend([("selected", "focus"), ("selected", "active"), ("selected",)])
+    states.extend([("focus", "active"), ("focus",), ("active",), ()])
+    for state in states:
+        # 锁定抓取范围后仍能辨认选中项。主按钮在焦点内圈外保留一圈实色轮廓。
+        mark = pal.disabled_text if "disabled" in state else pal.accent
+        data = _button_tile(
+            radius, base, style.lookup(name, "background", state), style.lookup(name, "bordercolor", state),
+            2 if "focus" in state else 1, mark if "selected" in state else "",
+            pal.accent if name == "TButton" and "focus" in state else "",
+        )
+        key = (name, state)
+        if key in images:
+            images[key].configure(data=data, format="png")
+        else:
+            images[key] = tk.PhotoImage(master=root, data=data, format="png")
+    element = f"Xdao.{name}.border"
+    if element not in style.element_names():
+        style.element_create(
+            element, "image", images[name, ()],
+            *((*state, images[name, state]) for state in states if state),
+            border=radius, padding=3, width=1, height=1, sticky="nswe",
+        )
+        style.layout(name, [(element, {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]}),
+        ]})])
 
 
 # 仅缓存不可变的 PNG 字节，PhotoImage 始终由各自的 Tcl 解释器持有。
@@ -987,12 +1034,16 @@ def _indicator_png(size: int, *, spacing: int, radio: bool, selected: bool, acti
                         for channel in range(3)] if count else [0, 0, 0]
             raw.extend((*channels, round(255 * count / 9)))
 
+    return _rgba_png(image_width, size, raw)
+
+
+def _rgba_png(width: int, height: int, raw: bytearray) -> bytes:
     def chunk(kind: bytes, value: bytes) -> bytes:
         return (struct.pack(">I", len(value)) + kind + value
                 + struct.pack(">I", zlib.crc32(kind + value) & 0xFFFFFFFF))
 
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", image_width, size, 8, 6, 0, 0, 0))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw))
             + chunk(b"IEND", b""))
 
@@ -1026,7 +1077,9 @@ def _style_indicators(root: tk.Misc, style: ttk.Style, pal: Palette) -> None:
                 ("disabled", "selected", images[kind, "selected_disabled"]),
                 ("disabled", images[kind, "disabled"]),
                 ("selected", "active", images[kind, "selected_active"]),
+                ("selected", "focus", images[kind, "selected_active"]),
                 ("active", images[kind, "active"]),
+                ("focus", images[kind, "active"]),
                 ("selected", images[kind, "selected"]),
                 sticky="",
             )

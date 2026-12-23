@@ -326,9 +326,9 @@ def describe_login_failure(message: str) -> tuple[str, str]:
     if "验证码" in text and "错" in text:
         return "验证码不对", f"{text}\n\n验证码图片已经换成新的一张，重新填一次再登录。"
     if "密码" in text and ("错" in text or "不正确" in text):
-        return "密码不对", f"{text}\n\n请确认密码；也可以点下面的「用浏览器登录」，让程序自己从浏览器里取一次。"
+        return "密码不对", f"{text}\n\n请确认密码，也可以点「用浏览器登录」。"
     if "账号" in text and ("不存在" in text or "错" in text):
-        return "账号有问题", f"{text}\n\n请确认邮箱地址；也可以点下面的「用浏览器登录」。"
+        return "账号有问题", f"{text}\n\n请确认邮箱地址，也可以点「用浏览器登录」。"
     if "没能进入用户系统" in text or "没能读取饼干列表" in text:
         return (
             "登录没有生效",
@@ -2022,21 +2022,21 @@ class App(
     # ---------- 交互 ----------
 
     def show_login_state(self) -> None:
-        """把「登没登录」写到左上角那个标上（v0.13.24）。
+        """角标只表示已配置登录。读取配置或粘贴饼干不会向站点验证有效期。
 
         这样实现的依据是：角标是 :class:`StatusPill`，它建出来的时候就把文字
         **抄**走了 —— 只改 ``status_var`` 它不会跟着变。曾出现的
         「日志说登录成功、左上角还写未登录」就是这里：``status_var`` 变了、标没变。
         凡是动 ``settings.userhash`` 的地方，都从这一个出口过。
         """
-        logged_in = bool(self.settings.userhash)
-        text = "已登录" if logged_in else "未登录"
+        configured = bool(self.settings.userhash)
+        text = "已配置登录" if configured else "未登录"
         try:
             self.status_var.set(text)
         except tk.TclError:  # pragma: no cover - 窗口已经销毁
             return
         try:
-            self.status_pill.set(text, tone="ok" if logged_in else "muted")
+            self.status_pill.set(text, tone="accent" if configured else "muted")
         except tk.TclError:  # pragma: no cover - 同上
             pass
 
@@ -2049,11 +2049,11 @@ class App(
                 saved = self.save_settings(loud=True)
                 self.show_login_state()
                 if saved:
-                    self.log("登录成功，饼干已保存。")
+                    self.log("登录配置已保存。")
                 else:
                     messagebox.showwarning(
-                        "饼干能用，但登录状态没存下来",
-                        f"登录已经生效，可以正常导出了。\n\n但是设置写不进：\n{self.settings.config_path}\n\n"
+                        "登录配置没存下来",
+                        f"本次运行已应用饼干。\n\n但是设置写不进：\n{self.settings.config_path}\n\n"
                         "文件里存不下来这一条，重启程序要重新登录一次。"
                         "常见原因：程序所在的目录、或这个配置目录被限制写入"
                         "（被系统策略限制的程序目录、安全软件的受保护目录）。\n"

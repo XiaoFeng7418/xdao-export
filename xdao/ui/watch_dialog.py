@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
 from typing import TYPE_CHECKING
 
 from .. import theme, watch_list
 from ..cache import parse_thread_id
 from ..exporters import EXPORTERS
 from ..watcher import WatchTarget
-from ..widgets import Card
+from ..widgets import Card, Divider
 
 if TYPE_CHECKING:
     from .. import gui
+
+
+def _thread_label(target: WatchTarget) -> str:
+    """带站点的串号已经有前缀，避免显示为「No.B岛 …」。"""
+    label = target.label
+    return f"No.{label}" if label.isdecimal() else label
 
 
 class WatchDialog(tk.Toplevel):
@@ -27,93 +33,101 @@ class WatchDialog(tk.Toplevel):
         gui._set_dialog_appearance(self)
         self.app = app
         self.title("监控串更新")
-        # 高度要装下「列表 + 一行添加/间隔/校验 + 一行导入导出 + 一行开始监控」。
-        # 2026-10-01 加了导入/导出那一行之后必须同步加高，否则底下的按钮被裁掉
-        # （截图才看得出来：控件都在，就是看不见）。
-        self.geometry(f"{theme.gap(190)}x{theme.gap(130)}")
-        self.minsize(theme.gap(165), theme.gap(115))
+        scale = max(1.0, theme.font_scale())
+        width = min(self.winfo_screenwidth() - theme.gap(10), theme.gap(190 * scale))
+        height = min(self.winfo_screenheight() - theme.gap(20), theme.gap(130 * scale))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, theme.gap(165)), min(height, theme.gap(115)))
         self.transient(app.root)
 
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(2)))
         outer.pack(fill="both", expand=True)
 
-        ttk.Label(outer, text="监控列表", style="Section.TLabel").pack(
+        self._heading = tk.StringVar()
+        ttk.Label(outer, textvariable=self._heading, style="Section.TLabel").pack(
             anchor="w", pady=(0, theme.gap(2))
         )
         footer = ttk.Frame(outer)
         footer.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
-        ttk.Label(
-            card.body,
-            text="定时检查这些串：有新回复就自动导出；没有新回复只花一次请求。",
-            style="CardMuted.TLabel",
-            justify="left",
-        ).pack(anchor="w")
+        controls = ttk.Frame(card.body, style="Card.TFrame")
+        controls.pack(fill="x")
+        list_io = ttk.Frame(card.body, style="Card.TFrame")
+        list_io.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
 
-        list_frame = ttk.Frame(card.body, style="Card.TFrame")
-        list_frame.pack(fill="both", expand=True, pady=(theme.gap(2), 0))
+        self._table = ttk.Frame(card.body, style="Card.TFrame")
+        self._table.columnconfigure(0, weight=1)
+        self._table.rowconfigure(0, weight=1)
         columns = ("thread", "scope", "format", "state", "checked")
-        self.tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=6)
-        for key, text, width in (
-            ("thread", "串号", 95),
-            ("scope", "范围", 105),
-            ("format", "格式", 60),
-            ("state", "状态", 180),
-            ("checked", "最近检查", 95),
-        ):
-            self.tree.heading(key, text=text)
-            self.tree.column(
-                key, width=theme.gap(width / 4), minwidth=theme.gap(12),
-                anchor="w", stretch=key == "state",
-            )
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
-        scroll.pack(side="right", fill="y")
-        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree = ttk.Treeview(self._table, columns=columns, show="headings", height=6)
+        self._cell_font = font.Font(root=self, font=gui.BODY_FONT)
+        heading_font = font.Font(root=self, font=theme.font(theme.SIZE_SMALL, bold=True))
+        self._column_widths = {}
+        for key, text in zip(columns, ("串号", "范围", "格式", "状态", "最近检查"), strict=True):
+            width = heading_font.measure(text) + theme.gap(6)
+            self._column_widths[key] = width
+            self.tree.heading(key, text=text, anchor="w")
+            self.tree.column(key, width=width, minwidth=width, anchor="w", stretch=key == "state")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(self._table, orient="vertical", command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(self._table, orient="horizontal", command=self.tree.xview)
+
+        def horizontal_view(first: str, last: str) -> None:
+            horizontal.set(first, last)
+            if float(first) > 0 or float(last) < 1:
+                horizontal.grid(row=1, column=0, sticky="ew")
+            else:
+                horizontal.grid_remove()
+
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal_view)
+        self._empty = ttk.Label(
+            card.body, text="还没有监控串\n从主窗口添加串，或导入监控列表。",
+            style="CardMuted.TLabel", anchor="center", justify="center",
+        )
         # 双击一行也能改：列表里的条目常常是加完之后才发现格式/页数选错了。
-        self.tree.bind("<Double-1>", lambda _event: self._edit_selected())
+        self.tree.bind("<Double-1>", lambda event: self.tree.identify_row(event.y) and self._edit_selected())
         self.tree.bind("<Return>", lambda _event: self._edit_selected())
 
-        controls = ttk.Frame(footer)
-        controls.pack(fill="x")
-        add_button = ttk.Button(
+        ttk.Button(
             controls, text="添加输入框中的串", style="Secondary.TButton", command=self._add_from_input
+        ).pack(side="left")
+        self._remove_button = ttk.Button(
+            controls, text="移除选中", style="Card.Ghost.TButton", command=self._remove_selected
         )
-        remove_button = ttk.Button(
-            controls, text="移除选中", style="Secondary.TButton", command=self._remove_selected
-        )
-        edit_button = ttk.Button(
+        self._remove_button.pack(side="right")
+        self._edit_button = ttk.Button(
             controls, text="编辑选中", style="Secondary.TButton", command=self._edit_selected
         )
-        list_io = ttk.Frame(footer)
-        list_io.pack(fill="x", pady=(theme.gap(1.5), 0))
+        self._edit_button.pack(side="right", padx=(0, theme.gap(1.5)))
+        self.tree.bind("<<TreeviewSelect>>", self._sync_selection)
         export_button = ttk.Button(
             list_io, text="导出列表", style="Secondary.TButton", command=self._export_list
         )
         import_button = ttk.Button(
             list_io, text="导入列表", style="Secondary.TButton", command=self._import_list
         )
-        for index, button in enumerate((add_button, remove_button, edit_button)):
-            button.pack(side="left", padx=(theme.gap(1.5) if index else 0, 0))
         for button in (export_button, import_button):
             button.pack(side="right", padx=(theme.gap(1.5), 0))
-            button.lift()
+        ttk.Label(
+            list_io, text="有新回复时自动导出。", style="CardMuted.TLabel"
+        ).pack(side="left")
         schedule = ttk.Frame(footer)
-        schedule.pack(fill="x", pady=(theme.gap(1.5), 0))
+        schedule.pack(fill="x")
         ttk.Label(schedule, text="检查间隔（秒）", style="Muted.TLabel").pack(
             side="left", padx=(0, theme.gap(1))
         )
         self.interval_var = tk.StringVar(value=str(int(self.app.settings.watch_interval)))
-        ttk.Entry(schedule, textvariable=self.interval_var, width=7).pack(side="left")
+        ttk.Entry(schedule, textvariable=self.interval_var, width=7, font=gui.BODY_FONT).pack(side="left")
         self.verify_var = tk.BooleanVar(value=self.app.settings.verify_cached)
         ttk.Checkbutton(
             schedule,
-            text="校验老楼层改动（每轮多一次请求）",
+            text="校验旧楼层（每轮多一次请求）",
             variable=self.verify_var,
         ).pack(side="left", padx=(theme.gap(2.5), 0))
 
-        ttk.Separator(footer).pack(fill="x", pady=(theme.gap(2), theme.gap(1.5)))
+        Divider(footer).pack(fill="x", pady=(theme.gap(2), theme.gap(1.5)))
         actions = ttk.Frame(footer)
         actions.pack(fill="x")
         self.toggle_button = ttk.Button(actions, text="开始监控", command=self._toggle)
@@ -128,17 +142,35 @@ class WatchDialog(tk.Toplevel):
         )
 
         self.status_label.pack(side="left", fill="x", expand=True, padx=theme.gap(2))
+        gui.wrap_to_width(self.status_label, minimum=theme.gap(20))
         self.bind("<Escape>", lambda _event: self.destroy())
-        self._sync_toggle()
+        self._pending_poll: str | None = None
         self._poll()
+
+    def destroy(self) -> None:
+        if self._pending_poll:
+            self.after_cancel(self._pending_poll)
+            self._pending_poll = None
+        super().destroy()
 
     # ---------- 列表维护 ----------
 
+    def _sync_selection(self, _event=None) -> None:
+        count = len(self.tree.selection())
+        self._edit_button.configure(state="normal" if count == 1 else "disabled")
+        self._remove_button.configure(state="normal" if count else "disabled")
+
     def _refresh(self) -> None:
-        selection = self.tree.selection()
-        focused = self.tree.focus()
-        scroll_start, _ = self.tree.yview()
-        self.tree.delete(*self.tree.get_children())
+        # 只更新有变化的行。整表删掉重建会打断键盘选择，并让横向滚动位置跳回开头。
+        stale = set(self.tree.get_children())
+        self._heading.set(f"监控列表 · {len(self.app.watch_targets)} 个串")
+        # 空列表时把表格和两条滚动条一起隐藏，避免 Tab 仍能进入表格。
+        if self.app.watch_targets and not self._table.winfo_manager():
+            self._empty.pack_forget()
+            self._table.pack(fill="both", expand=True, pady=(theme.gap(2), 0))
+        elif not self.app.watch_targets and not self._empty.winfo_manager():
+            self._table.pack_forget()
+            self._empty.pack(fill="both", expand=True, pady=(theme.gap(2), 0))
         for target in self.app.watch_targets:
             _, ext, _ = EXPORTERS.get(target.format_key, EXPORTERS["html"])
             if target.include_hashes:
@@ -155,16 +187,25 @@ class WatchDialog(tk.Toplevel):
                 if target.last_check
                 else "—"
             )
-            self.tree.insert(
-                "",
-                "end",
-                iid=str(id(target)),
-                values=(f"No.{target.label}", scope, ext.lstrip("."), target.state, checked),
-            )
-        self.tree.selection_set(*(iid for iid in selection if self.tree.exists(iid)))
-        if focused and self.tree.exists(focused):
-            self.tree.focus(focused)
-        self.tree.yview_moveto(scroll_start)
+            state = "待检查" if target.state == "unknown" else target.state
+            values = (_thread_label(target), scope, ext.lstrip("."), state, checked)
+            iid = str(id(target))
+            if iid in stale:
+                stale.remove(iid)
+                if self.tree.item(iid, "values") == values:
+                    continue
+                self.tree.item(iid, values=values)
+            else:
+                self.tree.insert("", "end", iid=iid, values=values)
+            # 实际字宽包括 B 岛前缀及「最多 N 页」，窄屏用横向滚动保留完整值。
+            for key, value in zip(self._column_widths, values, strict=True):
+                width = self._cell_font.measure(value) + theme.gap(4)
+                if width > self._column_widths[key]:
+                    self._column_widths[key] = width
+                    self.tree.column(key, width=width, minwidth=width)
+        if stale:
+            self.tree.delete(*stale)
+        self._sync_selection()
 
     def _add_from_input(self) -> None:
         urls = self.app._collect_urls()
@@ -202,6 +243,8 @@ class WatchDialog(tk.Toplevel):
         if not selected:
             messagebox.showinfo("提示", "请先选中一条要修改的监控。", parent=self)
             return
+        if len(selected) > 1:
+            return  # 回车操作与禁用的「编辑选中」按钮保持一致。
         chosen = str(selected[0])
         target = next((t for t in self.app.watch_targets if str(id(t)) == chosen), None)
         if target is None:
@@ -333,7 +376,9 @@ class WatchDialog(tk.Toplevel):
         if self.app._watching:
             self.status_var.set(f"监控进行中（{len(self.app.watch_targets)} 个串）")
         self._refresh()
-        self.after(1500, self._poll)
+        if self._pending_poll:
+            self.after_cancel(self._pending_poll)
+        self._pending_poll = self.after(1500, self._poll)
 
 
 class WatchEditDialog(tk.Toplevel):
@@ -356,9 +401,14 @@ class WatchEditDialog(tk.Toplevel):
         self.app = dialog.app
         self.list_dialog = dialog
         self.target = target
-        self.title(f"编辑监控 · No.{target.label}")
-        self.geometry("560x340")
-        self.minsize(520, 320)
+        thread = _thread_label(target)
+        self.title(f"编辑监控 · {thread}")
+        # 留出两行提示的位置，按钮和卡片间距只随 DPI 缩放。
+        extra = max(0.0, theme.font_scale() - 1.0)
+        width = min(self.winfo_screenwidth() - theme.gap(10), theme.gap(140 + 60 * extra))
+        height = min(self.winfo_screenheight() - theme.gap(20), theme.gap(86 + 40 * extra))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, theme.gap(130)), min(height, theme.gap(80 + 40 * extra)))
         self.transient(dialog)
 
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
@@ -367,15 +417,24 @@ class WatchEditDialog(tk.Toplevel):
         card.pack(fill="both", expand=True)
         body = card.body
 
+        # 先给保存操作留位，避免大字号说明文本挤掉整行按钮。
+        buttons = ttk.Frame(body, style="Card.TFrame")
+        buttons.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
+        ttk.Button(buttons, text="保存", command=self._save).pack(side="right")
+        ttk.Button(
+            buttons, text="取消", style="Secondary.TButton", command=self.destroy
+        ).pack(side="right", padx=(0, theme.gap(1.5)))
+
         # 串号：只读。label 是"从网址里认出来的串号"，不是用户输入。
         header = ttk.Frame(body, style="Card.TFrame")
         header.pack(fill="x")
-        ttk.Label(header, text=f"No.{target.label}", style="CardHeading.TLabel").pack(side="left")
+        ttk.Label(header, text=thread, style="CardHeading.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="串号不能在这里改（换串请移除后重加）",
+            text="换串请移除后重加",
             style="CardMuted.TLabel",
-        ).pack(side="left", padx=(theme.gap(1.5), 0))
+        ).pack(side="right")
+        Divider(body).pack(fill="x", pady=(theme.gap(2), 0))
 
         form = ttk.Frame(body, style="Card.TFrame")
         form.pack(fill="x", pady=(theme.gap(2), 0))
@@ -390,6 +449,7 @@ class WatchEditDialog(tk.Toplevel):
         self.scope_box = ttk.Combobox(
             form,
             state="readonly",
+            font=gui.BODY_FONT,
             values=[text for _, text in self.SCOPES],
         )
         self.scope_box.grid(row=0, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
@@ -406,6 +466,7 @@ class WatchEditDialog(tk.Toplevel):
         self.format_box = ttk.Combobox(
             form,
             state="readonly",
+            font=gui.BODY_FONT,
             values=[EXPORTERS[key][0] for key in self._format_keys],
         )
         self.format_box.grid(row=1, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
@@ -421,6 +482,7 @@ class WatchEditDialog(tk.Toplevel):
         self.image_box = ttk.Combobox(
             form,
             state="readonly",
+            font=gui.BODY_FONT,
             values=list(gui.IMAGE_MODE_LABELS),
         )
         self.image_box.grid(row=2, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
@@ -430,19 +492,18 @@ class WatchEditDialog(tk.Toplevel):
             else 0
         )
 
-        label(3, "最多抓几页")
+        label(3, "最多页数")
         self.pages_var = tk.StringVar(value=str(target.max_pages) if target.max_pages else "")
         pages_row = ttk.Frame(form, style="Card.TFrame")
         pages_row.grid(row=3, column=1, sticky="ew")
-        ttk.Entry(pages_row, textvariable=self.pages_var, width=8).pack(side="left")
+        ttk.Entry(pages_row, textvariable=self.pages_var, width=8, font=gui.BODY_FONT).pack(side="left")
         ttk.Label(
-            pages_row, text=gui.MAX_PAGES_HINT, style="CardMuted.TLabel"
+            pages_row, text="留空或填 0 表示不限", style="CardMuted.TLabel"
         ).pack(side="left", padx=(theme.gap(1.5), 0))
 
         note = ttk.Label(
             body,
-            text="「指定饼干」用的是主窗口「只看指定饼干」里那串号；监控每隔一段检查一次，"
-            "检查间隔在主窗口的监控页里调。",
+            text="选择「指定饼干」时，将使用主窗口「筛选与范围」中填写的饼干。",
             style="CardMuted.TLabel",
             justify="left",
             wraplength=theme.gap(84),
@@ -450,15 +511,9 @@ class WatchEditDialog(tk.Toplevel):
         note.pack(fill="x", pady=(theme.gap(2), 0))
         gui.wrap_to_width(note, minimum=theme.gap(60))
 
-        buttons = ttk.Frame(body, style="Card.TFrame")
-        buttons.pack(fill="x", pady=(theme.gap(2), 0))
-        ttk.Button(buttons, text="保存", command=self._save).pack(side="right")
-        ttk.Button(
-            buttons, text="取消", style="Secondary.TButton", command=self.destroy
-        ).pack(side="right", padx=(0, theme.gap(1.5)))
-
         self.bind("<Escape>", lambda _event: self.destroy())
         self._sync_image_mode()
+        self.scope_box.focus_set()
 
     # ---------- 内部 ----------
 
@@ -482,8 +537,7 @@ class WatchEditDialog(tk.Toplevel):
         if scope_key == "hashes" and not self.app.parse_hashes():
             messagebox.showwarning(
                 "提示",
-                "「指定饼干」要用主窗口「只看指定饼干」里填的串号。\n"
-                "先在那里填好，再回来选这一项。",
+                "请先在主窗口「筛选与范围」中填写「指定饼干」，再回来保存。",
                 parent=self,
             )
             return

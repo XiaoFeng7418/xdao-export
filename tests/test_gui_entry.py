@@ -4183,7 +4183,7 @@ def test_watch_edit_refuses_the_hashes_scope_without_any_hash(dialog_root, artif
         edit._save()
 
         assert calls and calls[0][0] == "showwarning"
-        assert "「指定饼干」要用主窗口「只看指定饼干」里填的串号" in calls[0][2]
+        assert "请先在主窗口「筛选与范围」中填写「指定饼干」" in calls[0][2]
         assert app.persisted == 0
         assert edit.winfo_exists(), "没保存就不该关窗，用户还要改回来"
     finally:
