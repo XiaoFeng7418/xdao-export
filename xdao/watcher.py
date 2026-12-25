@@ -499,9 +499,9 @@ def watch_forever(
 ) -> None:
     """后台循环：每 interval 秒检查一轮，直到 stop_event 被设置。
 
-    默认立即检查；CLI 已经单独跑过首轮时传 wait_first=True，避免启动时连查两次。
-    ``notifier`` 不为空时，检查出更新的串会同时弹一条桌面通知
-    （节流由 :class:`~xdao.notifications.Notifier` 负责）。
+    默认立即检查。命令行已完成首轮检查时，传入 ``wait_first=True`` 可等待一个间隔再检查。
+    传入 ``notifier`` 后，:func:`notify_result` 判断是否发送桌面通知，
+    :class:`~xdao.notifications.Notifier` 控制发送频率。
     ``browser_path`` / ``pdf_options`` / ``font_size`` / ``page_workers`` 与
     :func:`check_once` 同义。
     """

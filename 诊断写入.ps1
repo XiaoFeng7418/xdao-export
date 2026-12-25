@@ -5,15 +5,12 @@
 #   2. 在 PowerShell 里执行：
 #        powershell -ExecutionPolicy Bypass -File "诊断写入.ps1"
 #
-# 它只做三件事：在几个目录里试建一个临时文件、读一下目录权限、把结果打印出来。
-# 不会改任何设置、不会删任何东西（试建的文件立刻删掉）。
-#
-# v0.5.3 起：结果同时写进同目录/桌面上的 诊断结果-日期.txt。
-# 因为很多用户的系统把 PowerShell 窗口设成"结束就关"，打印出来的内容根本来不及看。
+# 读取系统信息和目录权限，在各目录尝试写入并删除测试文件。
+# 诊断结果在控制台显示，并尝试保存为带时间戳的文本报告。
 
 $ErrorActionPreference = 'Continue'
 
-# ---------- 先把输出抄一份到文件：窗口关了也还有据可查 ----------
+# 暂存输出，检查结束后统一写入报告。
 $script:logLines = New-Object System.Collections.Generic.List[string]
 $script:logPath = $null
 
@@ -64,7 +61,7 @@ Get-CimInstance Win32_LogicalDisk | ForEach-Object {
     Write-Line ("  {0}  {1,-6} 剩余 {2:N1} GB  {3}" -f $_.DeviceID, $fs, ($_.FreeSpace / 1GB), $note)
 }
 
-# 用户实际用过的导出目录：默认值 + 配置里记着的 + 桌面/文档（受控文件夹访问的保护范围）
+# 读取配置中的导出和缓存目录，另检查可能受保护的桌面和文档目录。
 $desktop = [Environment]::GetFolderPath('Desktop')
 $docs = [Environment]::GetFolderPath('MyDocuments')
 $configPath = Join-Path $env:APPDATA 'xdao-export\config.json'
@@ -79,7 +76,7 @@ if (Test-Path -LiteralPath $configPath) {
     }
 }
 
-# 各个盘符的根目录：不写死盘符，用户机器上有几个盘就测几个
+# 将各文件系统驱动器的根目录加入测试列表。
 $targets = @()
 foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root })) {
     $targets += ($drive.Root)

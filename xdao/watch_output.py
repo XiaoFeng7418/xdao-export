@@ -103,7 +103,7 @@ def choose_output(
     slot = previous.get("slot", 0)
     if type(slot) is not int or not 0 <= slot < 100:
         slot = 0
-    # 优先沿用自己的编号。编号放在标题前，长标题截短后也不会重新撞名。
+    # 优先沿用上次的文件编号。编号置于标题前，避免截短标题后重名。
     for offset in range(100):
         number = (slot + offset) % 100
         template = f"No.{{id}} ({number}) {{title}}" if number else None

@@ -224,7 +224,7 @@ class FileActions:
         self.cache_info_var.set(f"正在清理缓存… {cache_dir}")
         self.log(f"正在核对并清理缓存：{cache_dir}")
         try:
-            # 关窗后仍让已确认的清理自然结束，避免删了分页却来不及清理图片。
+            # 关闭窗口后继续清理，避免只删除分页缓存而遗漏图片。
             gui.threading.Thread(target=work, daemon=False).start()
         except RuntimeError as exc:
             self._clearing_cache = False

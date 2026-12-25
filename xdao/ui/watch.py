@@ -101,8 +101,6 @@ def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bo
 class WatchController:
     """监控任务与主线程消息轮询。"""
 
-    # ---------- 监控 ----------
-
     def refresh_watch_status(self) -> None:
         from .. import gui
 

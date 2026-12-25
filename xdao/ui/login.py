@@ -335,7 +335,7 @@ class LoginDialog(tk.Toplevel):
         )
         self.login_button.pack(side="right")
 
-        # 所有登录方式共用保存选项，表单滚动时也要让用户看见它。
+        # 各登录方式共用的保存选项固定在表单滚动区外。
         footer = ttk.Frame(frame)
         footer.pack(side="bottom", fill="x")
         can_remember = not self.settings.load_failed

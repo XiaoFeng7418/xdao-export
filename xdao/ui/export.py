@@ -60,8 +60,6 @@ def _issue_label(pages: bool, image_count: int) -> str:
 class ExportController:
     """导出队列、取消和完成通知。"""
 
-    # ---------- 导出 ----------
-
     def _collect_urls(self) -> list[str]:
         return [
             line.strip()
