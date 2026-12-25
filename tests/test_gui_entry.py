@@ -2959,6 +2959,27 @@ def test_settings_dialog_saves_skip_existing(dialog_root, artifacts_dir):
     assert saved["skip_existing"] is True
 
 
+@pytest.mark.parametrize(("scope", "authors", "summary"), [
+    ("all", " , ", "所有人发言"),
+    ("po", "", "仅 PO 发言"),
+    ("all", "sampleA, sampleA", "只导出指定的 1 位作者"),
+    ("po", "sampleA 0, sampleB", "只导出指定的 3 位作者"),
+])
+def test_export_log_shows_active_author_filter_without_names(artifacts_dir, monkeypatch, scope, authors, summary):
+    _patch_gui_export(monkeypatch)
+    settings = AppSettings(_path=artifacts_dir / "config.json")
+    settings.userhash = "TESTHASH"
+    app = _FakeApp(settings, artifacts_dir / "out")
+    app.scope_var.set(scope)
+    app.parse_hashes = lambda: settings.parse_hashes(authors)
+    gui.App.start(app, ["50000001"])
+    start, = (line for line in app.logs if line.startswith("开始导出："))
+    assert summary in start
+    assert all(name not in line for name in ("sampleA", "sampleB") for line in app.logs)
+    if authors.startswith("sample"):
+        assert "所有人发言" not in start and "仅 PO 发言" not in start
+
+
 def test_gui_export_passes_skip_existing_and_says_so(artifacts_dir, monkeypatch):
     """将跳过已有文件的选项传给导出器，并在日志中说明。"""
     _patch_gui_export(monkeypatch)

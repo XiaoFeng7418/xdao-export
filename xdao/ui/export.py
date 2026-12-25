@@ -180,8 +180,11 @@ class ExportController:
         self.progress_bar.start(12)
         self.progress_var.set("开始导出…")
         gui.App._present_activity(self, "准备中", "正在准备抓取与导出", "accent")
+        authors = "仅 PO 发言" if scope == "po" else "所有人发言"
+        if include_hashes:
+            authors = f"只导出指定的 {len(include_hashes)} 位作者的发言"
         self.log(
-            f"开始导出：{len(urls)} 个串，格式 {format_key}，"
+            f"开始导出：{len(urls)} 个串，格式 {format_key}，{authors}，"
             f"缓存 {'启用' if use_cache else '关闭'}。"
         )
         self.log(f"导出目录：{output_dir}")
