@@ -289,13 +289,12 @@ def clean_fake_sessions():
 
 @pytest.fixture(autouse=True)
 def no_real_live_windows_for_dialog(monkeypatch):
-    """隔离本机的浏览器窗口、进程与资料目录。
+    """隔离本机浏览器，防止残留的端口文件使对话框连接已有窗口。
 
-    残留的端口文件可能让对话框误连已有窗口，跳过模拟页面的初始化。
-    需要验证窗口发现逻辑的测试可单独覆盖这些默认值。
+    窗口发现用例可覆盖默认返回值。
     """
     monkeypatch.setattr(browser_login, "live_browser_dirs", lambda profile: [])
-    # 并行用例留下的端口文件会触发 12 秒的等待。清理模拟进程时也无需探测端口。
+    # 跳过启动和清理模拟进程时的端口探测。
     monkeypatch.setattr(browser_login, "wait_for_attachable_window", lambda profile, *, expect: [])
     monkeypatch.setattr(browser_login, "_profile_in_use", lambda profile: False)
     # 进程查询直接导入 subprocess，须单独隔离以免启动 PowerShell。
@@ -326,19 +325,13 @@ def no_real_live_windows_for_dialog(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def assume_live_cookies(monkeypatch):
-    """默认模拟站点验证通过，避免对话框测试依赖网络。
-
-    验证逻辑由使用模拟客户端的用例单独覆盖。
-    """
+    """默认模拟验证通过。验证逻辑由模拟客户端单独测试。"""
     monkeypatch.setattr(gui, "verify_userhash_live", lambda client, value: None)
 
 
 @pytest.fixture(autouse=True)
 def no_real_http_leaf_cookie(monkeypatch):
-    """隔离站点的 HTTP 请求，默认返回空结果和空诊断。
-
-    需要验证 HTTP 结果的测试可单独覆盖此设置。
-    """
+    """用空结果和空诊断替代站点 HTTP 请求，允许用例单独覆盖。"""
     monkeypatch.setattr(
         browser_login,
         "apply_leaf_cookie_over_http",
@@ -348,10 +341,9 @@ def no_real_http_leaf_cookie(monkeypatch):
 
 @pytest.fixture
 def install_browser_shim(monkeypatch, artifacts_dir):
-    """安装浏览器替身并返回进程模块。``exit_immediately`` 模拟启动后立即退出。
+    """默认仅提供一个模拟浏览器，使重试次数与本机安装情况无关。
 
-    默认只提供一个候选，避免本机安装情况影响重试次数。指定 ``other_browser``
-    可验证首个候选启动失败后的切换行为。
+    ``exit_immediately`` 模拟启动后立即退出，``other_browser`` 指定备用浏览器。
     """
 
     def install(
@@ -444,7 +436,7 @@ def open_dialog(root_window, artifacts_dir):
         pass
 
 
-# ---------- 小工具 ----------
+# ---------- Tk 事件循环与会话查询 ----------
 
 
 def _pump(root: tk.Tk, seconds: float = 0.1) -> None:
@@ -456,10 +448,7 @@ def _pump(root: tk.Tk, seconds: float = 0.1) -> None:
 
 
 def _wait_for(root: tk.Tk, predicate, timeout: float = 20.0) -> bool:
-    """驱动 Tk 事件循环，等待指定条件成立。
-
-    默认超时与 ``test_gui_entry._wait_until`` 一致，为候选浏览器重试和线程调度留出时间。
-    """
+    """处理 Tk 事件直到条件成立，超时时间包含浏览器重试和线程调度。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         root.update()
@@ -638,8 +627,7 @@ def test_explicit_browser_in_the_settings_is_the_one_that_gets_used(
     chosen = open_dialog.set_explicit_browser()  # type: ignore[attr-defined]
 
     dialog = open_dialog()
-    # 名称在 browser.start() 前入队。需同时等到名称显示和模拟进程创建，
-    # 避免主线程在 Popen 记录调用前就开始断言。
+    # 名称在 browser.start() 前入队，显示后仍需等待模拟进程创建。
     assert _wait_for(
         root_window,
         lambda: "浏览器：" in dialog.browser_note_var.get()
@@ -680,9 +668,7 @@ def test_pasting_a_cookie_while_the_browser_starts_leaves_no_orphan_process(
 ):
     """切换到手动粘贴时，后台线程应清理尚在启动的浏览器。
 
-    暂停模拟的 ``Popen``，在 ``LoginBrowser.process`` 仍为 None 时取消登录。
-    此时主线程无法终止进程，只有后台线程能在启动后完成清理。
-    还需确认后台线程确实执行了清理，避免进程列表为空时 ``all([])`` 也通过。
+    暂停模拟的 ``Popen``，使取消操作发生在主线程取得进程句柄之前。
     """
     release = threading.Event()
     shim = install_browser_shim(popen_release=release)
@@ -701,11 +687,11 @@ def test_pasting_a_cookie_while_the_browser_starts_leaves_no_orphan_process(
 
     assert shim.popen_entered.wait(timeout=10.0), "后台线程未调用进程启动接口"
     main_thread = threading.get_ident()
-    # 取消会经 _shutdown() 和 _release() 清空 dialog._thread，须先保存引用以便 join。
+    # 取消操作会清空 dialog._thread，提前保留引用以等待线程退出。
     thread = dialog._thread
     assert thread is not None, "登录窗口缺少后台线程"
 
-    dialog._manual_userhash()  # 进程尚未创建，主线程无法清理
+    dialog._manual_userhash()
 
     assert dialog.userhash == FAKE_USERHASH
     assert dialog._stop.is_set()
@@ -714,8 +700,8 @@ def test_pasting_a_cookie_while_the_browser_starts_leaves_no_orphan_process(
 
     release.set()  # 允许进程启动，触发后台线程的取消检查
 
+    # 先确认进程已创建，防止空列表通过后面的 all 检查。
     assert _wait_for(root_window, lambda: bool(shim.processes), timeout=10.0)
-    # 直接 join 后台线程，避免 Tk 轮询争用执行时间。确认线程退出后再检查清理结果。
     thread.join(timeout=30.0)
     assert not thread.is_alive(), "取消后后台线程未退出"
     assert all(process.returncode is not None for process in shim.processes)
@@ -842,8 +828,7 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
     session.pages = {login_url: login_page}
     session.cookies = []
 
-    # 测试线程设置页面状态前，后台线程可能已发出第一条提示。
-    # 明确等待登录页提示，避免把其他非空消息当作目标状态。
+    # 页面初始化前可能已有其他消息，需等待登录页对应的提示。
     assert _wait_for(
         root_window, lambda: dialog.hint_var.get() == "请在当前浏览器窗口完成 X 岛登录。", timeout=10.0
     ), f"诊断未显示页面仍停在登录页：{dialog.hint_var.get()!r}"
@@ -856,7 +841,7 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
     ], "等待登录时不应离开登录页"
     assert "在当前浏览器窗口完成 X 岛登录" in dialog.hint_var.get()
 
-    # 只更新一次模拟登录状态，防止测试反复重设地址，干扰对话框自身的页面判断。
+    # 只更新一次，后续地址变化由对话框控制。
     for item in _dialog_sessions():
         item.pages = {login_url: login_page}
         item.cookies = [
@@ -1424,16 +1409,16 @@ def test_the_wait_extends_itself_while_the_browser_is_still_open(
         timeout=15.0,
     ), "延长等待结束后未提示超时"
     waited = time.monotonic() - started
-    # 首轮与两次延长等待各 0.6 秒，总计至少 1.8 秒。
+    # 首次等待和两次延长等待各 0.6 秒。
     assert waited > 3 * 0.6, f"等待时间过短，实际仅 {waited:.1f} 秒"
-    # 上限为 Tk 事件循环和线程调度预留余量，避免高负载下产生误报。
+    # 上限包含 Tk 事件循环和线程调度的耗时。
     assert waited < 4 * 0.6 + 6.0, f"等待时间超过上限：{waited:.1f} 秒"
 
 
 def test_the_diagnosis_joins_what_the_program_learned() -> None:
     """诊断信息应按可用内容组合浏览器 Cookie 状态和站点响应。"""
     dialog = object.__new__(gui.BrowserLoginDialog)  # 仅测试文本组合，无需创建窗口
-    dialog._jar_note = ""  # 跳过构造函数后需补齐初始状态
+    dialog._jar_note = ""
     dialog._http_note = ""
     assert dialog._diagnosis() == ""
     dialog._jar_note = "浏览器饼干：PHPSESSID（缺少 userhash）。"
@@ -2057,10 +2042,7 @@ def test_the_http_path_is_throttled_by_time_not_by_the_jar(
 def test_the_http_path_keeps_trying_even_when_nothing_changes(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """Cookie 未发生变化时，达到重试间隔也应再次请求。
-
-    将间隔缩短至 0.05 秒，单独验证按时间触发的重试。
-    """
+    """Cookie 保持不变时，重试间隔到期后仍应再次请求。"""
     monkeypatch.setattr(gui, "BROWSER_LEAF_HTTP_SECONDS", 0.05)
     open_dialog()
     home = f"{browser_login.COOKIE_SITE}/Member/User/Index/index.html"
@@ -2246,10 +2228,7 @@ class _StubBrowserLoginDialog(tk.Toplevel):
 def test_errors_while_reading_cookies_land_in_the_dialog(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """连续读取失败达到上限后，对话框应显示错误。
-
-    将失败上限设为 1，以便单独检查最终提示。短暂失败后的恢复由重试测试覆盖。
-    """
+    """读取失败达到上限时，对话框应显示错误并允许重试。"""
     monkeypatch.setattr(gui, "BROWSER_READ_RETRY_LIMIT", 1)
     dialog = open_dialog()
 
@@ -2269,10 +2248,7 @@ def test_errors_while_reading_cookies_land_in_the_dialog(
 
 
 def _session_methods_used_by_library() -> set[str]:
-    """通过语法树收集浏览器模块对 ``session`` 直接调用的方法名。
-
-    仅匹配 ``session.method(...)`` 形式的调用，上下文管理协议另行检查。
-    """
+    """仅收集 ``session.method(...)`` 形式的直接调用，上下文管理协议另行检查。"""
     tree = ast.parse(Path(browser_login.__file__).read_text(encoding="utf-8"))
     used: set[str] = set()
     for node in ast.walk(tree):
@@ -2536,7 +2512,7 @@ def test_the_whole_browser_jar_is_carried_before_verifying(
 def test_fake_session_covers_every_method_the_library_calls_on_a_session():
     """会话替身应支持浏览器模块调用的所有方法及上下文管理协议。"""
     used = _session_methods_used_by_library()
-    # 先检查调用集合包含已知方法，避免源码匹配失效时遗漏缺失的接口。
+    # 用已知方法确认语法树匹配仍然有效。
     assert {"call", "current_url", "evaluate", "read_cookies"} <= used, used
     missing = sorted(name for name in used if not callable(getattr(_FakeSession, name, None)))
     assert not missing, f"模拟会话缺少被调用的方法：{missing}"

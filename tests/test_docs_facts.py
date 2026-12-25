@@ -1,16 +1,8 @@
 # -*- coding: utf-8 -*-
-"""文档里写死的「有多少个用例」必须和真实收集数一致。
+"""核对文档中的测试数量和发布说明索引。
 
-设置该检查的依据是：这类数字是「当前状态」式声明，改起来又没人提醒 —— 2026-10-02 查的时候，
-``HANDOFF.md`` 那张测试表里有 5 个文件根本没进表、7 个文件的项数还是旧的，加起来差了 145 项；
-``README.md`` 的目录树里还写着「1119 个离线单元测试（1113 通过，另 6 个运行环境用例默认跳过）」，
-那时实际已经是 1266 项。谁都不会因为「地图少了一页」而报错，所以这里拿
-``pytest --collect-only -q`` 的真实收集数逐处核一遍。
-
-数字怎么来的：跑一次 ``--collect-only``（只收集、不执行），按文件归组数一遍。
-收集数与平台无关（唯一一处 ``if os.name == "nt"`` 只是选了一个错误对象，不是条件定义用例）。
-能被跨平台核对的只有「总数」与「通过 + 跳过 = 总数」这类算术关系 ——
-运行环境 Windows 上实际通过多少，Linux CI 上核不了（Tk 相关用例在无显示环境下会多跳过一些）。
+各平台按 pytest 收集结果核对用例总数。无显示环境时部分 Tk 用例会跳过，
+因此只检查 README 中通过数与跳过数之和是否等于总数。
 """
 
 from __future__ import annotations
@@ -27,27 +19,22 @@ ROOT = Path(__file__).resolve().parents[1]
 HANDOFF = ROOT / "HANDOFF.md"
 README = ROOT / "README.md"
 
-#: 表里的一行：``│  ├─ test_cache.py   说明（48）`` / ``│  └─ test_window.py 说明（36，需真 Tk）``
+# HANDOFF 的目录树按行列出测试文件及说明。
 TREE_LINE = re.compile(r"^│\s*[├└]─\s*(test_[a-z0-9_]+\.py)\s+(.*)$")
-#: 项数的两种写法：``（48）`` / ``PDF 实际运行环境渲染 4 条（……）``
+# 兼容括号内的数量和正文中的「N 条」。
 COUNT_PAREN = re.compile(r"（(\d+)")
 COUNT_TIAO = re.compile(r"(\d+) 条")
-#: 表头那句：``单元测试 N 项（……）``
 SUMMARY_COUNT = re.compile(r"单元测试\s*(\d+)\s*项")
-#: ``README.md`` 目录树里那句：``tests/   1119 个离线单元测试（1113 通过，另 6 项默认跳过）``
 README_TESTS_LINE = re.compile(r"tests/\s+(\d+) 个离线单元测试（(\d+) 通过，另 (\d+) 项默认跳过）")
-#: ``HANDOFF.md`` 第二节那句：``其中界面相关的 144 项（`test_theme.py` / `test_window.py` / …）``
-#: v0.13.51 补上这个检查：那串数字不在测试表里（表只管逐文件），加删界面用例时没人提醒
-#: —— v0.13.51 给 ``test_gui_browser_login.py`` 加了 4 条，这句就漏成了旧数（140）。
 UI_SECTION = re.compile(r"界面相关的\s*(\d+)\s*项（([^）]*)）")
 
-#: 表里至少该有这么多行 —— 防「一行都没解析到」的假绿
+# 目录树格式变化时，过少的匹配行可能意味着解析失败。
 MIN_ENTRIES = 25
 
 
 @lru_cache(maxsize=1)
 def _collected_counts() -> dict[str, int]:
-    """跑一次 ``pytest --collect-only -q``，按文件数用例。"""
+    """按文件统计 pytest 收集的用例数。"""
     finished = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q"],
         cwd=ROOT,
@@ -70,7 +57,7 @@ def _collected_counts() -> dict[str, int]:
 
 
 def _documented_table() -> dict[str, int]:
-    """解析 ``HANDOFF.md`` 的测试表，返回 ``{文件名: 表里写的项数}``。"""
+    """读取 HANDOFF.md 中各测试文件的用例数。"""
     documented: dict[str, int] = {}
     problems: list[str] = []
     for number, line in enumerate(HANDOFF.read_text(encoding="utf-8").splitlines(), 1):
@@ -119,8 +106,7 @@ def test_the_handoff_summary_count_matches_the_collected_total() -> None:
         f"HANDOFF.md 写的是「单元测试 {documented} 项」，实际收集到 {total} 项。改法同上。"
     )
 
-    # 同一节里那句「其中界面相关的 N 项」也要对上（它不在测试表里，所以单独核）：
-    # N 必须等于它自己列的那几个文件的实际收集数之和。
+    # 界面用例在表外单独汇总，按该段列出的文件核对。
     section = UI_SECTION.search(text)
     assert section, "HANDOFF.md 第二节应当写明「其中界面相关的 N 项（…）」并列出是哪几个文件"
     names = re.findall(r"test_[a-z0-9_]+\.py", section.group(2))
@@ -162,7 +148,7 @@ def test_release_index_lists_each_version_once_in_descending_order() -> None:
     assert links == [(v, f"docs/releases/RELEASE_NOTES_v{v}.md") for v in versions]
 
 
-if __name__ == "__main__":  # pragma: no cover - 手动跑时给个人看的汇总
+if __name__ == "__main__":  # pragma: no cover - 命令行汇总
     for name, count in sorted(_documented_table().items()):
         print(f"{name}  表里 {count}  实际 {_collected_counts().get(name, '—')}")
     print(f"一共 {sum(_collected_counts().values())} 项")

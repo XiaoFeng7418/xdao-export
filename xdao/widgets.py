@@ -1,11 +1,4 @@
-"""自定义控件：ttk 做不出圆角，所以几个关键部件用 Canvas 手绘。
-
-设计原则（改动前先读）：
-- 每个控件自带 ``<Configure>`` 重绘，容器缩放时不需要调用方干预；
-- 颜色一律从 :mod:`xdao.theme` 的当前配色取，不在本文件里写死色值；
-- 不给控件加"必须调用某个方法才会显示"的前提，构造完就是最终样子；
-- 全部是 ``tk`` 级别控件（不是 ttk），因为要自定义绘制。
-"""
+"""经典界面的 Tk 控件，使用当前主题配色绘制圆角和状态图标。"""
 
 from __future__ import annotations
 
@@ -16,7 +9,7 @@ from . import theme
 
 
 def round_rect_points(x1: float, y1: float, x2: float, y2: float, r: float) -> list[float]:
-    """圆角矩形的多边形顶点（配 ``smooth=True`` 用，Tk 会自己把角抹圆）。"""
+    """返回圆角矩形各边的切点和顶点，半径不超过短边的一半。"""
     r = max(0.0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
     return [
         x1 + r, y1,
@@ -35,9 +28,8 @@ def round_rect_points(x1: float, y1: float, x2: float, y2: float, r: float) -> l
 
 
 def draw_round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r: float, **kwargs) -> int:
-    """在画布上画一个圆角矩形。"""
-    # Tk 的默认平滑曲线从相邻点的中点起弧，实际半径只有设定值的一半。
-    # 每边一段直线加一段四分之一圆的三次贝塞尔近似，切点恰好落在指定位置。
+    """在画布上绘制圆角矩形并返回图形 ID。"""
+    # Tk 默认从相邻点的中点起弧，改用三次贝塞尔曲线让圆弧从指定切点开始。
     points = round_rect_points(x1, y1, x2, y2, r)
     points.extend(points[:2])
     path = points[:2]
@@ -53,16 +45,9 @@ def draw_round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r: float, **kwargs) -> in
 
 
 class Card(tk.Frame):
-    """圆角卡片：自身是普通 Frame，内容放进 ``.body``。
+    """将子控件放在 ``body`` 中。默认高度随内容调整，``stretch`` 使内容填满卡片。
 
-    用法::
-
-        card = Card(parent)
-        card.pack(fill="x")
-        ttk.Label(card.body, text="标题", style="CardHeading.TLabel").pack(anchor="w")
-
-    ``accent`` 为真时，卡片底部会有一条主色短线，用来标记"当前卡片"。
-    ``subtle`` 只保留表面底色，适合次级分组。
+    ``accent`` 在底部添加强调线，``subtle`` 隐藏描边。
     """
 
     def __init__(
@@ -90,9 +75,7 @@ class Card(tk.Frame):
         self._canvas.pack(fill="both", expand=True)
         self._host: tk.Frame | None = None
         if stretch:
-            # 画布里的窗口默认只有「请求尺寸」，不会跟着画布长高，于是
-            # 想撑满的文本区永远只拿到请求高度。中间垫一个铺满画布的
-            # 容器，body 再放进容器里 expand，就能真正长到卡片底部。
+            # 内嵌窗口默认只占请求高度。让容器随画布缩放，body 才能向下扩展。
             self._host = tk.Frame(self._canvas, bg=pal.surface)
             self._window = self._canvas.create_window(
                 self._inset, self._inset, anchor="nw", window=self._host
@@ -110,10 +93,7 @@ class Card(tk.Frame):
         self.body.bind("<Configure>", self._on_body_configure)
 
     def _on_canvas_configure(self, _event=None) -> None:
-        """宽度跟着卡片走（内容自适应宽度），高度由内容决定。
-
-        ``stretch=True`` 时高度也交给画布，卡片多高内容就铺多高。
-        """
+        """按画布宽度布局内容，仅在 stretch 模式下同步高度。"""
         width = self._canvas.winfo_width()
         height = self._canvas.winfo_height()
         if self._host is not None:
@@ -129,11 +109,7 @@ class Card(tk.Frame):
         self._redraw()
 
     def _on_body_configure(self, _event=None) -> None:
-        """内容变高/变矮时同步画布高度，内容变宽时也要让卡片跟着变宽。
-
-        画布不会像 Frame 那样把内嵌窗口的请求尺寸算进自己的请求尺寸，
-        所以这里手动同步；``_syncing`` 用来避免"设尺寸 → 触发 Configure → 再设尺寸"的循环。
-        """
+        """画布不会自动计入内嵌窗口的请求尺寸。同步尺寸时防止 Configure 重入。"""
         if self._syncing:
             return
         if self._host is None:
@@ -144,13 +120,8 @@ class Card(tk.Frame):
                     self._canvas.configure(height=needed)
                 finally:
                     self._syncing = False
-        # 宽度：只在内容比画布宽的时候撑开。
-        # 历史坑：早期版本从不调宽度，画布就一直是 tk.Canvas 的默认 378px，
-        # 于是所有用 Card 装内容的对话框都被钉死在 410px 宽，文字再长也只会被裁掉。
         content_width = self.body.winfo_reqwidth()
-        # 带 ``wraplength`` 的文本请求宽度永远只有一行多，容器就不肯变宽 ——
-        # 这种情况下按 wraplength 反推容器宽度，文字才有地方排。
-        # 结果缓存一次：这个值只在嵌套的对话框里出现，遍历控件树不便宜。
+        # 换行后的标签可能比 wraplength 窄。缓存最大换行宽度，避免反复遍历控件树。
         if self._wrap_width == 0:
             self._wrap_width = self._max_wraplength()
         if self._wrap_width > 0:
@@ -165,14 +136,11 @@ class Card(tk.Frame):
         self._redraw()
 
     def _max_wraplength(self) -> int:
-        """子控件里最大的 ``wraplength``（没有就返回 0）。
-
-        注意 ttk 控件 ``cget`` 出来的是 ``Tcl_Obj``（不是 str），
-        必须显式转成字符串再解析。
-        """
+        """返回子控件中最大的 wraplength，无有效值时返回 0。"""
         widest = 0
         for child in self._walk(self.body):
             try:
+                # ttk 可能返回 Tcl_Obj，先转为字符串再解析。
                 value = int(str(child.cget("wraplength")))
             except (tk.TclError, ValueError, TypeError):
                 continue
@@ -181,7 +149,6 @@ class Card(tk.Frame):
 
     @staticmethod
     def _walk(widget: tk.Misc):
-        """递归遍历子控件（只为了找 wraplength）。"""
         for child in widget.winfo_children():
             yield child
             yield from Card._walk(child)
@@ -198,8 +165,7 @@ class Card(tk.Frame):
             return
         canvas.delete("bg")
         pal = theme.PALETTE
-        # 描边画在最外一圈像素上（0 与 width-1）。早先用 0.5 / width-0.5：Windows 上的 Tk
-        # 把 .5 往外取整，右边和下边那条 1px 线正好落到画布外面，只剩圆角处几段残影。
+        # Windows 上 Tk 会把半像素向外取整。描边使用整数坐标，避免右边和底边被裁掉。
         draw_round_rect(
             canvas, 0, 0, width - 1, height - 1, self._radius,
             fill=pal.surface, outline="" if self._subtle else pal.border, width=1, tags="bg",
@@ -244,7 +210,6 @@ class StatusPill(tk.Canvas):
         self._redraw()
 
     def _fit_width(self) -> None:
-        """按文字长度自动调宽（放在 pack 之前或之后都成立）。"""
         if not self._text:
             return
         try:
@@ -271,8 +236,7 @@ class StatusPill(tk.Canvas):
         if width <= 2 or height <= 2 or not self._text:
             return
         background, foreground = self._tone_colors()
-        # 「中性」那档的浅灰底放在窗口底上几乎看不出边界，补一圈柔和描边；
-        # 其它几档本身就是有颜色的浅底，不需要描边。
+        # 中性底色接近窗口背景，需要描边区分。
         outline = theme.PALETTE.border if self._tone not in ("ok", "warn", "danger", "accent") else ""
         draw_round_rect(
             self, 0, 0, width - 1, height - 1, (height - 1) / 2,
@@ -388,11 +352,7 @@ class ModernProgress(tk.Canvas):
 
 
 class FlatText(tk.Frame):
-    """带聚焦描边与圆角外观的文本域。
-
-    真正的输入框还是 ``tk.Text``（``.text``），外面套一层画布画圆角与描边：
-    ``tk.Text`` 自己的 ``highlightthickness`` 只能是直角矩形。
-    """
+    """通过 ``text`` 访问内嵌的 tk.Text。外层画布负责圆角和焦点描边。"""
 
     def __init__(
         self,
@@ -409,7 +369,7 @@ class FlatText(tk.Frame):
         super().__init__(master, bg=pal.surface, highlightthickness=0, bd=0, **kwargs)
         self._radius = theme.gap(theme.RADIUS_SMALL / theme.GAP_UNIT)
         pad = theme.gap(2) if padding is None else padding
-        # 用原有内边距为焦点底线留出空间，聚焦时不缩小文本区或截断最后一行。
+        # 焦点线占用内边距，避免聚焦时截断最后一行。
         self._bottom_inset = 2 if pad > 0 else 1
         self._focused = False
         self._hovered = False
@@ -469,12 +429,11 @@ class FlatText(tk.Frame):
         self._redraw()
 
     def refresh_palette(self) -> None:
-        """主题切换时刷新聚焦描边。"""
+        """按当前主题更新文字、背景和描边的颜色。"""
         self._apply_field_colors()
         self._redraw()
 
     def _field_colors(self) -> tuple[str, str]:
-        """``(底色, 文字色)``：禁用 → 灰底灰字；聚焦 → 抬到卡片面（比平时亮一档）；平时 → 凹陷底。"""
         pal = theme.PALETTE
         if self.text.cget("state") == tk.DISABLED:
             return pal.disabled_surface, pal.disabled_text
@@ -486,11 +445,11 @@ class FlatText(tk.Frame):
 
     @staticmethod
     def _measure_linespace(text_font: tuple) -> int:
-        """一行在像素上有多高（用于把"几行"换算成画布高度）。"""
+        """返回字体行高（像素），不含额外行距。"""
         try:
             probe = tk.font.Font(font=text_font)
             return int(probe.metrics("linespace")) or theme.gap(4)
-        except Exception:  # noqa: BLE001 —— 探测不到就用经验值
+        except Exception:  # noqa: BLE001
             return theme.gap(4)
 
     def _set_focus(self, focused: bool) -> None:
@@ -528,7 +487,6 @@ class FlatText(tk.Frame):
         else:
             outline = pal.border_strong if self._hovered else pal.border
         canvas.configure(bg=pal.surface)
-        # 与 Card 同理：描边落在最外一圈像素（0 与 width-1），否则右、下两边会被裁掉。
         draw_round_rect(
             canvas, 0, 0, width - 1, height - 1, self._radius,
             fill=self.text.cget("bg"), outline=outline, width=1, tags="border",
@@ -542,7 +500,7 @@ class FlatText(tk.Frame):
 
 
 class SectionHeading(tk.Frame):
-    """「① 标题 + 说明」两行式小标题，卡片里统一用它。"""
+    """卡片分组标题，可附一行说明。"""
 
     def __init__(self, master: tk.Misc, title: str, subtitle: str = "", **kwargs) -> None:
         super().__init__(master, bg=theme.PALETTE.surface, **kwargs)
@@ -558,12 +516,7 @@ class SectionHeading(tk.Frame):
 
 
 class Divider(tk.Frame):
-    """1px 的平直分隔线（横向或竖向），颜色取当前配色的柔和描边。
-
-    不用 ``ttk.Separator`` 的原因：clam 主题把它画成凹陷的 3D 线（上一道暗影、下一道
-    高光），在白卡片上只剩一道发黑的硬线（实测 #84888c，比描边色深一大截），深色下
-    又是一道发亮的白线。一个 1px 的 ``tk.Frame`` 就是最平的线，换肤迁移也认得它的底色。
-    """
+    """用 1 像素的 Frame 绘制横向或竖向分隔线，避开 clam 主题的立体边框。"""
 
     def __init__(self, master: tk.Misc, *, orient: str = "horizontal", **kwargs) -> None:
         size = {"height": 1} if orient == "horizontal" else {"width": 1}
@@ -573,7 +526,7 @@ class Divider(tk.Frame):
 
 
 class LinkLabel(tk.Label):
-    """看起来像链接的按钮（Tk 没有真正的链接控件）。"""
+    """支持单击、回车和空格键的链接式按钮。"""
 
     def __init__(self, master: tk.Misc, text: str, command: Callable[[], None], **kwargs) -> None:
         pal = theme.PALETTE

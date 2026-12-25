@@ -1,4 +1,4 @@
-"""主窗口布局、标题栏和配色字号切换。"""
+"""经典界面主窗口。"""
 
 from __future__ import annotations
 
@@ -11,15 +11,13 @@ from ..widgets import Divider, StatusPill
 
 
 class WindowView:
-    """主窗口布局、标题栏和配色字号切换。"""
-
-    # ---------- 主题 ----------
+    """管理主窗口的布局、配色和字号。"""
 
     def _remember_theme_widget(self, widget: tk.Misc) -> None:
         self._widget_roots.append(widget)
 
     def _build_ui(self, log_text: str = "", log_tags: dict[str, tuple] | None = None) -> None:
-        """原生控件会保留创建时的配色。切换主题时重建控件并恢复输入和日志。"""
+        """重建主界面并恢复日志和标记。输入内容由调用方恢复。"""
         outer = ttk.Frame(self.root, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(1, weight=1)
@@ -30,7 +28,6 @@ class WindowView:
         self._build_settings_column(outer)
         self._build_activity_card(outer)
         if log_text:
-            # 临时解除只读状态以恢复日志。
             self.log_text.config(state="normal")
             self.log_text.insert("1.0", log_text)
             for tag, ranges in (log_tags or {}).items():
@@ -53,7 +50,10 @@ class WindowView:
         }
 
     def switch_theme(self, name: str, *, persist: bool = True) -> bool:
-        """切换配色并重建控件。调用方需在导出或监控期间禁止切换，以免中断进度更新。"""
+        """切换配色并重建主界面。配色未改变时返回 False。
+
+        原生控件保留创建时的配色。调用方需在任务期间禁止切换，以免中断进度更新。
+        """
         from .. import gui
 
         palette = theme.palette(name)
@@ -81,7 +81,7 @@ class WindowView:
 
         theme.set_palette(palette)
         self.style = gui.apply_theme(self.root, palette)
-        # 在 refresh_colors() 替换全局配色前保留旧值，以便更新已打开的对话框。
+        # 已打开的对话框需要根据旧配色替换各控件的颜色。
         previous = gui._PAL
         gui.refresh_colors()
         self.root.configure(bg=gui._PAL.bg)
@@ -141,10 +141,8 @@ class WindowView:
             return
         self.switch_theme(chosen)
 
-    # ---------- 界面搭建 ----------
-
     def _scaled_window_size(self, width: int, height: int) -> tuple[int, int]:
-        """按界面字号缩放窗口，最大尺寸不超过屏幕。"""
+        """按字号和 DPI 缩放窗口，能获取屏幕尺寸时为窗口边框和任务栏预留空间。"""
         scale = theme.font_scale() * theme.dpi_scale()
         scaled = (int(round(width * scale)), int(round(height * scale)))
         try:
@@ -155,7 +153,10 @@ class WindowView:
         return min(scaled[0], max_width), min(scaled[1], max_height)
 
     def switch_font_scale(self, scale, *, persist: bool = True) -> bool:
-        """Tk 的缩放设置仅对新控件生效。重建主窗口后，已打开的对话框需重新打开。"""
+        """按新字号重建主界面。字号未改变时返回 False。
+
+        已打开的对话框需重新打开才能应用新布局。
+        """
         from .. import gui
 
         value = theme.set_font_scale(scale)
@@ -181,10 +182,9 @@ class WindowView:
         except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
             pass
 
-        # 字体别名（模块级）→ ttk 样式 → 重建控件，顺序与启动时一致。
+        # ttk 样式依赖字体别名，须先更新字体。
         gui.refresh_fonts(self.root)
         self.style = gui.apply_theme(self.root, theme.palette(self._theme_name))
-        # 最小窗口尺寸随字号调整。
         self.root.minsize(*self._scaled_window_size(940, 680))
 
         for widget in self._widget_roots:
@@ -224,7 +224,6 @@ class WindowView:
         self.switch_font_scale(theme.font_scale_for_label(chosen))
 
     def _build_header(self, parent: ttk.Frame) -> None:
-        """顶栏按用途分组，把更多高度留给主操作区。"""
         from .. import gui
 
         header = ttk.Frame(parent)
@@ -250,14 +249,13 @@ class WindowView:
         ttk.Button(
             actions, text="监控更新", style="Secondary.TButton", command=self.open_watch
         ).pack(side="left", padx=(theme.gap(1), 0))
-        # 外观开关单独分组，避免在小屏大字号时挤掉标题和登录状态。
+        # 顶栏宽度不足时，配色和字号控件可整体移到第二行。
         appearance = ttk.Frame(header)
         appearance.grid(row=0, column=2, sticky="e")
         Divider(appearance, orient="vertical").pack(
             side="left", fill="y", padx=(theme.gap(2.5), theme.gap(1)), pady=theme.gap(1)
         )
 
-        # 下拉框显示中文名称，配置仍使用 light 和 dark。
         ttk.Label(appearance, text="配色", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(1.5), theme.gap(1))
         )
@@ -289,7 +287,7 @@ class WindowView:
         font_box.pack(side="left")
         font_box.bind("<<ComboboxSelected>>", self._on_font_scale_selected)
         self._font_scale_box = font_box
-        # 滚过顶栏时不要意外触发全窗重绘。
+        # 阻止滚轮误改配色或字号，避免意外重建主界面。
         for box in (theme_box, font_box):
             for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 box.bind(sequence, lambda _e: "break")

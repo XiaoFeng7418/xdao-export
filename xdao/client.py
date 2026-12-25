@@ -1,4 +1,4 @@
-"""X 岛网络访问：登录、取串、翻页、下载图片。"""
+"""X 岛客户端，处理登录、分页取串和图片下载。"""
 
 from __future__ import annotations
 
@@ -25,26 +25,19 @@ USER_AGENT = (
     "Chrome/124.0 Safari/537.36"
 )
 
-# 单张图片体积上限，防止异常响应把内存吃满。
+# 限制单张图片解压前的响应大小。
 MAX_IMAGE_BYTES = 24 * 1024 * 1024
 
-# gzip 包固定以这两个字节开头。
 GZIP_MAGIC = b"\x1f\x8b"
 
 
 def _decompress(data: bytes, encoding: str = "") -> bytes:
-    """按 ``Content-Encoding`` 解压响应体。
-
-    请求头里发的是 ``gzip, deflate``，所以两种都要认：以前只判断
-    ``== "gzip"``，服务器真回 deflate 时会把压缩字节当正文交出去
-    （JSON 解析失败、图片变成乱码）。认不出的编码、或者响应本身就是坏的，
-    一律原样返回，让上层按自己的方式报错。
-    """
+    """解压 gzip 或 deflate 响应。编码未知或解压失败时返回原始字节。"""
     if not data:
         return data
     kind = (encoding or "").strip().lower()
     try:
-        # 先看魔数：头写错了（说 deflate 其实是 gzip）也得能解开。
+        # 响应头可能误标编码，优先检查 gzip 文件头。
         if data[:2] == GZIP_MAGIC:
             return gzip.decompress(data)
         if kind == "gzip":
@@ -53,7 +46,7 @@ def _decompress(data: bytes, encoding: str = "") -> bytes:
             try:
                 return zlib.decompress(data)
             except zlib.error:
-                # 有的服务器发的是不带 zlib 头的「裸」deflate。
+                # 兼容不带 zlib 头的原始 deflate 数据。
                 return zlib.decompress(data, -zlib.MAX_WBITS)
     except (OSError, EOFError, zlib.error):
         return data
@@ -61,12 +54,9 @@ def _decompress(data: bytes, encoding: str = "") -> bytes:
 
 
 def _decode_response_body(data: bytes, content_type: str = "") -> bytes:
-    """把响应体还原成它真正的内容。
+    """根据文件头或 Content-Type 识别 gzip 响应，解压失败时返回原始字节。
 
-    实测：登录页的验证码接口把 PNG 包在 gzip 里发回来，HTTP 头却写着
-    ``image/png`` —— 只看 ``Content-Encoding`` 会漏掉。所以这里既认 gzip 魔数，
-    也认 ``Content-Type`` 里的 gzip 字样；解压失败（响应本身就是坏的）原样返回，
-    让调用方按自己的方式报错，而不是在这里抛一个看不出所以然的异常。
+    验证码接口可能返回 gzip 压缩的 PNG，只标注 image/png，缺少 Content-Encoding。
     """
     if not data:
         return data
@@ -83,11 +73,7 @@ class XdaoError(Exception):
 
 
 def reply_count(payload) -> int:
-    """从接口返回里稳妥地取出回复数（字段名与容错只此一处，v0.13.49）。
-
-    接口有时把它写成字符串、有时干脆没有这个字段；猜字段名这件事以前在
-    ``XdaoClient._extract_page_count`` 与 ``cache.parse_reply_count`` 各写过一份。
-    """
+    """读取非负整数 ReplyCount，兼容数字字符串。字段缺失或无法解析时返回 0。"""
     if not isinstance(payload, dict):
         return 0
     try:
@@ -111,7 +97,7 @@ class LoginForm:
 
 @dataclass(frozen=True)
 class PostImage:
-    """一张归一化的附件图片，url 是可直接下载的完整地址。"""
+    """附件图片，url 为完整下载地址。"""
 
     url: str
     ext: str = ""
@@ -132,18 +118,18 @@ class Post:
     admin: int
     sage: int = 0
     is_po: bool = False
-    # 该发言来自第几页（缓存与去重使用）。
+    # 缓存和去重使用的来源页码。
     page: int = 1
-    # 附件图片；旧 X 岛调用方仍可继续读写 img / ext。
+    # 保留 img 和 ext，兼容只处理单张图片的调用方。
     images: list[PostImage] = field(default_factory=list)
     emoji: str = ""
 
 
 class XdaoClient:
-    """负责与 X 岛交互。"""
+    """管理单个会话的请求、限速和缓存配置。"""
 
     SITE = "https://www.nmbxd1.com"
-    # 两种常见的 API 前缀，连接失败时自动尝试下一个。
+    # 按顺序尝试连接各接口。
     API_BASES = [
         "https://www.nmbxd1.com/Api",
         "https://api.nmb.best/api",
@@ -157,15 +143,10 @@ class XdaoClient:
         throttle: float = 0.08,
         user_agent: str | None = None,
     ) -> None:
-        """
-        timeout  : 单次请求超时秒数
-        retries  : 失败重试次数（指数退避）
-        proxy    : 代理地址，如 http://127.0.0.1:7890；留空则读取环境变量
-        throttle : 两次请求之间的最小间隔秒数，避免请求过密
-        user_agent : 覆盖默认 UA（v0.13.30）。重放浏览器会话饼干时用浏览器自己的
-                   UA —— 站点把会话认到建立它的客户端上，换一张嘴说话就被弹回登录页
-                   （实际运行中：浏览器里回帖成功、程序重放同一罐饼干却被弹）。
-                   留空则用模块常量 USER_AGENT，与旧行为逐字一致。
+        """配置网络请求。timeout 为单次请求超时秒数，retries 为失败后的重试次数。
+
+        throttle 指定请求之间的最小间隔（秒）。proxy 留空时读取环境变量。
+        user_agent 默认使用 USER_AGENT。使用浏览器登录时可指定浏览器的 User-Agent。
         """
         self.timeout = float(timeout)
         self.retries = max(0, int(retries))
@@ -174,7 +155,7 @@ class XdaoClient:
 
         handlers: list[urllib.request.BaseHandler] = []
         self.proxy = (proxy or "").strip() or self._proxy_from_env()
-        # 显式装配代理；没有代理时也装一个空的，免得继承系统级代理设置让行为不可预期。
+        # 显式传入空字典，避免 urllib 自动继承系统代理。
         proxy_map = {"http": self.proxy, "https": self.proxy} if self.proxy else {}
         handlers.append(urllib.request.ProxyHandler(proxy_map))
 
@@ -185,23 +166,18 @@ class XdaoClient:
         self._api_base: str | None = None
         self.cdn_path = "https://image.nmb.best/"
         self._last_request_at = 0.0
-        # 抓页可以多线程同时发请求（v0.21.21 的「同时抓 N 页」），而节流是
-        # 「读时刻 → 睡差额 → 写时刻」三步。不加锁时几个线程会同时读到旧时刻、
-        # 同时判定「不用等」，实际间隔就短于设定的秒数了 —— 等于悄悄放宽了
-        # 对站点的请求密度。这把锁让节流在多线程下仍然算得准（只会更老实）。
+        # 并发取页时，检查间隔、等待和更新时间戳必须在同一把锁内完成。
         self._throttle_lock = threading.Lock()
-        # 最近一次取串返回的总页数与页号。
         self.last_page_count = 1
         self.last_page_index = 1
-        # 图片本地缓存目录（由外部按需设置，用于跨次导出去重下载）。
+        # 设置目录后可跨次导出复用图片。
         self.image_cache_dir: Path | None = None
-        # 最近一次成功响应的头（键统一小写）。用来判断响应体是否需要额外解码，
-        # 又不必改动 _request 的返回类型、也就不会打断任何替换 _request 的调用方。
+        # 以小写键保留响应头，供验证码解码使用。
         self._last_response_headers: dict[str, str] = {}
 
     @staticmethod
     def _proxy_from_env() -> str:
-        """读取环境变量里的代理设置（大小写两种写法都认）。"""
+        """优先读取 HTTPS 代理，兼容大小写环境变量名。"""
         for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
             value = os.environ.get(key)
             if value:
@@ -215,7 +191,7 @@ class XdaoClient:
         self._throttle_interval = max(
             0.0, float(getattr(settings, "throttle", self._throttle_interval) or 0.0)
         )
-        # 留空时与初始化一样先解析环境代理，用实际生效的值判断连接是否需要重建。
+        # 比较实际生效的代理，避免配置留空时反复重建连接。
         proxy = (getattr(settings, "proxy", "") or "").strip() or self._proxy_from_env()
         if proxy != (self.proxy or ""):
             self.proxy = proxy
@@ -229,8 +205,6 @@ class XdaoClient:
             handlers.append(urllib.request.HTTPCookieProcessor(self._jar))
             self._opener = urllib.request.build_opener(*handlers)
 
-    # ---------- 基础请求 ----------
-
     def _request(
         self,
         url: str,
@@ -240,10 +214,9 @@ class XdaoClient:
         retries: int | None = None,
         max_bytes: int | None = None,
     ) -> bytes:
-        """发起请求并返回响应体。
+        """返回响应体。max_bytes 限制解压前的字节数。
 
-        对超时、连接错误、429 与 5xx 做指数退避重试；
-        4xx（除 429）属于确定性错误，直接失败，不做无谓重试。
+        超时、连接错误、HTTP 429 和 5xx 可重试，其他 HTTP 错误直接抛出。
         """
         self._throttle()
         merged_headers = {
@@ -322,14 +295,10 @@ class XdaoClient:
 
     @staticmethod
     def jump_page_url(html: str) -> str:
-        """取「跳转提示」页要去的地方，没有就返回空串。
+        """提取「跳转提示」页的目标地址，缺失时返回空串。
 
-        X 岛用 ThinkPHP 的跳转模板：**HTTP 状态是 200**，靠页面里的
-        ``<a id="href" href="…">`` + 一段 JavaScript 定时跳转。浏览器会自己走，
-        urllib 不会，所以项目得自己认出来 —— 否则「并没有权限访问」这种页面
-        会被当成正常的列表页，解析出零条记录（线上曾遇到：
-        邮箱登录成功后立刻去取饼干列表，拿到的是这张跳转页，程序报
-        「未找到可用的饼干」，把真正的「登录没成/没有权限」盖掉了）。
+        ThinkPHP 的提示页返回 HTTP 200，依靠脚本跳转。urllib 不执行脚本，
+        需单独识别提示页，避免把权限错误当成空列表。
         """
         if not html or "<html" not in html.lower():
             return ""
@@ -342,7 +311,7 @@ class XdaoClient:
 
     @staticmethod
     def jump_page_message(html: str) -> str:
-        """取「跳转提示」页上写给用户看的那句话（成功或失败），没有就返回空串。"""
+        """提取跳转页的成功或错误提示，缺失时返回空串。"""
         match = re.search(
             r'class="(?:error|success)"[^>]*>(.*?)</p>', html, flags=re.S
         )
@@ -355,10 +324,7 @@ class XdaoClient:
     def _request_following_jumps(
         self, url: str, max_jumps: int = 2, **kwargs
     ) -> tuple[bytes, str]:
-        """请求一个页面，遇到「跳转提示」页就跟着走（最多 max_jumps 次）。
-
-        返回 ``(响应体, 最终地址)``。每一跳都带上 cookie，会话才能接上。
-        """
+        """在当前会话中跟随最多 max_jumps 次页面跳转，返回响应体和最后请求的地址。"""
         raw = self._request(url, **kwargs)
         final = url
         for _ in range(max_jumps):
@@ -375,7 +341,7 @@ class XdaoClient:
 
     @staticmethod
     def _backoff(attempt: int, retry_after: str | None = None) -> None:
-        """指数退避等待；服务器给了 Retry-After 就优先听它的。"""
+        """优先按 Retry-After 指定的秒数等待，最多 30 秒。否则使用指数退避。"""
         if retry_after:
             try:
                 time.sleep(min(30.0, max(0.0, float(retry_after))))
@@ -385,24 +351,18 @@ class XdaoClient:
         time.sleep(min(8.0, 0.8 * (2**attempt)))
 
     def _throttle(self) -> None:
-        """等到离上一次请求够久了再放行；多线程下也只有一个线程在等。"""
+        """在同一客户端的请求线程之间共享最小请求间隔。"""
         if self._throttle_interval <= 0:
             return
         with self._throttle_lock:
-            # 部分 Windows Python 的 monotonic 只有约 16 ms 精度，跨过刻度会少等。
+            # Windows 上部分 Python 版本的 monotonic 分辨率约为 16 ms，可能低估等待时间。
             elapsed = time.perf_counter() - self._last_request_at
             if elapsed < self._throttle_interval:
                 time.sleep(self._throttle_interval - elapsed)
             self._last_request_at = time.perf_counter()
 
     def _resolve_api_base(self) -> str:
-        """确定可用的接口前缀；已选中的前缀失效时会重新探测其它备用地址。
-
-        探测本身是一次真实请求（``getCDNPath``），所以选中的前缀要记住、
-        后面直接复用 —— 以前每取一页都重新探一遍，导出 79 页的串就多发
-        79 个请求。前缀真失效时由 :meth:`_api_get_json` 把 ``_api_base``
-        清空，下一轮重新探测。
-        """
+        """缓存可用的接口前缀，避免每次翻页都请求 getCDNPath。"""
         if self._api_base:
             return self._api_base
 
@@ -419,7 +379,7 @@ class XdaoClient:
         raise XdaoError(f"无法连接 X 岛接口：{last_error}")
 
     def _api_get_json(self, path: str, params: dict) -> dict | list:
-        """取接口 JSON；当前前缀失败时自动换备用前缀重试一次。"""
+        """请求接口并解析 JSON。请求或解析失败后重新探测可用前缀。"""
         last_error: Exception | None = None
         for attempt in range(len(self.API_BASES)):
             base = self._resolve_api_base()
@@ -430,16 +390,13 @@ class XdaoClient:
             except XdaoError as exc:
                 last_error = exc
             except (UnicodeDecodeError, json.JSONDecodeError):
-                # 接口偶尔会返回 HTML 错误页，换备用前缀再试。
+                # 接口出错时可能返回 HTML 页面。
                 last_error = XdaoError(f"接口返回了非 JSON 内容：{base}/{path}")
-            # 当前前缀不可用，下一轮会重新探测。
             if self._api_base == base:
                 self._api_base = None
             if attempt == len(self.API_BASES) - 1:
                 break
         raise last_error if isinstance(last_error, XdaoError) else XdaoError(str(last_error))
-
-    # ---------- 图片 CDN ----------
 
     def update_cdn_path(self) -> str:
         data = self._api_get_json("getCDNPath", {})
@@ -454,20 +411,11 @@ class XdaoClient:
         kind = "thumb" if thumb else "image"
         return f"{prefix}{kind}/{img}{ext}"
 
-    # ---------- 登录 ----------
-
     def set_userhash(self, userhash: str) -> None:
-        """手动设置饼干（userhash）。
-
-        登录、换饼干、读配置各会调一次，旧值必须清掉：同一个 jar 里留下
-        两条同名 cookie 时，请求头会变成
-        ``Cookie: userhash=新; userhash=旧``，服务端取哪一条并不确定 ——
-        实测过这种情况，登录成功却仍被接口回「必须登入领取饼干后才可以访问」。
-        """
+        """替换主站和 API 的 userhash，避免同一请求同时携带新旧值。"""
         from http.cookiejar import Cookie
 
         value = userhash.strip()
-        # 先清掉 jar 里所有旧的 userhash，避免同名 cookie 叠加。
         self._drop_cookies_named("userhash")
         # CookieJar 会同时匹配带点和不带点的域名，每个站点只登记一次。
         for domain in (".nmbxd1.com", ".api.nmb.best"):
@@ -493,47 +441,26 @@ class XdaoClient:
             self._jar.set_cookie(cookie)
 
     def import_userhash(self, userhash: str) -> str:
-        """把「浏览器登录 / 粘贴饼干」拿到的 userhash 设进 cookie jar，并返回它。
-
-        只做「设进 jar」这一件事：写不写配置文件由调用方决定（界面里的
-        「记住登录状态」是用户的选项，客户端不该替他做主），所以这里不落盘。
-        真正的设值走 :meth:`set_userhash` —— 它会先清掉 jar 里旧的同名 cookie，
-        否则同一请求里会出现两条 userhash，服务端取哪条并不确定。
-        """
+        """设置并返回去除首尾空白的 userhash。由调用方决定是否保存到配置。"""
         value = (userhash or "").strip()
         self.set_userhash(value)
         return value
 
     def _drop_cookies_named(self, name: str) -> None:
-        """把 jar 里所有叫这个名字的饼干清掉，不分域、不分路径（v0.13.22）。
-
-        按名称检查整个 cookie jar 的原因是：同一个 jar 里留下两条同名 cookie 时，请求头会变成
-        ``Cookie: userhash=新; userhash=旧``，服务端取哪一条并不确定 —— 实测过
-        这种情况（登录成功却仍被接口回「必须登入领取饼干后才可以访问」）。
-        :meth:`set_userhash` 与 :meth:`import_cookies` 都靠它保持「一个名字只剩一份」。
-        """
+        """清除所有域名和路径下的同名 Cookie。"""
         for cookie in list(self._jar):
             if cookie.name == name:
                 try:
                     self._jar.clear(cookie.domain, cookie.path, cookie.name)
-                except KeyError:  # pragma: no cover - 已经被清掉了
+                except KeyError:  # pragma: no cover - 已清除
                     pass
 
     def import_cookies(self, cookies: Iterable[dict]) -> int:
-        """把浏览器里的饼干整罐装进自己的 jar，返回装进去几条（v0.13.22）。
+        """导入浏览器 Cookie 并返回写入条数。仅有账号会话时需另行调用 apply_cookie。
 
-        保留该状态行的原因是：浏览器那条路只需要负责「让用户把验证码认过去」，他在窗口里登录成功
-        之后，那份资料里的会话饼干**就是这个会话本身**。把这几条饼干交给已经跑了很久的
-        HTTP 流程（:meth:`apply_cookie`），比让浏览器自己去跳站点的跳转页可靠得多 ——
-        userhash 是在**导出页的响应体**里给出的（``{"cookie": "…"}``，见
-        :meth:`_extract_userhash_from_export`），浏览器把那一页渲染成什么、标签页有没有
-        被用户切走、跳转倒计时跑到第几秒，都不该决定这件事成不成（复现现象）。
-
-        ``cookies`` 收 CDP ``Network.getCookies`` 那种字典（``name``/``value``/``domain``/
-        ``path``/``secure``/``expires``）。名字或值为空的跳过；开始装某个名字之前，先把
-        jar 里同名的旧值**扫干净**（不分域、不分路径）：浏览器那份可能同时在几个域上带
-        同一个名字，叠起来就是两条 ``userhash`` 同时出现在请求头里（见
-        :meth:`_drop_cookies_named`）。
+        接受 CDP Network.getCookies 返回的字典，读取 name、value、domain、path、
+        secure 和 expires。跳过名称或值为空的记录。每个名称只清除一次旧值，
+        以保留本批次不同域名和路径下的同名 Cookie。
         """
         from http.cookiejar import Cookie
 
@@ -553,7 +480,7 @@ class XdaoClient:
             path = str(item.get("path") or "").strip() or "/"
             expires: int | None = None
             try:
-                raw_expires = float(item.get("expires"))  # CDP 给的是秒（会话饼干是 -1）
+                raw_expires = float(item.get("expires"))  # CDP 以秒计，会话 Cookie 为 -1。
             except (TypeError, ValueError):
                 raw_expires = 0.0
             if raw_expires > 0:
@@ -584,7 +511,6 @@ class XdaoClient:
 
     def fetch_login_form(self) -> LoginForm:
         login_url = f"{self.SITE}/Member/User/Index/login.html"
-        # 有可能被弹到登录页（例如会话过期），跟着跳转走一遍再解析。
         raw, login_url = self._request_following_jumps(login_url)
         html = raw.decode("utf-8", "replace")
 
@@ -598,8 +524,6 @@ class XdaoClient:
             if meta_match:
                 hash_value = meta_match.group(1)
         captcha_raw = self._request(f"{self.SITE}/Member/User/Index/verify.html")
-        # 实测：验证码接口把 PNG 包在 gzip 里发回来，头却写着 image/png，
-        # 只认 Content-Encoding 会漏，界面那边就会拿到一堆压缩字节。
         captcha_bytes = _decode_response_body(
             captcha_raw, self._last_response_headers.get("content-type", "")
         )
@@ -636,9 +560,7 @@ class XdaoClient:
         if ("账号" in plain or "用户" in plain) and ("错" in plain or "不存在" in plain or "失败" in plain):
             raise LoginError("账号不存在或登录失败。")
 
-        # 服务端也可能用「跳转提示」页回话（HTTP 200 + 页面跳转）。
-        # 这种页面里没有「账号/密码/验证码」这些字段名，上面的规则全都匹配不上，
-        # 会被当成"登录成功"，最后错误地报成「未找到可用的饼干」。
+        # 登录失败时，跳转提示可能不含账号、密码或验证码等关键词。
         jump_message = self.jump_page_message(text)
         jump_target = self.jump_page_url(text)
         if jump_message and "login" in jump_target:
@@ -647,18 +569,16 @@ class XdaoClient:
                 "常见原因是账号或密码不对，也可能是验证码过期——请刷新验证码后重试。"
             )
 
-        # 登录成功会返回“登陆成功”并设置 memberUserspapapa；
-        # 真正的 userhash 需要再去应用一块饼干。
         try:
             return self.apply_cookie()
         except XdaoError as exc:
             raise LoginError(str(exc)) from exc
 
     def apply_cookie(self) -> str:
-        """登录后应用一块饼干，返回对应的 userhash。
+        """应用列表中的第一块饼干并返回 userhash。
 
-        登录成功后只得到 memberUserspapapa（用户系统会话），
-        还需要访问饼干列表并应用一块饼干，主站才会设置 userhash。
+        账号登录仅建立用户系统会话（memberUserspapapa）。主站使用的 userhash
+        需在应用饼干后从导出页或主站 Cookie 读取。
         """
         index_url = f"{self.SITE}/Member/User/Cookie/index.html"
         html, final_url = self._request_following_jumps(index_url)
@@ -666,10 +586,10 @@ class XdaoClient:
 
         import re
 
-        # 饼干列表行里通常有 switchTo/export 链接，链接中的 id 最可靠。
+        # 优先从切换或导出链接提取 ID。
         ids = re.findall(r"Cookie/(?:switchTo|export)/id/([^/\s\"'<]+)", html)
         if not ids:
-            # 兼容 <td> 文本形式的 id（第二个单元格是 id）。
+            # 部分模板只在第二列显示 ID。
             rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.S)
             for row in rows:
                 cells = re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.S)
@@ -678,7 +598,7 @@ class XdaoClient:
                     if candidate:
                         ids.append(candidate)
         if not ids:
-            # 被弹回登录页 = 会话没建立起来，不是"账号里没有饼干"。
+            # 登录页或权限提示页也没有饼干记录，需与空列表区分。
             if "login" in final_url:
                 message = self.jump_page_message(html)
                 detail = f"X 岛返回：{message}。" if message else "X 岛把请求弹回了登录页。"
@@ -699,11 +619,8 @@ class XdaoClient:
             )
 
         cookie_id = ids[0]
-        # 列表页的链接两种写法都见过：/switchTo/id/461037 与 /switchTo/id/461037.html。
-        # 下面要自己拼一次 ".html"，所以先把链接里可能带来的后缀剥掉，
-        # 否则会请求成 461037.html.html（404）—— 这条路以前没用例钉过，v0.13.24 补上。
+        # 列表链接可能已带 .htm 或 .html，拼接地址前先去掉后缀。
         cookie_id = re.sub(r"\.html?$", "", cookie_id, flags=re.IGNORECASE)
-        # 同样跟着「跳转提示」页走：应用饼干这一跳也可能被弹回去。
         self._request_following_jumps(
             f"{self.SITE}/Member/User/Cookie/switchTo/id/{cookie_id}.html"
         )
@@ -747,18 +664,15 @@ class XdaoClient:
             return match.group(1)
         return None
 
-    # ---------- 取串 ----------
-
     def fetch_thread_page(self, thread_id: int, page: int = 1) -> dict:
         payload = self._api_get_json("thread", {"id": thread_id, "page": page})
-        # 记录最近一次请求的页数，供抓取层判断总量（接口不总是给出）。
         self.last_page_count = self._extract_page_count(payload)
         self.last_page_index = page
         return payload
 
     @staticmethod
     def _extract_page_count(payload) -> int:
-        """接口用不同字段名表达总页数，这里统一取一个可靠的候选值。"""
+        """优先读取接口的总页数，缺失时按每页 19 条回复估算，至少返回 1。"""
         if not isinstance(payload, dict):
             return 1
         for key in ("PageCount", "page_count", "TotalPage", "total_page", "pages"):
@@ -771,10 +685,7 @@ class XdaoClient:
         return max(1, reply_count(payload) // 19 + 1)
 
     def parse_thread_page(self, payload: dict, page: int | None = None) -> dict:
-        """把一页 /thread 的原始数据解析成规范结构。
-
-        page 省略时沿用最近一次请求的页号；从缓存里读出来的旧页要显式传入页号。
-        """
+        """解析一页主帖和回复。page 默认取最近一次请求的页号，读取缓存时需显式传入。"""
         current_page = int(page or self.last_page_index or 1)
         replies = payload.get("Replies") or []
         po_hash = payload.get("user_hash")
@@ -797,7 +708,7 @@ class XdaoClient:
         posts.append(main)
 
         for item in replies:
-            # Tips 酱（id=9999999 / user_hash=Tips）是系统帖，不加入正文。
+            # 排除系统提示帖。
             if str(item.get("id")) == "9999999" or item.get("user_hash") == "Tips":
                 continue
             posts.append(
@@ -827,16 +738,13 @@ class XdaoClient:
         }
 
     def download_image(self, url: str, use_cache: bool = True) -> bytes:
-        """下载图片；启用缓存时命中本地文件直接返回，避免重复下载。
-
-        缓存文件按 URL 的 SHA-1 命名，存放在 ``image_cache_dir``。
-        """
+        """返回图片字节。启用缓存时优先读取 image_cache_dir 下按 URL 的 SHA-1 命名的文件。"""
         path = self._cache_path(url) if use_cache else None
         if path is not None and path.exists():
             try:
                 return path.read_bytes()
             except OSError:
-                pass  # 缓存损坏就重新下载
+                pass  # 缓存无法读取时重新下载。
 
         request_options = {
             "timeout": max(30.0, self.timeout),
@@ -850,18 +758,14 @@ class XdaoClient:
         data = self._request(url, **request_options)
 
         if path is not None:
-            # 临时文件名带上线程号：图片是六线程并发下的（v0.21.16），
-            # 同一张图被两楼引用时两个线程会抢同一个 .part 互相覆盖。
+            # 同一图片可能被多个楼层引用。各线程独立写入临时文件，完成后再替换缓存。
             tmp = path.with_suffix(path.suffix + f".{threading.get_ident()}.part")
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                # 先写临时文件再替换，避免并发下载留下半截文件。
                 tmp.write_bytes(data)
                 tmp.replace(path)
             except OSError:
-                # 缓存写入失败不影响本次导出。Windows 上两个线程同时
-                # replace 同一个目标时，其中一个可能失败 —— 它写下的临时
-                # 文件得自己收掉，否则缓存目录里会攒一堆 .part。
+                # Windows 下并发替换同一文件可能失败。只清理本线程的临时文件，仍返回下载结果。
                 try:
                     tmp.unlink()
                 except OSError:
@@ -872,7 +776,7 @@ class XdaoClient:
         if self.image_cache_dir is None or not url or url.startswith("data:"):
             return None
         digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
-        # 扩展名取自 URL，兜底 .img；真正类型由调用方按魔数判断。
+        # 后缀仅用于命名，实际图片格式由调用方按文件头判断。
         suffix = ".img"
         match = re.search(r"\.(jpg|jpeg|png|gif|webp|bmp)(?:\?|$)", url.lower())
         if match:

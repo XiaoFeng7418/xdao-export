@@ -10,7 +10,7 @@ from .. import theme
 
 
 def bind_form_text(text: tk.Text, submit: Callable[[], None]) -> None:
-    """多行表单保留回车换行，用 Tab 切换控件、Ctrl+Enter 提交。"""
+    """回车换行，Tab 和 Shift+Tab 切换焦点，Ctrl+Enter 提交。"""
     def traverse(event: tk.Event) -> str:
         target = text.tk_focusPrev() if event.state & 1 else text.tk_focusNext()
         target.focus_set()
@@ -26,14 +26,14 @@ def bind_form_text(text: tk.Text, submit: Callable[[], None]) -> None:
 
 
 def bind_scroll_area(canvas: tk.Canvas) -> None:
-    """内容建好后调用。画布的专用外框充当局部 bindtag，随窗口一起销毁。"""
+    """创建子控件后绑定滚轮和焦点跟随。用画布外框作局部 bindtag，随窗口销毁。"""
     holder = canvas.master
-    # FocusIn 监听会使 Tk 默认把外框当作一个可聚焦的输入项。
+    # 绑定 FocusIn 后需显式将外框排除在 Tab 顺序之外。
     holder.configure(takefocus=False)
     tag = str(holder)
 
     def attach(widget: tk.Misc) -> None:
-        # 排在控件类之前，先拦截会误切选项的下拉框和数字框滚轮事件。
+        # 先于控件类处理滚轮，避免误改下拉框和数字框的值。
         tags = widget.bindtags()
         if tag not in tags:
             widget.bindtags((tag, *tags))
@@ -46,7 +46,7 @@ def bind_scroll_area(canvas: tk.Canvas) -> None:
         if isinstance(target, (tk.Text, tk.Listbox, ttk.Treeview)):
             start, end = target.yview()
             if (up and start > 0) or (not up and end < 1):
-                return None  # 文本或列表还能往该方向滚，优先让它自己处理。
+                return None  # 文本和列表滚到边界后再由画布接管。
         if canvas.yview() != (0.0, 1.0):
             canvas.yview_scroll(-1 if up else 1, "units")
             return "break"
