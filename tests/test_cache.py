@@ -922,6 +922,40 @@ def test_page_count_dropping_to_100_without_deletions_protects_the_snapshot(arti
     assert [page for _, page in api.requests] == ([1, 101, 102, 103, 104] if first_limit else [1])
 
 
+@pytest.mark.parametrize("workers,use_cache", [(1, False), (4, True)])
+def test_conflicting_last_page_count_cannot_finish_a_long_thread(artifacts_dir, workers, use_cache):
+    pages = long_thread_pages(281)
+    pages[1]["PageCount"] = 100
+    api = FakeApi(pages)
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=workers, use_cache=use_cache)
+    result = fetcher.fetch(7001, max_pages=0)
+    assert result.truncated and result.meta.pages == 100 and len(result.posts) == 1901
+    assert not result.failed_pages and not result.suggest_login
+    assert all(text in result.retry_note for text in ("100", "281", "不一致", "跳过已有"))
+    assert "页数上限" not in result.retry_note
+    assert max(p for _, p in api.requests) == 100
+
+    if use_cache:
+        api.requests.clear()
+        assert fetcher.fetch(7001, max_pages=0).truncated
+        assert api.requests == [(7001, 1), (7001, 100)]
+    pages[1]["PageCount"] = 281
+    api.requests.clear()
+    recovered = fetcher.fetch(7001, max_pages=0)
+    assert not recovered.truncated and len(recovered.posts) == 5333
+    assert len({post.id for post in recovered.posts}) == 5333
+    if use_cache:
+        assert sorted(p for _, p in api.requests) == [1, *range(101, 282)]
+
+
+def test_matching_100_page_count_allows_hidden_replies(artifacts_dir):
+    pages = long_thread_pages(100)
+    for payload in pages.values():
+        payload["ReplyCount"] = 2050
+    result = make_fetcher(FakeApi(pages), artifacts_dir).fetch(7001, max_pages=0)
+    assert not result.truncated and result.meta.pages == 100
+
+
 def test_new_empty_tail_can_fill_after_the_first_response(artifacts_dir):
     api = build_three_page_api()
     fetcher = make_fetcher(api, artifacts_dir)
@@ -975,12 +1009,18 @@ def test_repeated_page_100_stops_before_requesting_the_rest(artifacts_dir, worke
         assert cache.pages == 100 and cache.load_page(101) is None
 
 
-@pytest.mark.parametrize("kind", ["reversed", "subset", "mixed", "wrong_thread"])
+@pytest.mark.parametrize("kind", ["reversed", "subset", "mixed", "wrong_thread", "missing_id", "main_as_reply"])
 def test_invalid_page_101_never_counts_as_progress(artifacts_dir, kind):
     pages = long_thread_pages()
     old = pages[100]["Replies"]
     if kind == "wrong_thread":
         pages[101]["id"] = 7002
+    elif kind in ("missing_id", "main_as_reply"):
+        pages[101]["Replies"] = [dict(reply) for reply in old]
+        if kind == "missing_id":
+            del pages[101]["Replies"][2]["id"]
+        else:
+            pages[101]["Replies"][2]["id"] = 7001
     else:
         pages[101]["Replies"] = {
             "reversed": old[::-1], "subset": old[:-1], "mixed": pages[99]["Replies"][:1] + old[1:],
@@ -989,14 +1029,15 @@ def test_invalid_page_101_never_counts_as_progress(artifacts_dir, kind):
     result = make_fetcher(api, artifacts_dir, page_workers=4).fetch(7001)
     assert result.truncated and result.failed_pages == [101]
     assert result.meta.pages == 100 and len(result.posts) == 1901
-    assert ("串号" if kind == "wrong_thread" else "重复") in result.retry_note
-    assert result.suggest_login == (kind != "wrong_thread")
+    error = {"wrong_thread": "串号", "missing_id": "回复编号", "main_as_reply": "回复编号"}.get(kind, "重复")
+    assert error in result.retry_note
+    assert result.suggest_login == (error == "重复")
     assert api.requests.count((7001, 101)) == 3 and max(p for _, p in api.requests) == 101
     cache = ThreadCache.load(artifacts_dir, 7001)
     assert cache.pages == 100 and cache.load_page(101) is None
 
 
-@pytest.mark.parametrize("kind", ["raw_id", "normalized_id", "main_id", "reversed", "subset"])
+@pytest.mark.parametrize("kind", ["raw_id", "normalized_id", "main_id", "reply_id", "reversed", "subset"])
 def test_untrustworthy_cache_is_refetched_from_bad_page(artifacts_dir, kind):
     api = build_three_page_api()
     fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
@@ -1009,6 +1050,8 @@ def test_untrustworthy_cache_is_refetched_from_bad_page(artifacts_dir, kind):
         bad["id"] = 7002
     elif kind == "main_id":
         bad["posts"][0]["id"] = 7002
+    elif kind == "reply_id":
+        bad["posts"][1]["id"] = 0
     else:
         old = cache.load_page(1)["posts"][1:]
         bad["posts"][1:] = old[::-1] if kind == "reversed" else old[:1]

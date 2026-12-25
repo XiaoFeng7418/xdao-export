@@ -36,6 +36,11 @@ class NmbxdSiteAdapter(NormalizedAdapter):
             main_id = main.get("id") if isinstance(main, dict) else getattr(main, "id", None)
             if positive_int(main_id) != thread_id:
                 raise XdaoError(f"主帖编号与请求的串号 {thread_id} 不一致")
+            # 缺失的编号会使整页去重失效。新响应和缓存页使用同一校验。
+            for reply in posts[1:]:
+                value = reply.get("id") if isinstance(reply, dict) else getattr(reply, "id", None)
+                if positive_int(value) in (0, thread_id):
+                    raise XdaoError("回复编号无效或与主帖编号相同")
 
     @staticmethod
     def normalize_page(client, payload: dict, page: int = 1) -> dict:

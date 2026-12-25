@@ -1028,12 +1028,19 @@ class CachedThreadFetcher:
         # 写入失败的提示优先于目录变更说明。
         warning = cache.write_error or self.cache_note
 
-        truncated = bool(missing) or last_page < page_count
+        # 首页偶尔只报 100 页。以第 100 页的总页数交叉核对，不能按可见回复数推算缺页。
+        tail_pages = self._adapter.page_count(payloads[last_page]) if payloads else 0
+        conflicting_count = (
+            self._adapter.name == "xdao" and page_count == last_page == _XDAO_PAGE_BOUNDARY
+            and tail_pages > page_count
+        )
+        truncated = bool(missing) or last_page < page_count or conflicting_count
         retry_note = ""
         if truncated:
             retry_note = self._recovery_note(
                 missing, empty_page=empty_page, last_page=last_page, page_count=page_count,
                 requested_pages=requested_pages, cache_available=self.use_cache and not cache.write_error,
+                conflicting_pages=tail_pages if conflicting_count else 0,
             )
         elif self._retried_ok:
             retry_note = f"补抓成功，共恢复 {self._retried_ok} 页。"
@@ -1062,7 +1069,7 @@ class CachedThreadFetcher:
 
     def _recovery_note(
         self, missing: list[int], *, empty_page: int | None, last_page: int,
-        page_count: int, requested_pages: int, cache_available: bool,
+        page_count: int, requested_pages: int, cache_available: bool, conflicting_pages: int = 0,
     ) -> str:
         """区分实际失败、提前结束和主动限页，说明本次保留的范围及重试方式。"""
         notes = []
@@ -1084,7 +1091,12 @@ class CachedThreadFetcher:
             detail = f"（最近一次失败原因：{self._last_page_error}）" if self._last_page_error else ""
             notes.append(f"第 {shown} 页{more}补抓 {self.retry_attempts} 次仍未成功{detail}。")
 
-        if missing and last_page > missing[0]:
+        if conflicting_pages:
+            notes.append(
+                f"首页显示共 {page_count} 页，第 {last_page} 页显示共 {conflicting_pages} 页。"
+                f"总页数不一致，本次只抓到第 {last_page} 页。"
+            )
+        elif missing and last_page > missing[0]:
             notes.append(f"首页显示共 {page_count} 页，缺页后的有效内容已保留至第 {last_page} 页。")
         else:
             notes.append(f"首页显示共 {page_count} 页，本次只抓到第 {last_page} 页。")
