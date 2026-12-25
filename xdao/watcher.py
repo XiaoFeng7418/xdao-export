@@ -312,11 +312,14 @@ def check_once(
             tail = previous.get("tail") if unfiltered else None
             if not isinstance(tail, list) or not all(type(pid) is int and pid > 0 for pid in tail):
                 tail = []
-            # 只有未筛选且含主帖的记录能确认可见回复数，包括删到只剩主帖的情况。
+            # 筛选后的楼号不能用来核对全串。仅有主帖时，可见回复数为零。
             visible = None
             if unfiltered and isinstance(floors, dict) and str(target.thread_id) in floors:
                 visible = len(floors) - 1
-            fetch_options["previous_export"] = PreviousExport(pages, replies, frozenset(tail), visible)
+            fetch_options["previous_export"] = PreviousExport(
+                pages, replies, frozenset(tail), visible,
+                floor_ids=frozenset(floors) if visible is not None else frozenset(),
+            )
         upgrade_tail = (
             target.resolved_site == "xdao" and unfiltered and "tail" not in previous and isinstance(floors, dict)
         )

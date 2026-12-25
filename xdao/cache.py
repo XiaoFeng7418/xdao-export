@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -90,12 +91,20 @@ class ThreadMeta:
 
 @dataclass(frozen=True)
 class PreviousExport:
-    """监控上次成功导出的范围。未按作者筛选时另记末页编号和可见回复总数。"""
+    """监控上次成功导出的范围。未按作者筛选时可用全串楼号核对缺失的回复。"""
 
     pages: int
     replies: int
     tail: frozenset[int] = frozenset()
     visible_replies: int | None = None
+    floor_ids: frozenset[str] = frozenset()
+
+    def missing_floors(self, replies: int, floor_ids: Collection[str]) -> bool:
+        """仅在此前全部可见、当前总数未减却没读全时核对旧楼。两组楼号均含主帖。"""
+        return (
+            self.visible_replies == self.replies and replies >= self.replies
+            and len(floor_ids) - 1 < replies and not self.floor_ids.issubset(floor_ids)
+        )
 
 
 @dataclass
@@ -532,20 +541,26 @@ class CachedThreadFetcher:
             return not self._tail_updated(ids, expected, last)
         return len(ids) < len(expected)
 
-    def _fewer_replies(self, cache: ThreadCache, number: int, payload: dict) -> bool:
-        """只核对上次已取到的范围。重复的楼层不能抵消该页少返回的回复。"""
+    def _missing_replies(self, cache: ThreadCache, number: int, payload: dict, *, cached: bool = False) -> bool:
+        """缓存页应与索引一致。实时响应允许同一页的楼层发生替换。"""
         if self._adapter.name != "xdao" or number > len(cache.page_replies):
             return False
         expected = self._remaining_replies(number, cache.page_replies[number - 1])
-        return len(self._unique_replies(number, payload)) < len(expected)
+        ids = self._unique_replies(number, payload)
+        if cached:
+            return not expected.issubset(ids)
+        return len(ids) < len(expected)
 
     def _growing_tail(self, cache: ThreadCache, pages: int, replies: int) -> tuple[int, int]:
         """上次能读到全部回复且末页较短时，跨页后按本串此前各页的平均长度复核。"""
         if self._adapter.name != "xdao":
             return 0, 0
         previous = self._previous_export
-        if previous and previous.tail and previous.visible_replies == previous.replies:
+        if previous and previous.visible_replies == previous.replies:
             number, count, size = previous.pages, previous.replies, len(previous.tail)
+            if not size and 1 < number < pages and 0 < count < replies:
+                # 旧监控记录没有末页楼号，等前面的页面读完再估算页长。
+                return number, 0
         elif cache.page_replies and cache.indexed_reply_count < replies:
             number, count = len(cache.page_replies), cache.indexed_reply_count
             if number >= pages or count != sum(map(len, cache.page_replies)):
@@ -590,14 +605,20 @@ class CachedThreadFetcher:
                 old = set(cache.page_replies[0])
                 if old and not self._tail_updated(set(self._reply_ids(first)), old, pages == 1):
                     raise XdaoError("第 1 页回复未完整更新，已保留原缓存，请稍后重试。")
-            if self._fewer_replies(cache, 1, first):
+            if self._missing_replies(cache, 1, first):
                 raise XdaoError("第 1 页的回复比上次少，但总回复数未减少。已保留原缓存，请稍后重试。")
             previous = self._previous_export
             if (previous and previous.visible_replies is not None
-                    and replies >= previous.replies and cache.pages >= previous.pages
-                    and sum(map(len, cache.page_replies[:previous.pages])) < previous.visible_replies):
-                # 共享缓存可能由另一个任务写入，不能持续命中比监控成品更短的记录。
-                refresh_pages = True
+                    and replies >= previous.replies and cache.pages >= previous.pages):
+                # 共享缓存也可能由其他任务写入。新楼数量超过漏掉的旧楼时，单看总数无法发现缺口。
+                if sum(map(len, cache.page_replies[:previous.pages])) < previous.visible_replies:
+                    refresh_pages = True
+                elif (requested_pages == pages and previous.floor_ids
+                      and sum(map(len, cache.page_replies)) < cache.reply_count):
+                    floors = {str(i) for ids in cache.page_replies for i in ids}
+                    floors.add(str(cache.thread_id))
+                    if previous.missing_floors(replies, floors):
+                        refresh_pages = True
 
         cached = {}
         longest = len(first["posts"])
@@ -655,7 +676,8 @@ class CachedThreadFetcher:
                             and cache.last_page_hash == ThreadCache.hash_payload(payload)):
                         self._previous_tail_ids = self._unique_replies(number, payload)
                     continue
-                if self._fewer_replies(cache, number, payload) or self._record_replies(number, payload) is not None:
+                if (self._missing_replies(cache, number, payload, cached=True)
+                        or self._record_replies(number, payload) is not None):
                     # 只复用第一处缺楼或重复之前的页面。
                     cache.pages = number - 1
                     break
@@ -679,7 +701,7 @@ class CachedThreadFetcher:
 
         回复数不变且缓存完整时通常只请求首页。开启 verify_cached 且请求范围
         包含末页时，还会重新抓取末页并比对指纹。refresh_pages 强制刷新所选范围。
-        关闭分页缓存后仍可通过 previous_export 核对页数和末页。
+        关闭分页缓存后仍可通过 previous_export 核对页数和上次导出的楼号。
         """
         self._retried_ok = 0
         self._last_page_error = ""
@@ -932,6 +954,9 @@ class CachedThreadFetcher:
         if page in payloads and not failed and blocked is None and requested_pages == page_count:
             ids = self._unique_replies(page, payloads[page])
             gap = reply_count - len(self._reply_sources)
+            if gap > 0 and not usual_size:
+                earlier = sum(len(self._unique_replies(i, payloads[i])) for i in range(1, page))
+                usual_size = earlier // (page - 1)
             if gap > 0 and len(ids) < usual_size:
                 payloads.pop(page)
                 for i in ids:
@@ -1082,7 +1107,7 @@ class CachedThreadFetcher:
         if page > 1 and len(parsed["posts"]) <= 1:
             # 新末页可能只有主帖。提前返回的空页或变空的旧末页不能覆盖缓存。
             if (not parsed["posts"] or page < self._adapter.page_count(payloads[1])
-                    or page == cache.pages or self._fewer_replies(cache, page, raw)):
+                    or page == cache.pages or self._missing_replies(cache, page, raw)):
                 return "end"
         if self._adapter.name == "xdao":
             ids = self._unique_replies(page, raw)
@@ -1237,6 +1262,9 @@ class CachedThreadFetcher:
         missing = sorted(failed_pages or ())
         if conflicting_pages <= page_count:
             conflicting_pages = 0
+        if (not missing and not conflicting_pages and last_page == page_count
+                and self._previous_export and self._previous_export.missing_floors(reply_count, fingerprints)):
+            raise XdaoError("总回复数未减少，但部分旧楼层未返回。已保留原文件，下次检查时会重试。")
         # 导出时保留缺页后的有效内容，缓存只记录从首页开始的连续范围。
         contiguous = min(last_page, missing[0] - 1) if missing else last_page
         # 读缓存时已剔除损坏、重复和因删帖失效的范围。更新旧末页失败时，

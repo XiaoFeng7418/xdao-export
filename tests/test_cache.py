@@ -12,6 +12,7 @@ from xdao.cache import (
     DEFAULT_PAGE_WORKERS,
     PAGE_WORKERS_MAX,
     CachedThreadFetcher,
+    PreviousExport,
     SAFETY_MAX_PAGES,
     ThreadCache,
     cache_dir_candidates,
@@ -407,6 +408,45 @@ def test_partial_growth_on_former_last_page_is_retried(artifacts_dir, returned, 
     assert sorted(p for _, p in api.requests) == [1, 3, 4]
     api.requests.clear()
     assert len(fetcher.fetch(7001).posts) == 70 and api.requests == [(7001, 1)]
+
+
+def test_recheck_cached_page_when_reply_count_matches_but_ids_changed(artifacts_dir):
+    api = FakeApi(long_thread_pages(3))
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    # 分页文件先于索引写入，回复数不变但最后一楼与新末页重复。
+    page = cache.load_page(2)
+    page["posts"][-1]["id"] = 8068
+    cache.store_page(2, page)
+    api.pages = long_thread_pages(4)
+    api.requests.clear()
+    recovered = fetcher.fetch(7001)
+    assert (7001, 2) in api.requests
+    assert [p.id for p in recovered.posts] == [7001, *range(8000, 8069)]
+    api.requests.clear()
+    assert len(fetcher.fetch(7001).posts) == 70 and api.requests == [(7001, 1)]
+
+
+def test_watch_repairs_a_shared_cache_that_lost_a_previous_reply(artifacts_dir):
+    api = FakeApi(long_thread_pages(3))
+    fetcher = make_fetcher(api, artifacts_dir)
+    old = fetcher.fetch(7001, max_pages=0)
+    previous = PreviousExport(
+        3, 50, frozenset(p.id for p in old.posts if p.page == 3), 50,
+        floor_ids=frozenset(str(p.id) for p in old.posts),
+    )
+    # 另一任务首次抓取时少读了一楼。新增的 19 楼使总数仍超过监控记录。
+    api.pages = long_thread_pages(4)
+    lost = api.pages[2]["Replies"].pop()
+    shared = make_fetcher(api, artifacts_dir / "shared")
+    assert len(shared.fetch(7001).posts) == 69
+    api.pages[2]["Replies"].append(lost)
+    api.requests.clear()
+    repaired = shared.fetch(7001, previous_export=previous)
+    assert (7001, 2) in api.requests and [p.id for p in repaired.posts] == [7001, *range(8000, 8069)]
+    api.requests.clear()
+    assert len(shared.fetch(7001).posts) == 70 and api.requests == [(7001, 1)]
 
 
 def test_former_last_page_catches_up_during_retry(artifacts_dir):
