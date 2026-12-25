@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 import traceback
 from collections.abc import Callable as Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog as filedialog, messagebox, ttk
@@ -1409,8 +1410,28 @@ class App(
         return _max_pages_text(self.max_pages_var.get())
 
     def until_thread_id(self) -> int | None:
-        """界面上填的串号截止；留空表示不截止。取值从网址或纯数字里解析。"""
-        return parse_thread_id(_until_thread_text(self.until_thread_var.get()) or None)
+        """返回包含在导出范围内的最大串号。"""
+        return parse_thread_id(_until_thread_text(self.until_thread_var.get()))
+
+    def validate_export_range(self, *, parent: tk.Misc | None = None) -> tuple[int, int | None] | None:
+        """导出和添加监控前检查主窗口的范围，输入无效时终止操作。"""
+        try:
+            field = "max_pages_entry"
+            pages = self.max_pages_limit()
+            field = "until_thread_entry"
+            return pages, self.until_thread_id()
+        except ValueError as exc:
+            message = str(exc)
+        if parent is not None:
+            message += "\n\n请在主窗口的「筛选与范围」中修改。"
+        messagebox.showwarning("请检查筛选与范围", message, parent=parent or self.root)
+        if parent is None:
+            if not self._advanced_options_open:
+                self.toggle_advanced_options()
+            entry = getattr(self, field)
+            entry.focus_set()
+            entry.selection_range(0, tk.END)
+        return None
 
     def persist_prefs(self) -> None:
         self.settings.output_dir = self.output_var.get().strip() or None
@@ -1420,9 +1441,11 @@ class App(
         self.settings.use_cache = bool(self.use_cache_var.get())
         self.settings.notify = bool(self.notify_var.get())
         self.settings.image_mode = self.current_image_mode()
-        # 导出范围也跟着存下来：下次打开程序还是这套范围，不用重填。
-        self.settings.max_pages = _max_pages_text(self.max_pages_var.get())
-        self.settings.until_thread_id = _until_thread_text(self.until_thread_var.get())
+        # 关闭窗口或切换外观也会保存设置。未填完的范围保留上次有效值。
+        with suppress(ValueError):
+            self.settings.max_pages = self.max_pages_limit()
+        with suppress(ValueError):
+            self.settings.until_thread_id = _until_thread_text(self.until_thread_var.get())
         self.save_settings()
 
     def persist_watch_targets(self) -> None:

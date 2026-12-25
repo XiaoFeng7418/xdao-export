@@ -64,13 +64,19 @@ def _assert_visible(dialog, widget):
 
 
 def test_watch_editor_keeps_save_and_cancel_visible(app):
+    app.watch_targets[0].include_hashes = [f"author{i}" for i in range(50)]
     listing = gui.WatchDialog(app)
     editor = gui.WatchEditDialog(listing, app.watch_targets[0])
     widgets = _minimum_size(editor)
     buttons = [w for w in widgets if isinstance(w, ttk.Button)]
-    assert {w.cget("text") for w in buttons} == {"保存", "取消"}
+    assert {w.cget("text") for w in buttons} == {"保存", "取消", "从主窗口复制"}
     for widget in buttons + [w for w in widgets if isinstance(w, ttk.Label)]:
         _assert_visible(editor, widget)
+    _assert_visible(editor, editor.hashes_entry)
+    assert editor.hashes_entry.instate(["readonly"])
+    assert editor.hashes_entry.get().endswith("author49")
+    editor.hashes_entry.xview_moveto(1)
+    assert editor.hashes_entry.xview()[0] > 0
     for widget in (w for w in widgets if isinstance(w, ttk.Entry)):
         assert font.Font(root=editor, font=widget.cget("font")).actual("size") >= theme.scaled(theme.SIZE_SMALL)
 
@@ -229,6 +235,7 @@ def test_watch_add_compares_settings_and_deduplicates_each_batch(app, monkeypatc
     app.current_image_mode = lambda: "embed"
     app.parse_hashes = lambda: []
     app.max_pages_limit = lambda: 0
+    app.until_thread_id = lambda: None
     info = Mock()
     monkeypatch.setattr(gui.messagebox, "showinfo", info)
     listing = gui.WatchDialog(app)
@@ -254,6 +261,46 @@ def test_watch_add_compares_settings_and_deduplicates_each_batch(app, monkeypatc
     assert app.persist_watch_targets.call_count == 5
     assert app.refresh_watch_status.call_count == 5
     assert "相同" in info.call_args.args[1]
+
+
+def test_watch_add_applies_cutoff_only_to_new_entries(app, monkeypatch):
+    existing = list(app.watch_targets)
+    app._collect_urls = lambda: ["7000", "https://bog.ac/t/7001", "https://www.nmbxd1.com/t/7002"]
+    app.scope_var = tk.StringVar(app.root, "all")
+    app.current_format = lambda: "html"
+    app.current_image_mode = lambda: "embed"
+    app.parse_hashes = lambda: []
+    app.max_pages_limit = lambda: 4
+    app.until_thread_id = lambda: 7001
+    info, warning = Mock(), Mock()
+    monkeypatch.setattr(gui.messagebox, "showinfo", info)
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    listing._add_from_input()
+    assert app.watch_targets[:2] == existing
+    assert [(t.thread_id, t.max_pages) for t in app.watch_targets[2:]] == [(7000, 4), (7001, 4)]
+    assert "跳过 1" in info.call_args.args[1] and "7001" in info.call_args.args[1]
+    app.until_thread_id = lambda: 6999
+    listing._add_from_input()
+    assert "截止串号" in warning.call_args.args[1] and "6999" in warning.call_args.args[1]
+    assert len(app.watch_targets) == 4
+    app.persist_watch_targets.assert_called_once()
+
+
+@pytest.mark.parametrize("pages, until, field", [("2页", "", "最多页数"), ("4", "7001串", "截止串号")])
+def test_watch_add_rejects_invalid_main_range(app, monkeypatch, pages, until, field):
+    app._collect_urls = lambda: ["7000"]
+    app.max_pages_var = tk.StringVar(app.root, pages)
+    app.until_thread_var = tk.StringVar(app.root, until)
+    app.max_pages_limit = lambda: gui.App.max_pages_limit(app)
+    app.until_thread_id = lambda: gui.App.until_thread_id(app)
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    listing._add_from_input()
+    assert field in warning.call_args.args[1] and warning.call_args.kwargs["parent"] is listing
+    assert len(app.watch_targets) == 2
+    app.persist_watch_targets.assert_not_called()
 
 
 def test_watch_edit_checks_duplicates_before_changing_settings_or_status(app, monkeypatch):
@@ -289,14 +336,109 @@ def test_watch_edit_checks_duplicates_before_changing_settings_or_status(app, mo
 
 def test_watch_edit_without_changes_keeps_last_check(app):
     target = app.watch_targets[0]
+    target.scope = "po"
     target.state, target.last_check = "无更新", 123
-    app.parse_hashes = lambda: ["demo"]
+    app.parse_hashes = Mock(return_value=["other"])
     listing = gui.WatchDialog(app)
     editor = gui.WatchEditDialog(listing, target)
     editor._save()
     assert (target.state, target.last_check) == ("无更新", 123)
+    assert target.scope == "po" and target.include_hashes == ["demo"]
+    app.parse_hashes.assert_not_called()
     app.persist_watch_targets.assert_not_called()
     assert not editor.winfo_exists()
+
+
+def test_watch_edit_page_limit_keeps_rule_authors_when_main_is_empty(app, monkeypatch):
+    target = app.watch_targets[0]
+    target.include_hashes = ["authorA", "authorB"]
+    app.parse_hashes = Mock(return_value=[])
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    editor = gui.WatchEditDialog(listing, target)
+    assert editor.hashes_entry.get() == "authorA, authorB"
+    editor.pages_var.set("12")
+    editor._save()
+    warning.assert_not_called()
+    app.parse_hashes.assert_not_called()
+    assert target.max_pages == 12 and target.include_hashes == ["authorA", "authorB"]
+    app.persist_watch_targets.assert_called_once()
+
+
+def test_watch_edit_copies_only_when_requested_and_checks_duplicates(app, monkeypatch):
+    target = app.watch_targets[0]
+    other = gui.WatchTarget(target.url_or_id, include_hashes=["new"], max_pages=target.max_pages)
+    app.watch_targets.append(other)
+    authors = []
+    app.parse_hashes = Mock(return_value=authors)
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    editor = gui.WatchEditDialog(listing, target)
+    editor.copy_button.invoke()
+    assert "主窗口" in warning.call_args.args[1]
+    assert editor.hashes_entry.get() == "demo"
+    authors.append("new")
+    editor.copy_button.invoke()
+    assert editor.hashes_entry.get() == "new"
+    assert target.include_hashes == ["demo"]
+    authors.append("changed")
+    editor._save()
+    assert "相同" in warning.call_args.args[1]
+    assert target.include_hashes == ["demo"]
+    app.persist_watch_targets.assert_not_called()
+    editor.pages_var.set("3")
+    editor._save()
+    assert target.include_hashes == ["new"] and target.max_pages == 3
+    assert app.parse_hashes.call_count == 2
+    app.persist_watch_targets.assert_called_once()
+
+
+def test_watch_edit_invalid_pages_and_cancel_preserve_saved_authors(app, monkeypatch):
+    target = app.watch_targets[0]
+    app.parse_hashes = lambda: ["new"]
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    editor = gui.WatchEditDialog(listing, target)
+    editor.copy_button.invoke()
+    editor.pages_var.set("1_0")
+    editor._save()
+    assert "页数上限无效" in warning.call_args.args[1]
+    assert editor.hashes_entry.get() == "new"
+    cancel = next(w for w in gui.Card._walk(editor) if isinstance(w, ttk.Button) and w.cget("text") == "取消")
+    cancel.invoke()
+    assert not editor.winfo_exists()
+    assert target.include_hashes == ["demo"] and target.max_pages == 245
+    app.persist_watch_targets.assert_not_called()
+
+
+@pytest.mark.parametrize("index, scope", [(0, "all"), (1, "po")])
+def test_watch_edit_scope_switch_clears_authors_only_on_save(app, index, scope):
+    target = app.watch_targets[0]
+    listing = gui.WatchDialog(app)
+    editor = gui.WatchEditDialog(listing, target)
+    _minimum_size(editor)
+    editor.scope_box.current(index)
+    editor.scope_box.event_generate("<<ComboboxSelected>>")
+    editor.update()
+    assert not editor.hashes_entry.winfo_ismapped()
+    assert target.include_hashes == ["demo"]
+    editor._save()
+    assert target.scope == scope and not target.include_hashes
+
+    app.parse_hashes = Mock(return_value=["new"])
+    editor = gui.WatchEditDialog(listing, target)
+    _minimum_size(editor)
+    editor.scope_box.current(2)
+    editor.scope_box.event_generate("<<ComboboxSelected>>")
+    editor.update()
+    _assert_visible(editor, editor.copy_button)
+    app.parse_hashes.assert_not_called()
+    editor.copy_button.invoke()
+    editor._save()
+    assert target.include_hashes == ["new"]
 
 
 def test_watch_edit_from_an_old_window_cannot_overwrite_the_new_settings(app, monkeypatch):
@@ -312,6 +454,23 @@ def test_watch_edit_from_an_old_window_cannot_overwrite_the_new_settings(app, mo
     older._save()
     warning.assert_called_once()
     assert target.max_pages == 3
+    app.persist_watch_targets.assert_called_once()
+
+
+def test_watch_edit_rejects_a_stale_author_selection(app, monkeypatch):
+    target = app.watch_targets[0]
+    app.parse_hashes = Mock(side_effect=[["first"], ["second"]])
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    older = gui.WatchEditDialog(listing, target)
+    newer = gui.WatchEditDialog(listing, target)
+    older.copy_button.invoke()
+    newer.copy_button.invoke()
+    newer._save()
+    older._save()
+    assert "移除或修改" in warning.call_args.args[1]
+    assert target.include_hashes == ["second"]
     app.persist_watch_targets.assert_called_once()
 
 

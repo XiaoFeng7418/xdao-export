@@ -1119,24 +1119,80 @@ def test_untils_hint_says_the_cutoff_thread_is_included():
 
 
 def test_max_pages_text_parses_user_input():
-    """留空或无效输入返回 0，正数原样保留。"""
-    assert gui._max_pages_text("") == 0
-    assert gui._max_pages_text("  ") == 0
-    assert gui._max_pages_text("0") == 0
+    """只有空值和零使用默认页数上限。"""
+    for raw in ("", "  ", "0", " 00 "):
+        assert gui._max_pages_text(raw) == 0
     assert gui._max_pages_text("12") == 12
     assert gui._max_pages_text(" 7 ") == 7
-    for bad in ("abc", "-3", "1.5"):
-        assert gui._max_pages_text(bad) == 0
+    for bad in ("abc", "-3", "1.5", "2页", "1_0", "²"):
+        with pytest.raises(ValueError, match="最多页数"):
+            gui._max_pages_text(bad)
 
 
 def test_until_thread_text_keeps_parseable_values_only():
-    """串号截止框：能解析出串号就留原文（网址原样），否则当没填。"""
-    assert gui._until_thread_text("") == ""
-    assert gui._until_thread_text("50000001") == "50000001"
-    url = "https://www.nmbxd1.com/t/50000001"
-    assert gui._until_thread_text(url) == url
-    for bad in ("不是网址", "abc123xyz", "0"):
-        assert gui._until_thread_text(bad) == ""
+    """保留有效的串号和网址，避免把输入错误当作清空截止值。"""
+    for raw in ("", "  ", "0", " 00 "):
+        assert gui._until_thread_text(raw) == ""
+    for raw in (
+        "50000001", "https://www.nmbxd1.com/t/50000001", "https://bog.ac/t/7001/3",
+        "https://www.nmbxd1.com/Forum/po/id/7001/page/4.html", "https://www.nmbxd1.com/m/t/7001?page=64",
+    ):
+        assert gui._until_thread_text(f" {raw} ") == raw
+    assert gui._until_thread_text("https://bog.ac/t/12/3") == "12"
+    for bad in (
+        "不是网址", "abc123xyz", "7001串", "7001.5", "-1", "²", "https://example.com/t/7001",
+        "https://www.nmbxd1.com/t/7001.5", "https://www.nmbxd1.com/t/7001串", "https://bog.ac/t/7001/0",
+    ):
+        with pytest.raises(ValueError, match="截止串号"):
+            gui._until_thread_text(bad)
+
+
+@pytest.mark.parametrize(("pages", "until", "field"), [
+    ("2页", "", "最多页数"), ("-1", "", "最多页数"), ("1.5", "", "最多页数"),
+    ("", "7001.5", "截止串号"), ("", "无效串号", "截止串号"),
+])
+def test_invalid_range_stops_before_login_or_directory_setup(live_app, monkeypatch, pages, until, field):
+    calls = _patch_gui_export(monkeypatch)
+    popped = _messagebox_calls(monkeypatch)
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **kw: pytest.fail("校验失败时不应询问登录"))
+    monkeypatch.setattr(live_app, "prepare_export_dir", lambda: pytest.fail("校验失败时不应创建目录"))
+    live_app.max_pages_var.set(pages)
+    live_app.until_thread_var.set(until)
+    summary = live_app._advanced_toggle_var.get()
+    assert field in summary and "无效" in summary and "已启用" not in summary
+
+    live_app.start(["7001"])
+
+    assert not live_app._exporting and not calls
+    assert len(popped) == 1 and popped[0][0] == "showwarning" and field in popped[0][2]
+    assert live_app._advanced_options_open
+    entry = live_app.max_pages_entry if pages else live_app.until_thread_entry
+    assert entry.get() == (pages or until) and entry.selection_present()
+
+
+def test_range_summary_and_prefs_follow_valid_inputs_across_rebuild(live_app):
+    url = "https://bog.ac/t/7001/3"
+    live_app.max_pages_var.set("7")
+    live_app.until_thread_var.set(url)
+    assert live_app.validate_export_range() == (7, 7001)
+    assert "已启用 页数、截止串号" in live_app._advanced_toggle_var.get()
+    live_app.persist_prefs()
+
+    live_app.max_pages_var.set("2页")
+    live_app.until_thread_var.set("7001串")
+    live_app.switch_font_scale(1.3)
+    assert live_app.settings.max_pages == 7 and live_app.settings.until_thread_id == url
+    assert live_app.max_pages_var.get() == "2页" and live_app.until_thread_var.get() == "7001串"
+    assert "无效" in live_app._advanced_toggle_var.get()
+
+    for raw in ("", "0", " 00 "):
+        live_app.max_pages_var.set(raw)
+        live_app.until_thread_var.set(raw)
+        assert live_app.validate_export_range() == (0, None)
+        label = live_app._advanced_toggle_var.get()
+        assert "已启用" not in label and "无效" not in label
+        live_app.persist_prefs()
+        assert live_app.settings.max_pages == 0 and live_app.settings.until_thread_id == ""
 
 
 def test_app_reads_the_range_inputs_from_its_own_variables():
@@ -1372,6 +1428,9 @@ class _AddTargetApp(_WatchApp):
 
     def max_pages_limit(self) -> int:
         return self._max_pages
+
+    def until_thread_id(self):
+        return None
 
 
 def test_watch_dialog_add_from_input_snapshots_current_settings(dialog_root, artifacts_dir):

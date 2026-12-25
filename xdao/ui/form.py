@@ -186,8 +186,15 @@ class ExportForm:
         advanced.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(theme.gap(0.5), 0))
         advanced.columnconfigure(1, weight=1)
 
+        # 切换字号或配色时保留尚未通过校验的输入。
+        if not hasattr(self, "max_pages_var"):
+            self.hashes_var = tk.StringVar(master=self.root, value=self.settings.include_hashes)
+            self.max_pages_var = tk.StringVar(master=self.root, value=str(self.settings.max_pages or ""))
+            self.until_thread_var = tk.StringVar(master=self.root, value=self.settings.until_thread_id or "")
+            for var in (self.hashes_var, self.max_pages_var, self.until_thread_var):
+                var.trace_add("write", self._update_filter_label)
+
         cookie_row = field(advanced, 0, "指定饼干")
-        self.hashes_var = tk.StringVar(master=self.root, value=self.settings.include_hashes)
         cookie_entry = ttk.Entry(cookie_row, textvariable=self.hashes_var, font=gui.SMALL_FONT, width=10)
         self.pick_cookie_button = ttk.Button(
             cookie_row,
@@ -200,15 +207,12 @@ class ExportForm:
         range_row = field(advanced, 1, "最多页数")
         page_group = ttk.Frame(range_row, style="Card.TFrame")
         until_group = ttk.Frame(range_row, style="Card.TFrame")
-        self.max_pages_var = tk.StringVar(master=self.root, value=str(self.settings.max_pages or ""))
-        ttk.Entry(page_group, textvariable=self.max_pages_var, font=gui.SMALL_FONT, width=5).pack(
-            side="left", fill="x", expand=True, padx=(0, theme.gap(0.5))
-        )
+        self.max_pages_entry = ttk.Entry(page_group, textvariable=self.max_pages_var, font=gui.SMALL_FONT, width=5)
+        self.max_pages_entry.pack(side="left", fill="x", expand=True, padx=(0, theme.gap(0.5)))
         ttk.Label(page_group, text=gui.MAX_PAGES_UNIT, style="Card.TLabel").pack(side="left")
         until_label = ttk.Label(until_group, text="截止串号" + gui.UNTIL_THREAD_ID_UNIT, style="Card.TLabel")
-        self.until_thread_var = tk.StringVar(master=self.root, value=self.settings.until_thread_id or "")
-        until_entry = ttk.Entry(until_group, textvariable=self.until_thread_var, font=gui.SMALL_FONT, width=9)
-        _pair_fields(until_label, until_entry, spacing=0.5)
+        self.until_thread_entry = ttk.Entry(until_group, textvariable=self.until_thread_var, font=gui.SMALL_FONT, width=9)
+        _pair_fields(until_label, self.until_thread_entry, spacing=0.5)
         _pair_fields(page_group, until_group)
         self.range_hint = ttk.Label(
             advanced,
@@ -219,8 +223,6 @@ class ExportForm:
         self.range_hint.grid(row=2, column=1, sticky="ew", pady=(theme.gap(0.5), 0))
         gui.wrap_to_width(self.range_hint, minimum=200)
         self._advanced_panel = advanced
-        for var in (self.hashes_var, self.max_pages_var, self.until_thread_var):
-            var.trace_add("write", self._update_filter_label)
         self._sync_advanced_options()
 
         # 输出目录和缓存操作
@@ -397,10 +399,20 @@ class ExportForm:
         if self._advanced_options_open:
             label = "−  收起筛选与范围"
         else:
-            active = [title for title, var in (
-                ("指定饼干", self.hashes_var), ("页数", self.max_pages_var), ("截止串号", self.until_thread_var),
-            ) if var.get().strip() not in ("", "0")]
-            hint = "已启用 " + "、".join(active) if active else "指定饼干、页数、截止串号"
+            active = ["指定饼干"] if self.hashes_var.get().strip() not in ("", "0") else []
+            invalid = []
+            for field, title, read in (
+                ("最多页数", "页数", self.max_pages_limit), ("截止串号", "截止串号", self.until_thread_id),
+            ):
+                try:
+                    if read():
+                        active.append(title)
+                except ValueError:
+                    invalid.append(field)
+            if invalid:
+                hint = "、".join(invalid) + "无效"
+            else:
+                hint = "已启用 " + "、".join(active) if active else "指定饼干、页数、截止串号"
             label = f"+  筛选与范围  ·  {hint}"
         self._advanced_toggle_var.set(label)
 

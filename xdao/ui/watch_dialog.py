@@ -9,10 +9,11 @@ from tkinter import filedialog, font, messagebox, ttk
 from typing import TYPE_CHECKING
 
 from .. import theme, watch_list
-from ..cache import SAFETY_MAX_PAGES
+from ..cache import SAFETY_MAX_PAGES, filter_until_thread_id
 from ..exporters import EXPORTERS
 from ..watcher import WatchTarget, target_key
 from ..widgets import Card, Divider
+from .settings import _max_pages_text
 
 if TYPE_CHECKING:
     from .. import gui
@@ -246,12 +247,27 @@ class WatchDialog(tk.Toplevel):
         return True
 
     def _add_from_input(self) -> None:
+        from .. import gui
+
         if self._list_locked(self):
             return
         urls = self.app._collect_urls()
         if not urls:
             messagebox.showwarning("提示", "请先在主窗口输入串网址或串号。", parent=self)
             return
+        limits = gui.App.validate_export_range(self.app, parent=self)
+        if limits is None:
+            return
+        max_pages, until = limits
+        urls, skipped = filter_until_thread_id(urls, until)
+        if not urls:
+            messagebox.showwarning(
+                "没有可添加的串",
+                f"所有串号均大于截止串号 {until}。请在主窗口调大或清空「截止串号」后重试。",
+                parent=self,
+            )
+            return
+        skipped_note = f"按截止串号 {until} 跳过 {len(skipped)} 项。" if skipped else ""
         known = {target_key(item) for item in self.app.watch_targets}
         added = []
         duplicates = 0
@@ -259,7 +275,6 @@ class WatchDialog(tk.Toplevel):
         format_key = self.app.current_format()
         hashes = self.app.parse_hashes()
         image_mode = self.app.current_image_mode()
-        max_pages = self.app.max_pages_limit()
         for url in urls:
             target = WatchTarget(
                 url_or_id=url, scope=scope, format_key=format_key,
@@ -275,10 +290,12 @@ class WatchDialog(tk.Toplevel):
             added.append(target)
         if not added:
             text = "列表中已有相同设置的监控项。" if duplicates else "未识别出串号，请检查主窗口中的输入。"
-            messagebox.showinfo("提示", text, parent=self)
+            messagebox.showinfo("提示", skipped_note + text, parent=self)
             return
         self.app.watch_targets.extend(added)
         self._save_list()
+        if skipped:
+            messagebox.showinfo("监控列表", f"已添加 {len(added)} 项。{skipped_note}", parent=self)
 
     def _edit_selected(self) -> None:
         """编辑所选监控项的设置，保留原串号。"""
@@ -447,7 +464,6 @@ class WatchEditDialog(tk.Toplevel):
         self._original_key = target_key(target)
         thread = _thread_label(target)
         self.title(f"编辑监控 · {thread}")
-        # 留出两行提示的位置，按钮和卡片间距只随 DPI 缩放。
         extra = max(0.0, theme.font_scale() - 1.0)
         width = min(self.winfo_screenwidth() - theme.gap(10), theme.gap(140 + 60 * extra))
         height = min(self.winfo_screenheight() - theme.gap(20), theme.gap(86 + 40 * extra))
@@ -461,7 +477,7 @@ class WatchEditDialog(tk.Toplevel):
         card.pack(fill="both", expand=True)
         body = card.body
 
-        # 先给保存操作留位，避免大字号说明文本挤掉整行按钮。
+        # 先给保存操作留位，避免大字号时按钮被表单挤出窗口。
         buttons = ttk.Frame(body, style="Card.TFrame")
         buttons.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
         ttk.Button(buttons, text="保存", command=self._save).pack(side="right")
@@ -483,10 +499,12 @@ class WatchEditDialog(tk.Toplevel):
         form.pack(fill="x", pady=(theme.gap(2), 0))
         form.columnconfigure(1, weight=1)
 
-        def label(row: int, text: str) -> None:
-            ttk.Label(form, text=text, style="Card.TLabel").grid(
+        def label(row: int, text: str) -> ttk.Label:
+            widget = ttk.Label(form, text=text, style="Card.TLabel")
+            widget.grid(
                 row=row, column=0, sticky="w", padx=(0, theme.gap(2)), pady=(0, theme.gap(1.25))
             )
+            return widget
 
         label(0, "抓取范围")
         self.scope_box = ttk.Combobox(
@@ -496,15 +514,30 @@ class WatchEditDialog(tk.Toplevel):
             values=[text for _, text in self.SCOPES],
         )
         self.scope_box.grid(row=0, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
-        include_hashes = bool(target.include_hashes)
-        if include_hashes:
+        self._hashes = list(target.include_hashes)
+        if self._hashes:
             self.scope_box.current(2)
         elif target.scope == "po":
             self.scope_box.current(1)
         else:
             self.scope_box.current(0)
 
-        label(1, "导出格式")
+        self._hashes_label = label(1, "指定饼干")
+        self._hashes_row = ttk.Frame(form, style="Card.TFrame")
+        self._hashes_row.grid(row=1, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
+        self._hashes_text = tk.StringVar(master=self, value=", ".join(self._hashes))
+        self.hashes_entry = ttk.Entry(
+            self._hashes_row, textvariable=self._hashes_text, font=gui.BODY_FONT, width=6, state="readonly"
+        )
+        self.hashes_entry.pack(side="left", fill="x", expand=True)
+        self.copy_button = ttk.Button(
+            self._hashes_row, text="从主窗口复制", style="Secondary.TButton", command=self._copy_hashes
+        )
+        self.copy_button.pack(side="right", padx=(theme.gap(1.5), 0))
+        self.scope_box.bind("<<ComboboxSelected>>", self._sync_hashes)
+        self._sync_hashes()
+
+        label(2, "导出格式")
         self._format_keys = list(EXPORTERS)
         self.format_box = ttk.Combobox(
             form,
@@ -512,7 +545,7 @@ class WatchEditDialog(tk.Toplevel):
             font=gui.BODY_FONT,
             values=[EXPORTERS[key][0] for key in self._format_keys],
         )
-        self.format_box.grid(row=1, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
+        self.format_box.grid(row=2, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
         self.format_box.current(
             self._format_keys.index(target.format_key)
             if target.format_key in self._format_keys
@@ -520,7 +553,7 @@ class WatchEditDialog(tk.Toplevel):
         )
         self.format_box.bind("<<ComboboxSelected>>", lambda _event: self._sync_image_mode())
 
-        label(2, "图片处理")
+        label(3, "图片处理")
         self._image_mode_keys = list(gui.IMAGE_MODE_KEYS)
         self.image_box = ttk.Combobox(
             form,
@@ -528,37 +561,42 @@ class WatchEditDialog(tk.Toplevel):
             font=gui.BODY_FONT,
             values=list(gui.IMAGE_MODE_LABELS),
         )
-        self.image_box.grid(row=2, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
+        self.image_box.grid(row=3, column=1, sticky="ew", pady=(0, theme.gap(1.25)))
         self.image_box.current(
             self.IMAGE_KEYS.index(target.image_mode)
             if target.image_mode in self.IMAGE_KEYS
             else 0
         )
 
-        label(3, "最多页数")
+        label(4, "最多页数")
         self.pages_var = tk.StringVar(master=self, value=str(target.max_pages) if target.max_pages else "")
         pages_row = ttk.Frame(form, style="Card.TFrame")
-        pages_row.grid(row=3, column=1, sticky="ew")
+        pages_row.grid(row=4, column=1, sticky="ew")
         ttk.Entry(pages_row, textvariable=self.pages_var, width=8, font=gui.BODY_FONT).pack(side="left")
         ttk.Label(
             pages_row, text=f"留空或填 0，最多 {SAFETY_MAX_PAGES} 页", style="CardMuted.TLabel"
         ).pack(side="left", padx=(theme.gap(1.5), 0))
 
-        note = ttk.Label(
-            body,
-            text="保存「指定饼干」时，读取主窗口「筛选与范围」中的当前值。",
-            style="CardMuted.TLabel",
-            justify="left",
-            wraplength=theme.gap(84),
-        )
-        note.pack(fill="x", pady=(theme.gap(2), 0))
-        gui.wrap_to_width(note, minimum=theme.gap(60))
-
         self.bind("<Escape>", lambda _event: self.destroy())
         self._sync_image_mode()
         self.scope_box.focus_set()
 
-    # ---------- 内部 ----------
+    def _sync_hashes(self, _event=None) -> None:
+        show = self.SCOPES[self.scope_box.current()][0] == "hashes"
+        for widget in (self._hashes_label, self._hashes_row):
+            if show:
+                widget.grid()
+            else:
+                widget.grid_remove()
+
+    def _copy_hashes(self) -> None:
+        hashes = self.app.parse_hashes()
+        if not hashes:
+            messagebox.showwarning("未复制", "主窗口未填写「指定饼干」。已保留当前筛选。", parent=self)
+            return
+        self._hashes = list(hashes)
+        self._hashes_text.set(", ".join(self._hashes))
+        self.hashes_entry.xview_moveto(0)
 
     def _sync_image_mode(self) -> None:
         """按格式更新图片选项。TXT 禁用图片，PDF 和 EPUB 不支持同名目录。"""
@@ -584,31 +622,32 @@ class WatchEditDialog(tk.Toplevel):
             self.destroy()
             return
         scope_key, _ = self.SCOPES[self.scope_box.current()]
-        hashes = self.app.parse_hashes() if scope_key == "hashes" else []
+        hashes = self._hashes if scope_key == "hashes" else []
         if scope_key == "hashes" and not hashes:
             messagebox.showwarning(
                 "提示",
-                "请先在主窗口「筛选与范围」中填写「指定饼干」，然后保存监控设置。",
+                "请先在主窗口「筛选与范围」中填写「指定饼干」，再点「从主窗口复制」。",
                 parent=self,
             )
             return
 
         raw_pages = self.pages_var.get().strip()
-        try:
-            max_pages = int(raw_pages) if raw_pages else 0
-        except ValueError:
-            messagebox.showwarning(
-                "提示", f"页数上限无效：{raw_pages}。请输入非负整数。", parent=self
-            )
-            return
-        if max_pages < 0:
+        if raw_pages.startswith("-") and raw_pages[1:].isdecimal():
             messagebox.showwarning("提示", f"页数上限不能为负数。填 0 时最多 {SAFETY_MAX_PAGES} 页。", parent=self)
+            return
+        try:
+            max_pages = _max_pages_text(raw_pages)
+        except ValueError:
+            messagebox.showwarning("提示", "页数上限无效。请输入非负整数。", parent=self)
             return
 
         choice = self.image_box.current()
+        # 饼干筛选优先于范围。保留原规则中的 PO 选项，避免仅点保存就重置检查记录。
+        if scope_key == "hashes":
+            scope_key = target.scope if target.include_hashes else "all"
         candidate = WatchTarget(
             url_or_id=target.url_or_id, site=target.site, thread_id=target.thread_id,
-            scope="po" if scope_key == "po" else "all", include_hashes=hashes,
+            scope=scope_key, include_hashes=hashes,
             format_key=self._format_keys[self.format_box.current()],
             image_mode=self._image_mode_keys[choice] if 0 <= choice < len(self._image_mode_keys) else "embed",
             max_pages=max_pages,

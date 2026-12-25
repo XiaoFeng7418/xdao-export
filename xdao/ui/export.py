@@ -120,7 +120,10 @@ class ExportController:
             return
 
         # 计数、进度和导出使用同一份筛选结果。
-        until_thread_id = self.until_thread_id()
+        limits = gui.App.validate_export_range(self)
+        if limits is None:
+            return
+        max_pages, until_thread_id = limits
         kept, skipped = filter_until_thread_id(urls, until_thread_id)
         if not kept:
             messagebox.showwarning(
@@ -147,8 +150,6 @@ class ExportController:
         resolved = self.prepare_export_dir()
         if resolved is None:
             return
-        # 填 0 时使用抓取器默认的安全上限。
-        max_pages = self.max_pages_limit()
         # 结束通知需要本次实际使用的目录。
         self._output_dir = resolved
         output_dir = resolved

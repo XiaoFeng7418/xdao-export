@@ -7,7 +7,8 @@ from collections.abc import Callable
 from tkinter import filedialog, ttk
 
 from .. import pdf_opts, theme
-from ..cache import PAGE_WORKERS_MAX, parse_thread_id
+from ..cache import PAGE_WORKERS_MAX
+from ..cache import until_thread_text as _until_thread_text  # noqa: F401 兼容原有导入路径
 from ..settings import (
     DEFAULT_EXPORT_FONT_SIZE, DEFAULT_PAGE_WORKERS, EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings,
 )
@@ -72,23 +73,16 @@ def _pdf_page_ranges_text(raw: str, fallback: str) -> str:
 
 
 def _max_pages_text(raw: str) -> int:
-    """保留正整数上限。其余输入返回 0，使用抓取器的默认安全上限。"""
+    """空值和零使用默认页数上限，其他输入必须是正整数。"""
     text = str(raw or "").strip()
     if not text:
         return 0
-    try:
-        value = int(text)
-    except (TypeError, ValueError):
-        return 0
-    return value if value > 0 else 0
-
-
-def _until_thread_text(raw: str) -> str:
-    """保留有效截止串号或网址的原始写法，便于回显。"""
-    text = str(raw or "").strip()
-    if not text or text == "0":
-        return ""
-    return text if parse_thread_id(text) is not None else ""
+    if text.isdecimal():
+        try:
+            return int(text)
+        except ValueError:  # 超过 Python 的整数转换长度限制。
+            pass
+    raise ValueError("「最多页数」请填写正整数，使用默认上限时留空或填 0。")
 
 
 class SettingsDialog(tk.Toplevel):
