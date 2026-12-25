@@ -1,13 +1,7 @@
-"""Tkinter 图形界面。
+"""经典界面的入口、共享状态与登录线程。
 
-配色、字体、间距与 ttk 样式集中在 :mod:`xdao.theme`，圆角卡片、状态胶囊、
-扁平文本域等自绘控件在 :mod:`xdao.widgets`；布局与各项操作分在 :mod:`xdao.ui`。
-这里保留 App 入口、共享状态、登录工作线程和原有导出名称。
-
-线程模型（沿用项目原有的约定，务必保持）：
-``App`` 不是 Tk 组件，因此任何定时回调都必须写 ``self.root.after(...)``，
-不能写 ``self.after(...)``，否则日志与进度不会刷新。
-后台工作线程只往 ``queue.Queue`` 里投消息，主线程用 ``after`` 轮询消费。
+布局和操作见 xdao.ui，样式与自绘控件见 xdao.theme 和 xdao.widgets。
+后台线程通过队列传递消息。App 持有 Tk 根窗口，由主线程通过 root.after 轮询。
 """
 
 from __future__ import annotations
@@ -269,13 +263,7 @@ MONO_FONT = mono(theme.SIZE_SMALL)
 
 
 def refresh_fonts(root: tk.Misc | None = None) -> None:
-    """重算模块级字体别名，跟 ``theme`` 探测出的真实字体保持一致。
-
-    导入期还没有根窗口，``theme`` 只能给出候选里的第一个；等界面起来后
-    ``theme.resolve_fonts`` 才探到真正装了的族名。不重算的话，"控件实际
-    用的字体"与 ``theme.FONT_MONO`` 就会分叉（CI 上表现为
-    ``assert 'Consolas' == 'Cascadia Mono'``）。``setup_style()`` 会调它。
-    """
+    """创建根窗口并确定可用字体后，更新导入时暂用的字体。"""
     global FONT_UI, SECTION_FONT, BODY_FONT, SMALL_FONT, MONO_FONT
     theme.resolve_fonts(root)
     FONT_UI = theme.FONT_UI
@@ -337,11 +325,7 @@ def describe_export_failure(exc: BaseException) -> str:
 
 
 def _baseline_lift(widget: tk.Misc, big: tuple, small: tuple) -> int:
-    """大小两种字号的文字底对齐（``anchor="s"``）后，小字还要往上抬几像素才落在同一条基线上。
-
-    两段文字的底边对齐不等于基线对齐：大字的下沉（descent）比小字多出几像素，
-    只做底对齐时小字看起来会往下掉一截。量不出来（没有显示环境）就不抬。
-    """
+    """按两种字体的基线下方高度差上移小字，使文字基线对齐。"""
     try:
         big_descent = int(widget.tk.call("font", "metrics", big, "-descent"))
         small_descent = int(widget.tk.call("font", "metrics", small, "-descent"))
@@ -368,13 +352,7 @@ def fold_buttons_when_narrow(
     gap_steps: float = 1.5,
     row_style: str = "Card.TFrame",
 ) -> None:
-    """一行放不下时，把次要按钮折到第二行，别让窗口把两头切掉。
-
-    「环境自检」最小宽度 520，那排五个按钮加起来要 559 px：不折行的话
-    pack 会把先放的按钮撑满、后面的被挤到窗口外面（运行环境截图里「重新自检」
-    和「复制结果」都只露半截）。这里给容器加一行 ``bottom``，窗口够宽时
-    两组按钮在同一行（``secondary`` 靠右），不够宽时后者整组落到第二行。
-    """
+    """主按钮固定在首行左侧。右侧空间不足时，次要按钮整组移到第二行。"""
     gap = theme.gap(gap_steps)
     top = ttk.Frame(row, style=row_style)
     bottom = ttk.Frame(row, style=row_style)
@@ -387,8 +365,6 @@ def fold_buttons_when_narrow(
         state["narrow"] = narrow
         for button in (*primary, *secondary):
             button.pack_forget()
-        # 主按钮永远待在第一行（窄的时候第二行只放次要按钮，免得整排
-        # 一起挪到下面、第一行空着）。
         for index, button in enumerate(primary):
             button.pack(in_=top, side="left", padx=(gap if index else 0, 0))
             button.lift()
@@ -1321,20 +1297,19 @@ class App(
         self._watching = False
         self._watch_stopping = False
         self._watch_stop: threading.Event | None = None
-        # 桌面通知在主线程（_poll_watch）里发，这样通知失败也不会影响监控线程
+        # 在主线程发通知，避免阻塞监控线程。
         self._watch_notifier: Notifier | None = None
         self._watch_dialog: WatchDialog | None = None
         self._selftest_dialog: SelftestDialog | None = None
-        # 新版本检查的结果（后台线程查完，主线程读）
         self._update_result: object | None = None
         self._update_button: ttk.Button | None = None
         self._checking_update = False
         self._update_queue: queue.Queue = queue.Queue()
-        # 一键升级期间的状态（升级包下载、自检、换文件都走同一条队列回报）
+        # 升级包下载、自检和替换文件共用一个进度队列。
         self._upgrading = False
         self._upgrade_spawned = False
         self._upgrade_queue: queue.Queue = queue.Queue()
-        # 切换主题时旧控件会被销毁，这里记住本次实例出来的控件，便于重建
+        # 切换主题时按此列表销毁并重建控件。
         self._widget_roots: list[tk.Misc] = []
 
         # 启动检测工具按同一标题查找主窗口。
