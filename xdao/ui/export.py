@@ -588,9 +588,12 @@ class ExportController:
                 "可重新导出未完成的串。启用缓存后可复用已保存的页面。",
             )
             return
+        all_skipped = not failed and 0 < reused == succeeded == total
+        phase = "全部跳过" if all_skipped else "完成"
         summary = breakdown or f"成功 {succeeded} / {total} 个串"
-        self.progress_var.set(f"完成：{summary}，用时 {elapsed:.0f} 秒")
-        self.log(f"全部处理完毕：{summary}，用时 {elapsed:.1f} 秒。")
+        self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
+        log_title = phase if all_skipped else "全部处理完毕"
+        self.log(f"{log_title}：{summary}，用时 {elapsed:.1f} 秒。")
         if failed:
             self.log("失败清单：" + "、".join(failed))
         self.refresh_cache_info()
@@ -605,6 +608,14 @@ class ExportController:
                 "部分失败",
                 f"{detail}。\n\n"
                 f"请查看日志了解原因，再点击「重试失败项」。\n\n导出目录：\n{output_dir}",
+            )
+        elif all_skipped:
+            detail = f"{breakdown}。同名文件未更新。"
+            gui.App._present_activity(self, phase, detail, "warn", succeeded, total)
+            messagebox.showinfo(
+                phase,
+                f"{detail}\n\n要重新导出，请先备份原文件，再到「设置 → 导出」关闭「跳过已有的非空文件」，"
+                f"保存后点击「开始导出」。\n\n导出目录：\n{output_dir}",
             )
         else:
             gui.App._present_activity(self, "已完成", breakdown or "可在导出目录查看文件。", "ok", succeeded, total)

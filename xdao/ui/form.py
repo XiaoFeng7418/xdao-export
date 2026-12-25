@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import ttk
 
@@ -12,7 +13,7 @@ from ..widgets import Card, Divider, FlatText, SectionHeading
 from .scrolling import bind_form_text, bind_scroll_area
 
 
-def _pair_fields(first: tk.Widget, second: tk.Widget, *, spacing: float = 2) -> None:
+def _pair_fields(first: tk.Widget, second: tk.Widget, *, spacing: float = 2) -> Callable[[], None]:
     """同一行的两组表单项放不下时，整体换行，避免裁掉下拉框和单位。"""
     row = first.master
     gap = theme.gap(spacing)
@@ -21,7 +22,9 @@ def _pair_fields(first: tk.Widget, second: tk.Widget, *, spacing: float = 2) -> 
     first.grid(row=0, column=0, sticky="ew")
     second.grid(row=0, column=1, sticky="ew", padx=(gap, 0))
 
-    def fit(_event: tk.Event) -> None:
+    def fit(_event: tk.Event | None = None) -> None:
+        if not first.winfo_manager():
+            return  # 同一位置已改为显示另一组控件。
         info = second.grid_info()
         if not info:
             row.columnconfigure(1, weight=0)
@@ -37,6 +40,7 @@ def _pair_fields(first: tk.Widget, second: tk.Widget, *, spacing: float = 2) -> 
     row.bind("<Configure>", fit, add="+")
     second.bind("<Map>", fit, add="+")
     second.bind("<Unmap>", fit, add="+")
+    return fit
 
 
 class ExportForm:
@@ -116,7 +120,8 @@ class ExportForm:
             return holder
 
         scope_row = field(fields, 0, "抓取范围")
-        self.scope_var = tk.StringVar(master=self.root, value=self.settings.scope or "all")
+        if not hasattr(self, "scope_var"):
+            self.scope_var = tk.StringVar(master=self.root, value=self.settings.scope or "all")
         everyone = ttk.Radiobutton(
             scope_row, text="所有人发言", variable=self.scope_var, value="all",
             style="Segment.TRadiobutton",
@@ -126,6 +131,20 @@ class ExportForm:
             style="Segment.TRadiobutton",
         )
         _pair_fields(everyone, author, spacing=0.5)
+        self._scope_buttons = (everyone, author)
+
+        def clear_authors() -> None:
+            self.hashes_var.set("")
+            selected = author if self.scope_var.get() == "po" else everyone
+            selected.after_idle(selected.focus_set)
+
+        self._selected_authors = ttk.Label(scope_row, style="CardAccent.TLabel")
+        self.clear_authors_button = ttk.Button(
+            scope_row, text="清空作者", style="Card.Ghost.TButton", command=clear_authors,
+        )
+        self._fit_authors = _pair_fields(self._selected_authors, self.clear_authors_button, spacing=1)
+        self._selected_authors.grid_remove()
+        self.clear_authors_button.grid_remove()
 
         Divider(fields).grid(
             row=1, column=0, columnspan=2, sticky="ew",
@@ -441,35 +460,63 @@ class ExportForm:
             panel.grid_remove()
 
     def _update_filter_label(self, *_args) -> None:
-        if self._advanced_options_open:
-            label = "−  收起筛选与范围"
-        else:
-            active = ["指定饼干"] if self.hashes_var.get().strip() not in ("", "0") else []
-            invalid = []
-            for field, title, read in (
-                ("最多页数", "页数", self.max_pages_limit), ("截止串号", "截止串号", self.until_thread_id),
-            ):
-                try:
-                    if read():
-                        active.append(title)
-                except ValueError:
-                    invalid.append(field)
-            if invalid:
-                hint = "、".join(invalid) + "无效"
-            else:
-                hint = "已启用 " + "、".join(active) if active else "指定饼干、页数、截止串号"
-            label = f"+  筛选与范围  ·  {hint}"
-            width = self._advanced_toggle.master.winfo_width()
-            if width > 1:
-                needed = self.root.tk.call("font", "measure", theme.font(theme.SIZE_SMALL), label)
-                if int(needed) + theme.gap(6) > width:
-                    label = "+  筛选与范围"
-                    if invalid:
-                        label += "  ·  输入无效"
-                    elif active:
-                        label += f"  ·  已启用 {len(active)} 项"
+        # 指定作者优先于范围单选。保留原范围和编辑中的分隔符，仅切换可见控件。
+        count = len(self.parse_hashes())
+        if count:
+            text = f"已选 {count} 位作者"
+            if text != self._selected_authors.cget("text"):
+                self._selected_authors.configure(text=text)
+                self._fit_authors()
+        if bool(count) != bool(self._selected_authors.winfo_manager()):
+            authors = (self._selected_authors, self.clear_authors_button)
+            hide, show = (self._scope_buttons, authors) if count else (authors, self._scope_buttons)
+            for widget in hide:
+                widget.grid_remove()
+            for widget in show:
+                widget.grid()
+        label = "−  收起筛选与范围" if self._advanced_options_open else self._filter_summary(count)
         if label != self._advanced_toggle_var.get():
             self._advanced_toggle_var.set(label)
+
+    def _filter_summary(self, authors: int) -> str:
+        """空间不足时优先保留输入错误和页数上限，选中作者数在范围行始终可见。"""
+        invalid = []
+        try:
+            pages = self.max_pages_limit()
+        except ValueError:
+            pages = 0
+            invalid.append("最多页数")
+        try:
+            until = self.until_thread_id()
+        except ValueError:
+            until = None
+            invalid.append("截止串号")
+        error = "、".join(invalid) + "无效" if invalid else ""
+        limit = f"最多 {pages} 页" if pages else ""
+        cutoff = f"截止串号 {until}" if until else ""
+        selected = f"已选 {authors} 位作者" if authors else ""
+        bounds = " · ".join(filter(None, (error, limit, cutoff)))
+        hint = " · ".join(filter(None, (bounds, selected))) or "指定饼干、页数、截止串号"
+        title = "+  筛选与范围"
+        options = [f"{title}  ·  {hint}"]
+        if bounds:
+            options.extend((f"{title} · {bounds}", f"+ 筛选 · {bounds}"))
+        if invalid:
+            if limit:
+                options.append(f"+ 筛选 · 输入无效 · {limit}")
+            options.extend((f"+ 筛选 · {error}", f"{title} · 输入无效"))
+        elif limit:
+            options.extend((f"{title} · {limit}", f"+ 筛选 · {limit}", f"{title} · 已限页"))
+        elif cutoff:
+            options.append(f"{title} · 已设截止串号")
+        elif selected:
+            options.append(f"+ 筛选 · {selected}")
+        width = self._advanced_toggle.master.winfo_width()
+        for text in options:
+            needed = self.root.tk.call("font", "measure", theme.font(theme.SIZE_SMALL), text)
+            if width <= 1 or int(needed) + theme.gap(6) <= width:
+                return text
+        return title
 
     def toggle_advanced_options(self) -> None:
         """切换筛选区，重建窗口时保留展开状态。"""

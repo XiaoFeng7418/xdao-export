@@ -280,7 +280,7 @@ def test_large_dpi_keeps_collapsed_form_inside_viewport(app: gui.App) -> None:
         root.geometry("940x680")
         app.urls_text.insert("1.0", "7001\n7002\n7003")
         app.cache_info_var.set("缓存估算：3 个串 · 28 页 · 42 张图片 · 8.6 MB · 演示目录")
-        for filters in (("", "", ""), ("DEMO", "120", "7500"), ("", "-5", "-4")):
+        for filters in (("", "", ""), ("DEMO", "120", "7500"), ("DEMO", "120", "-4"), ("", "-5", "-4")):
             app.hashes_var.set(filters[0])
             app.max_pages_var.set(filters[1])
             app.until_thread_var.set(filters[2])
@@ -290,6 +290,19 @@ def test_large_dpi_keeps_collapsed_form_inside_viewport(app: gui.App) -> None:
             for control in (app.load_list_button, app.image_mode_box, app._advanced_toggle):
                 assert control.winfo_rootx() + control.winfo_width() <= canvas.winfo_rootx() + canvas.winfo_width()
                 assert control.winfo_width() >= control.winfo_reqwidth()
+            if filters[0]:
+                assert "最多 120 页" in app._advanced_toggle_var.get()
+                if filters[2] == "-4":
+                    assert "无效" in app._advanced_toggle_var.get()
+                for control in (app._selected_authors, app.clear_authors_button):
+                    assert control.winfo_ismapped() and control.winfo_width() >= control.winfo_reqwidth()
+                    assert control.winfo_rootx() + control.winfo_width() <= canvas.winfo_rootx() + canvas.winfo_width()
+                canvas.yview_moveto(1)
+                root.update()
+                app.clear_authors_button.event_generate("<FocusIn>")
+                root.update()
+                offset = app.clear_authors_button.winfo_rooty() - canvas.winfo_rooty()
+                assert 0 <= offset <= canvas.winfo_height() - app.clear_authors_button.winfo_height()
             assert app.cache_label.winfo_width() >= canvas.winfo_width() / 2
             assert "3 行" in app._input_hint.get()
             assert app.load_list_button.master.winfo_height() <= app.load_list_button.winfo_height() + theme.gap(1)
@@ -303,6 +316,92 @@ def test_large_dpi_keeps_collapsed_form_inside_viewport(app: gui.App) -> None:
         root.tk.call("tk", "scaling", scaling)
         theme.set_dpi_scale(dpi)
         theme.set_font_scale(font)
+
+
+@pytest.mark.parametrize("scope", ["all", "po"])
+def test_selected_authors_replace_scope_until_cleared(compact_app: gui.App, scope: str) -> None:
+    app = compact_app
+    app.scope_var.set(scope)
+    app.max_pages_var.set("0100")
+    app.until_thread_var.set("7001")
+    raw = "  DemoA, 0 DemoA,  "
+    app.hashes_var.set(raw)
+    _settle(app)
+    assert app.parse_hashes() == ["DemoA", "0"]
+    assert app._selected_authors.cget("text") == "已选 2 位作者"
+    assert app.clear_authors_button.winfo_ismapped()
+    assert app.hashes_var.get() == raw
+    app.toggle_advanced_options()
+    app.switch_theme("dark", persist=False)
+    app.switch_font_scale(1.3, persist=False)
+    _settle(app)
+    canvas = scroll_canvas(app)
+    radios = {str(w.cget("value")): w for w in _widgets(canvas) if isinstance(w, ttk.Radiobutton)}
+    assert set(radios) == {"all", "po"} and not any(w.winfo_ismapped() for w in radios.values())
+    assert app.scope_var.get() == scope and app.hashes_var.get() == raw
+    assert app._selected_authors.winfo_ismapped() and app.clear_authors_button.winfo_ismapped()
+    assert app.urls_text.tk_focusNext() is app.clear_authors_button
+    summary = app._advanced_toggle_var.get()
+    assert "DemoA" not in summary and "最多 100 页" in summary
+    app.clear_authors_button.invoke()
+    _settle(app)
+    assert not app.hashes_var.get() and not app._advanced_options_open
+    assert not app._selected_authors.winfo_ismapped() and not app.clear_authors_button.winfo_ismapped()
+    assert all(w.winfo_ismapped() for w in radios.values()) and radios[scope].instate(["selected"])
+    assert app.root.focus_lastfor() is radios[scope]
+    assert app.max_pages_var.get() == "0100" and app.until_thread_var.get() == "7001"
+    assert "最多 100 页" in app._advanced_toggle_var.get()
+
+
+def test_selected_authors_reflow_when_count_changes(app: gui.App) -> None:
+    app.hashes_var.set("0")
+    _settle(app)
+    first, second = app._selected_authors, app.clear_authors_button
+    # 只留够一位数的空间，人数变化时容器宽度保持不变。
+    width = first.winfo_reqwidth() + second.winfo_reqwidth() + theme.gap(1) + 1
+    first.master.grid_configure(sticky="w")
+    first.master.grid_propagate(False)
+    first.master.configure(width=width, height=second.winfo_reqheight() * 3)
+    _settle(app)
+    assert second.grid_info()["row"] == 0
+    app.hashes_var.set(",".join(str(i) for i in range(1024)))
+    _settle(app)
+    assert first.cget("text") == "已选 1024 位作者" and second.grid_info()["row"] == 1
+    assert all(w.winfo_width() >= w.winfo_reqwidth() for w in (first, second))
+    app.hashes_var.set("0")
+    _settle(app)
+    assert second.grid_info()["row"] == 0
+
+
+def test_author_scope_uses_parsed_values_without_rewriting_input(app: gui.App) -> None:
+    app.scope_var.set("po")
+    for raw, count in [("0", 1), ("  0, 0  ", 1), (", ,  ", 0), ("  DemoA DemoB,DemoA  ", 2), ("", 0)]:
+        app.hashes_var.set(raw)
+        _settle(app)
+        assert app.hashes_var.get() == raw and app.scope_var.get() == "po"
+        summary = app._advanced_toggle_var.get()
+        assert bool(app.clear_authors_button.winfo_ismapped()) == bool(count)
+        if count:
+            assert app._selected_authors.cget("text") == f"已选 {count} 位作者"
+            assert f"{count} 位作者" in summary and "Demo" not in summary
+        else:
+            assert "已选" not in summary and "已启用" not in summary
+
+
+def test_collapsed_range_summary_shows_page_limit_and_errors(app: gui.App) -> None:
+    app.max_pages_var.set("100")
+    app.until_thread_var.set("7001")
+    _settle(app)
+    summary = app._advanced_toggle_var.get()
+    assert "截止串号 7001" in summary and "最多 100 页" in summary
+    assert "已启用 页数" not in summary
+    app.until_thread_var.set("bad")
+    assert "截止串号无效" in app._advanced_toggle_var.get() and "最多 100 页" in app._advanced_toggle_var.get()
+    app.max_pages_var.set("bad")
+    assert "无效" in app._advanced_toggle_var.get() and "最多 100 页" not in app._advanced_toggle_var.get()
+    app.until_thread_var.set("")
+    app.max_pages_var.set("0")
+    assert "最多 0 页" not in app._advanced_toggle_var.get() and "已启用" not in app._advanced_toggle_var.get()
 
 
 def test_settings_focus_follows_keyboard_traversal(compact_app: gui.App) -> None:
@@ -337,6 +436,9 @@ def test_form_reflows_at_large_system_and_app_scale(app: gui.App, system_scale: 
             assert widget.winfo_width() >= widget.winfo_reqwidth(), widget
         assert app.image_mode_box.winfo_rooty() > app.format_box.winfo_rooty()
         for label in _widgets(scroll_canvas(app)):
+            if label in (app._selected_authors, app.clear_authors_button):
+                assert not label.winfo_ismapped()
+                continue
             if isinstance(label, (ttk.Label, ttk.Checkbutton, ttk.Radiobutton, ttk.Button)):
                 assert label.winfo_ismapped() and label.winfo_width() >= label.winfo_reqwidth(), label
         app.format_box.current(app._format_keys.index("txt"))
@@ -544,7 +646,7 @@ def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
     assert app.cache_label.winfo_rooty() + app.cache_label.winfo_height() <= canvas_bottom
     app.toggle_advanced_options()
     app.root.update_idletasks()
-    assert "已启用 页数" in app._advanced_toggle_var.get()
+    assert "最多 5 页" in app._advanced_toggle_var.get()
     assert not app._scroll_needed
 
 

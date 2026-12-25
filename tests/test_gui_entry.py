@@ -1130,7 +1130,8 @@ def test_range_summary_and_prefs_follow_valid_inputs_across_rebuild(live_app):
     live_app.max_pages_var.set("7")
     live_app.until_thread_var.set(url)
     assert live_app.validate_export_range() == (7, 7001)
-    assert "已启用 页数、截止串号" in live_app._advanced_toggle_var.get()
+    summary = live_app._advanced_toggle_var.get()
+    assert "最多 7 页" in summary and "截止串号 7001" in summary
     live_app.persist_prefs()
 
     live_app.max_pages_var.set("2页")
@@ -4913,8 +4914,8 @@ def test_gui_export_writes_a_report_when_a_thread_is_incomplete(
     )
 
 
-@pytest.mark.parametrize("merge", [True, False])
-def test_gui_does_not_attach_new_notes_to_skipped_documents(artifacts_dir, monkeypatch, merge):
+@pytest.mark.parametrize(("merge", "count"), [(False, 1), (False, 2), (True, 2)])
+def test_gui_does_not_attach_new_notes_to_skipped_documents(artifacts_dir, monkeypatch, merge, count):
     _patch_gui_export_with_note(monkeypatch, note="缺第 3 页")
     exporter = _MergeExporter()
     exporter.last_skipped = True
@@ -4926,12 +4927,28 @@ def test_gui_does_not_attach_new_notes_to_skipped_documents(artifacts_dir, monke
     out = artifacts_dir / "out"
     out.mkdir()
     app = _FakeApp(settings, out)
-    gui.App.start(app, ["50000001", "7001002"])
+    gui.App.start(app, ["50000001", "7001002"][:count])
     messages = _drain(app)
     done = next(payload for kind, payload in messages if kind == "done")
-    assert done[:3] == (2, 2, []) and not done[4]
+    assert done[:3] == (count, count, []) and not done[4]
     assert not list(out.glob("导出报告-*.txt"))
     assert any("跳过已有文件" in str(msg) for kind, msg in messages if kind == "log")
+
+    infos = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: infos.append((title, body)))
+    for method in ("showwarning", "askyesno"):
+        monkeypatch.setattr(gui.messagebox, method, lambda *a, **kw: pytest.fail("不应提示缺页或登录"))
+    gui.App._finish(app, *done)
+
+    (title, body), = infos
+    assert title == app._activity_state[0] == "全部跳过"
+    assert app._activity_state[2] == "warn"
+    assert app.progress_var.get().startswith("全部跳过")
+    for text in (body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)):
+        assert f"新导出 0 个串，跳过已有成品 {count} 个串" in text
+    assert "未更新" in body and str(out) in body
+    assert "设置 → 导出" in body and "关闭「跳过已有的非空文件」" in body
+    assert "开始导出" in body and "缺第 3 页" not in body
 
 
 def test_gui_export_writes_no_report_when_everything_is_clean(artifacts_dir, monkeypatch):
