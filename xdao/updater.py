@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -16,6 +17,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,7 +42,8 @@ LEFTOVER_MIN_AGE = 30.0
 STAGING_STALE_SECONDS = 600.0
 #: 备份目录名格式为 ``<原目录名>.old-<年月日>-<时分秒>``。
 BACKUP_SUFFIX = ".old-"
-#: 按目录修改时间计算的备份保留期（秒）。
+_BACKUP_TIME_FORMAT = "%Y%m%d-%H%M%S"
+#: 从备份生成时间和目录修改时间中较晚的一项起算的保留期（秒）。
 BACKUP_KEEP_SECONDS = 24 * 60 * 60
 #: 等待旧进程退出的最长时间（秒）。
 WAIT_FOR_EXIT_SECONDS = 60.0
@@ -237,7 +240,7 @@ class UpgradePlan:
     def backup_dir(self) -> Path:
         if self.target is None:
             return Path()
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        stamp = time.strftime(_BACKUP_TIME_FORMAT)
         return self.target.with_name(f"{self.target.name}{BACKUP_SUFFIX}{stamp}")
 
 
@@ -329,24 +332,58 @@ def swap_in(payload: Path, plan: UpgradePlan) -> Path:
     return backup
 
 
+def _plain_entry(path: Path, kind: int) -> os.stat_result | None:
+    info = path.lstat()
+    # Windows 目录联接可能同时具有普通目录属性。
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    return info if stat.S_IFMT(info.st_mode) == kind else None
+
+
+def _installation_info(directory: Path) -> os.stat_result | None:
+    """仅识别包含普通启动器文件和 _internal 目录的免安装包。"""
+    info = _plain_entry(directory, stat.S_IFDIR)
+    if info is None or _plain_entry(directory / LAUNCHER_NAME, stat.S_IFREG) is None:
+        return None
+    if _plain_entry(directory / "_internal", stat.S_IFDIR) is None:
+        return None
+    return info
+
+
 def cleanup_backups(
     parent: Path | None = None, *, keep_seconds: float = BACKUP_KEEP_SECONDS
 ) -> list[Path]:
-    """按目录修改时间清理过期备份，返回成功删除的路径。"""
+    """仅清理当前安装目录的过期备份，返回成功删除的路径。"""
     here = parent or app_dir()
     removed: list[Path] = []
+    if not here.name or ".." in here.parts:
+        return removed
     try:
+        for ancestor in reversed(here.absolute().parents):
+            if _plain_entry(ancestor, stat.S_IFDIR) is None:
+                return removed
+        if _installation_info(here) is None:
+            return removed
         entries = list(here.parent.iterdir())
     except OSError:
         return removed
+    prefix = here.name + BACKUP_SUFFIX
     now = time.time()
     for entry in entries:
-        name = entry.name
-        if BACKUP_SUFFIX not in name or not entry.is_dir():
+        if not entry.name.startswith(prefix):
             continue
+        stamp = entry.name[len(prefix):]
         try:
-            age = now - entry.stat().st_mtime
-        except OSError:
+            created = datetime.strptime(stamp, _BACKUP_TIME_FORMAT)
+            # strptime 也接受部分省略前导零的日期，备份名必须和生成格式完全相同。
+            if created.strftime(_BACKUP_TIME_FORMAT) != stamp:
+                continue
+            info = _installation_info(entry)
+            if info is None:
+                continue
+            # 改名可能保留旧安装目录的 mtime，不能因此提前删除刚生成的备份。
+            age = now - max(created.timestamp(), info.st_mtime)
+        except (OSError, ValueError, OverflowError):
             continue
         if age < keep_seconds:
             continue
