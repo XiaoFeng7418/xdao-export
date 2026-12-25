@@ -306,14 +306,19 @@ def check_once(
         )
         fetch_options = {"max_pages": target.max_pages, "verify_cached": verify_cached}
         pages, replies = previous.get("pages"), previous.get("replies")
-        if type(pages) is int and pages > 0 and type(replies) is int and replies > 0:
-            tail = previous.get("tail")
+        unfiltered = target.scope == "all" and not target.include_hashes
+        floors = previous.get("floors")
+        if type(pages) is int and pages > 0 and type(replies) is int and replies >= 0:
+            tail = previous.get("tail") if unfiltered else None
             if not isinstance(tail, list) or not all(type(pid) is int and pid > 0 for pid in tail):
                 tail = []
-            fetch_options["previous_export"] = PreviousExport(pages, replies, frozenset(tail))
+            # 只有未筛选且含主帖的记录能确认可见回复数，包括删到只剩主帖的情况。
+            visible = None
+            if unfiltered and isinstance(floors, dict) and str(target.thread_id) in floors:
+                visible = len(floors) - 1
+            fetch_options["previous_export"] = PreviousExport(pages, replies, frozenset(tail), visible)
         upgrade_tail = (
-            target.resolved_site == "xdao" and target.scope == "all" and not target.include_hashes
-            and "tail" not in previous and isinstance(previous.get("floors"), dict)
+            target.resolved_site == "xdao" and unfiltered and "tail" not in previous and isinstance(floors, dict)
         )
         if use_cache and (refresh or upgrade_tail):
             fetch_options["refresh_pages"] = True
@@ -363,12 +368,12 @@ def check_once(
         receipt = watch_output.snapshot(thread, scope_posts, target.format_key, font_size, pdf_options, stop_event)
         pages = getattr(fetched.meta, "pages", 0)
         receipt.update(pages=pages, replies=getattr(fetched.meta, "reply_count", None))
-        if thread.site == "xdao" and pages and target.scope == "all" and not target.include_hashes:
+        if thread.site == "xdao" and pages and unfiltered:
             receipt["tail"] = [p.id for p in scope_posts if p.page == pages and p.id != thread.thread_id]
-            # 旧记录没有末页编号，首次刷新时用所选范围内的全部楼号核对。
-            if (upgrade_tail and type(replies) is int and replies > 0
+            # 关闭分页缓存后仍可用上次导出的总数检查可见楼层是否减少。
+            if (type(replies) is int and replies > 0 and isinstance(floors, dict)
                     and receipt["replies"] is not None and receipt["replies"] >= replies
-                    and receipt["floors"].keys() < previous["floors"].keys()):
+                    and len(receipt["floors"]) < len(floors)):
                 raise XdaoError("回复数未减少，但只读到上次导出的部分楼层。已保留原文件，请稍后重试。")
         refresh_next = not use_cache or bool(getattr(fetched, "cache_warning", ""))
         if refresh_next:

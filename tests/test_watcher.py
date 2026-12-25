@@ -182,6 +182,93 @@ def test_watch_rebuilds_stale_pages_after_reenabling_cache(artifacts_dir, monkey
             assert api.requests == [(7001, 1)]
 
 
+@pytest.mark.parametrize("growth_while_off", [False, True])
+def test_watch_remembers_deletion_when_reply_count_recovers_before_cache_is_reenabled(
+    artifacts_dir, monkeypatch, growth_while_off,
+):
+    from xdao.cache import CachedThreadFetcher
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = build_three_page_api()
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    path = check_once(api, target, out, cache).exported
+
+    # 106 被删除，104 隐藏但仍计入回复数。关闭缓存时已成功导出这次变化。
+    api.pages[2]["Replies"].pop()
+    api.pages[3]["Replies"].pop()
+    for page in api.pages.values():
+        page["ReplyCount"] = 5
+    deleted = check_once(api, target, out, cache, use_cache=False)
+    assert deleted.ok and deleted.exported == path and deleted.total_posts == 5
+
+    api.pages[3]["Replies"].append(make_reply(107))
+    for page in api.pages.values():
+        page["ReplyCount"] = 6
+    target = WatchTarget.from_dict(target.to_dict())
+    updated = check_once(api, target, out, cache, use_cache=not growth_while_off)
+    assert updated.ok and updated.exported == path and updated.new_posts == 1
+    assert updated.total_posts == 6 and target.exports == 3
+    if growth_while_off:
+        refreshed = check_once(api, target, out, cache)
+        assert refreshed.ok and not refreshed.changed and refreshed.total_posts == 6
+    api.requests.clear()
+    stable = check_once(api, target, out, cache)
+    assert stable.ok and not stable.changed and api.requests == [(7001, 1)]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_watch_reenables_cache_after_only_the_main_post_remains(artifacts_dir, legacy, remaining):
+    from tests.test_cache import FakeApi
+    from xdao.watcher import load_export_state, save_export_state
+
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    page = make_page(7001, 1, [make_reply(101), make_reply(102)], reply_count=2, page_count=1)
+    api = FakeApi({1: page})
+    path = check_once(api, target, out, cache).exported
+
+    # 只剩主帖时，可见回复为零。站点可能仍把隐藏的一楼计入总数。
+    page.update(Replies=[], ReplyCount=remaining)
+    deleted = check_once(api, target, out, cache, use_cache=False)
+    assert deleted.ok and deleted.exported == path and deleted.total_posts == 1
+    if legacy:
+        receipt = load_export_state(cache, target)["receipt"]
+        receipt.pop("tail")
+        save_export_state(cache, target, 1, 2, receipt=receipt)
+
+    page.update(Replies=[make_reply(103)], ReplyCount=2)
+    target = WatchTarget.from_dict(target.to_dict())
+    updated = check_once(api, target, out, cache)
+    assert updated.ok and updated.exported == path and updated.new_posts == 1
+    assert updated.total_posts == 2 and target.exports == 3
+    assert load_export_state(cache, target)["receipt"]["tail"] == [103]
+
+
+@pytest.mark.parametrize("rule", [{"scope": "po"}, {"include_hashes": ["userA"]}, {}], ids=["po", "author", "legacy"])
+def test_watch_keeps_page_counts_when_the_visible_total_is_unknown(artifacts_dir, rule):
+    from xdao.watcher import load_export_state, save_export_state
+
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt", **rule)
+    path = check_once(api, target, out, cache).exported
+    assert check_once(api, target, out, cache, use_cache=False).ok
+    if not rule:
+        receipt = load_export_state(cache, target)["receipt"]
+        receipt.pop("floors")
+        receipt.pop("tail")
+        save_export_state(cache, target, 7, 1, receipt=receipt)
+    saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
+
+    # 筛选后的记录和缺少楼号的旧记录都不能证明首页本来只有一条回复。
+    api.pages[1]["Replies"].pop()
+    failed = check_once(api, target, out, cache)
+    assert not failed.ok and "第 1 页" in failed.error and failed.exported is None
+    assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
+
+
 @pytest.mark.parametrize("use_cache", [False, True])
 def test_watch_rechecks_a_shorter_page_count_without_stale_page_files(artifacts_dir, use_cache):
     from tests.test_cache import FakeApi, long_thread_pages
@@ -671,7 +758,7 @@ def test_watch_preserves_the_last_export_while_tail_data_lags(artifacts_dir, mon
 
 
 @pytest.mark.parametrize("use_cache", [False, True])
-@pytest.mark.parametrize("tail, reported", [([], 6), ([105], 6), ([105, 106], 7)])
+@pytest.mark.parametrize("tail, reported", [([], 6), ([105], 6), ([105, 106], 7), ([105, 107], 7), ([107, 108], 8)])
 def test_watch_rejects_a_stale_tail_without_page_files(artifacts_dir, monkeypatch, use_cache, tail, reported):
     from xdao.cache import CachedThreadFetcher
     from xdao.watcher import load_export_state
@@ -688,11 +775,126 @@ def test_watch_rejects_a_stale_tail_without_page_files(artifacts_dir, monkeypatc
     incomplete = check_once(api, target, out, cache, use_cache=use_cache)
     assert not incomplete.ok and not incomplete.changed and "第 3 页" in incomplete.error
     assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
-    api.pages[1]["ReplyCount"] = api.pages[3]["ReplyCount"] = 7
-    api.pages[3]["Replies"] = [make_reply(pid) for pid in (105, 106, 107)]
+    complete = [105, 106, 107, 108] if reported == 8 else [105, 106, 107]
+    for page in api.pages.values():
+        page["ReplyCount"] = 4 + len(complete)
+    api.pages[3]["Replies"] = [make_reply(pid) for pid in complete]
     recovered = check_once(api, target, out, cache, use_cache=use_cache)
-    assert recovered.ok and recovered.exported == path and recovered.new_posts == 1
-    assert "回复 107" in path.read_text(encoding="utf-8") and target.exports == 2
+    assert recovered.ok and recovered.exported == path and recovered.new_posts == len(complete) - 2
+    text = path.read_text(encoding="utf-8")
+    assert all(f"回复 {pid}" in text for pid in complete) and target.exports == 2
+
+
+@pytest.mark.parametrize("use_cache", [True, False])
+def test_watch_waits_for_growth_on_the_former_last_page(artifacts_dir, monkeypatch, use_cache):
+    from tests.test_cache import FakeApi, long_thread_pages
+    from xdao.cache import CachedThreadFetcher
+    from xdao.watcher import load_export_state
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = FakeApi(long_thread_pages(3))
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    path = check_once(api, target, out, cache, use_cache=use_cache).exported
+    saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
+    api.pages = long_thread_pages(4)
+    replies = api.pages[3]["Replies"]
+    api.pages[3]["Replies"] = replies[:13]
+    for _ in range(2):
+        result = check_once(api, target, out, cache, use_cache=use_cache)
+        assert not result.ok and "第 3 页" in result.error
+        assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
+    api.pages[3]["Replies"] = replies
+    full = check_once(api, target, out, cache, use_cache=use_cache)
+    assert full.ok and full.exported == path and full.total_posts == 70 and full.new_posts == 19
+
+
+@pytest.mark.parametrize("partial_tail", [(105, 108), (108,), (105, 106, 108)])
+@pytest.mark.parametrize("pages, limit", [(3, 0), (4, 0), (4, 3)])
+def test_watch_rejects_a_shorter_tail_with_new_ids_without_page_files(
+    artifacts_dir, monkeypatch, partial_tail, pages, limit,
+):
+    from xdao.cache import CachedThreadFetcher
+    from xdao.watcher import load_export_state
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = build_three_page_api()
+    api.pages[3]["Replies"].append(make_reply(107))
+    for page in api.pages.values():
+        page["ReplyCount"] = 7
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt", max_pages=limit)
+    path = check_once(api, target, out, cache, use_cache=False).exported
+    saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
+    assert saved[2]["receipt"]["tail"] == [105, 106, 107]
+
+    # 末页混入新回复后，即使数量不变也可能漏楼。
+    for page in api.pages.values():
+        page.update(ReplyCount=8, PageCount=pages)
+    api.pages[3]["Replies"] = [make_reply(pid) for pid in partial_tail]
+    if pages == 4:
+        # 第四页返回另一条旧回复，避免重复页检查掩盖第三页缺楼。
+        api.pages[4] = make_page(7001, 4, [make_reply(107)], reply_count=8, page_count=4)
+    target = WatchTarget.from_dict(target.to_dict())
+    incomplete = check_once(api, target, out, cache, use_cache=False)
+    assert not incomplete.ok and not incomplete.changed and incomplete.exported is None
+    assert "第 3 页" in incomplete.error
+    assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
+
+    api.pages[3]["Replies"] = [make_reply(pid) for pid in (105, 106, 107)]
+    if pages == 4:
+        api.pages[4]["Replies"] = [make_reply(108)]
+    else:
+        api.pages[3]["Replies"].append(make_reply(108))
+    recovered = check_once(api, target, out, cache, use_cache=False)
+    assert recovered.ok and not target.last_error
+    if limit:
+        assert not recovered.changed and recovered.new_posts == 0 and target.exports == 1
+        assert recovered.total_posts == 8 and recovered.exported is None
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == saved[:2]
+        assert max(page for _, page in api.requests) == limit
+    else:
+        assert recovered.exported == path and recovered.new_posts == 1 and target.exports == 2
+        assert recovered.total_posts == 9 and "回复 108" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_watch_rejects_a_shorter_middle_page_even_with_new_replies(artifacts_dir, legacy):
+    from xdao.watcher import load_export_state, save_export_state
+
+    api = build_three_page_api()
+    api.pages[2]["Replies"] = [make_reply(pid) for pid in (103, 104, 105, 106)]
+    api.pages[3]["Replies"] = [make_reply(107)]
+    for page in api.pages.values():
+        page["ReplyCount"] = 7
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    first = check_once(api, target, out, cache, use_cache=False)
+    assert first.ok and first.total_posts == 8
+    path = first.exported
+    receipt = load_export_state(cache, target)["receipt"]
+    assert receipt["tail"] == [107]
+    if legacy:
+        receipt.pop("tail")
+        save_export_state(cache, target, 8, 1, receipt=receipt)
+    saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
+
+    # 末页保留所有旧楼又多出一楼，只有第二页漏返旧楼。
+    for page in api.pages.values():
+        page["ReplyCount"] = 9
+    api.pages[2]["Replies"] = [make_reply(103), make_reply(108)]
+    api.pages[3]["Replies"].append(make_reply(109))
+    target = WatchTarget.from_dict(target.to_dict())
+    incomplete = check_once(api, target, out, cache, use_cache=False)
+    assert not incomplete.ok and not incomplete.changed and incomplete.exported is None
+    assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
+
+    api.pages[2]["Replies"] = [make_reply(pid) for pid in (103, 104, 105, 106)]
+    api.pages[3]["Replies"] = [make_reply(pid) for pid in (107, 108, 109)]
+    recovered = check_once(api, target, out, cache, use_cache=False)
+    assert recovered.ok and recovered.exported == path and recovered.total_posts == 10
+    assert recovered.new_posts == 2 and target.exports == 2 and not target.last_error
+    assert load_export_state(cache, target)["receipt"]["tail"] == [107, 108, 109]
 
 
 def test_watch_accepts_a_shorter_tail_after_a_deletion_without_page_files(artifacts_dir):
