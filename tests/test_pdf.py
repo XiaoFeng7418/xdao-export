@@ -25,9 +25,9 @@ from xdao.exporters.pdf import (
     render_html_to_pdf,
 )
 
-ARTIFACTS = Path(__file__).resolve().parent.parent / ".test-artifacts"
-
 IS_WINDOWS = os.name == "nt"
+PDF_BYTES = b"%PDF-1.4\n%test\nstartxref\n9\n%%EOF\n"
+TRUNCATED_PDF = b"%PDF-1.7\n1 0 obj\n"
 
 
 def _console_code_page() -> int:
@@ -58,12 +58,9 @@ def _batch_bytes(text: str) -> bytes:
 
 
 @pytest.fixture
-def out_dir() -> Path:
-    import shutil
-
-    path = ARTIFACTS / "pdf"
-    shutil.rmtree(path, ignore_errors=True)
-    path.mkdir(parents=True, exist_ok=True)
+def out_dir(artifacts_dir: Path) -> Path:
+    path = artifacts_dir / "pdf"
+    path.mkdir()
     return path
 
 
@@ -87,7 +84,8 @@ def make_fake_browser(
     artifacts_dir: Path,
     *,
     write_pdf: bool = True,
-    content: bytes = b"%PDF-1.4 fake",
+    content: bytes = PDF_BYTES,
+    returncode: int = 0,
     is_windows: bool | None = None,
     python_exe: str | None = None,
     shell_stem: str = "sh",
@@ -125,7 +123,7 @@ def make_fake_browser(
         f"CONTENT = {content!r}\n"
         "if WRITE and target:\n"
         "    pathlib.Path(target).write_bytes(CONTENT)\n"
-        "sys.exit(0)\n",
+        f"sys.exit({returncode!r})\n",
         encoding="utf-8",
     )
     if is_windows:
@@ -315,6 +313,50 @@ def test_render_rejects_non_pdf_output(out_dir, artifacts_dir):
         render_html_to_pdf("<html></html>", out_dir / "x.pdf", browser_path=browser)
 
 
+@pytest.mark.parametrize(
+    ("content", "returncode", "message"),
+    [
+        (PDF_BYTES, 7, "退出码 7"),
+        (TRUNCATED_PDF, 0, "不完整"),
+        (PDF_BYTES + b"1 0 obj\n", 0, "不完整"),
+        (TRUNCATED_PDF + b"stream%%EOF", 0, "不完整"),
+    ],
+)
+def test_render_preserves_old_pdf_on_browser_failure(
+    out_dir, artifacts_dir, content, returncode, message
+):
+    browser = make_fake_browser(artifacts_dir, content=content, returncode=returncode)
+    target = out_dir / "原件.pdf"
+    target.write_bytes(b"old pdf")
+    messages = []
+    with pytest.raises(PdfError, match=message):
+        render_html_to_pdf("<html></html>", target, browser_path=browser, progress=messages.append)
+    assert target.read_bytes() == b"old pdf"
+    assert not any("PDF 完成" in message for message in messages)
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+
+
+def test_render_cancellation_at_browser_exit_skips_fallback(out_dir, artifacts_dir, monkeypatch):
+    browser = make_fake_browser(artifacts_dir, returncode=7)
+    stop = threading.Event()
+    builder = PdfBuilder(FakeClient(), browser_path=str(browser), stop=stop)
+    thread = sample_thread()
+    target = builder.target_path(thread, out_dir)
+    target.write_bytes(b"old pdf")
+    communicate = subprocess.Popen.communicate
+
+    def cancel_on_exit(process, *args, **kwargs):
+        result = communicate(process, *args, **kwargs)
+        stop.set()
+        return result
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", cancel_on_exit)
+    with pytest.raises(ExportCancelled):
+        builder.save(thread, output_dir=out_dir)
+    assert target.read_bytes() == b"old pdf"
+    assert list(out_dir.iterdir()) == [target]
+
+
 class _HangingBrowser:
     """假 Popen：没被 kill 之前永远不结束（拿来试超时与取消）。"""
 
@@ -471,22 +513,28 @@ def test_save_falls_back_to_html_when_browser_fails(out_dir, monkeypatch):
 
 
 @pytest.mark.parametrize("merged", [False, True])
-def test_fallback_reuses_rendered_html_even_when_images_disappear(out_dir, artifacts_dir, merged):
+@pytest.mark.parametrize("browser_options", [{"write_pdf": False}, {"content": TRUNCATED_PDF}, {"returncode": 7}])
+def test_fallback_reuses_rendered_html_even_when_images_disappear(
+    out_dir, artifacts_dir, merged, browser_options
+):
     class OnceClient(FakeClient):
         def download_image(self, url):
             if url in self.downloaded:
                 self.fail_urls.add(url)
             return super().download_image(url)
 
-    browser = make_fake_browser(artifacts_dir, write_pdf=False)
+    browser = make_fake_browser(artifacts_dir, **browser_options)
     client = OnceClient()
     builder = PdfBuilder(client, browser_path=str(browser))
     thread = sample_thread()
+    pdf = builder.merged_path([thread, thread], out_dir) if merged else builder.target_path(thread, out_dir)
+    pdf.write_bytes(b"old pdf")
     if merged:
         path = builder.save_many([thread, thread], output_dir=out_dir)
     else:
         path = builder.save(thread, output_dir=out_dir)
-    assert path.suffix == ".html"
+    assert pdf.read_bytes() == b"old pdf"
+    assert path == pdf.with_suffix(".html")
     assert len(client.downloaded) == 2
     assert path.read_bytes().count(b"data:image/jpeg;base64,") == (4 if merged else 2)
     assert not builder._html.missing_images
@@ -503,7 +551,7 @@ def test_cross_device_pdf_replaces_only_after_copy(tmp_path, monkeypatch, interr
     from xdao.exporters.pdf import _check_and_move
 
     target = tmp_path / "rendered.pdf"
-    target.write_bytes(b"%PDF-new")
+    target.write_bytes(PDF_BYTES)
     output = tmp_path / "old.pdf"
     output.write_bytes(b"%PDF-old")
     replace = os.replace
@@ -525,7 +573,7 @@ def test_cross_device_pdf_replaces_only_after_copy(tmp_path, monkeypatch, interr
         assert output.read_bytes() == b"%PDF-old"
     else:
         _check_and_move(target, output)
-        assert output.read_bytes() == b"%PDF-new"
+        assert output.read_bytes() == PDF_BYTES
     assert not list(tmp_path.glob("*.part"))
 
 
@@ -798,6 +846,18 @@ def test_check_and_move_rejects_non_pdf(out_dir):
         _check_and_move(target, out_dir / "结果.pdf")
 
 
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n", b" \t\r\n"])
+def test_check_and_move_accepts_pdf_line_endings(out_dir, ending):
+    from xdao.exporters.pdf import _check_and_move
+
+    target = out_dir / "临时.pdf"
+    data = PDF_BYTES.rstrip().replace(b"\n", b"\r\n") + ending
+    target.write_bytes(data)
+    output = out_dir / "结果.pdf"
+    _check_and_move(target, output)
+    assert output.read_bytes() == data
+
+
 # ---------- 超时预算：整趟共用一个截止时刻（v0.17.1） ----------
 
 class _FakeLoginBrowserForBudget:
@@ -829,6 +889,7 @@ class _FakeSessionForBudget:
     def __init__(self) -> None:
         self.granted: list[float] = []
         self.call_granted: list[float] = []
+        self.pdf_bytes = PDF_BYTES
 
     def __call__(self, ws_url, *, timeout, site_urls=None):
         self.granted.append(timeout)
@@ -850,7 +911,7 @@ class _FakeSessionForBudget:
         import base64
 
         self.call_granted.append(timeout)
-        return {"data": base64.b64encode(b"%PDF-1.4 fake").decode("ascii")}
+        return {"data": base64.b64encode(self.pdf_bytes).decode("ascii")}
 
 
 class _FakeClock:
@@ -883,6 +944,19 @@ def _prepare_budget_fakes(monkeypatch, readings: list[float]):
     monkeypatch.setattr(pdf_module, "CDPSession", session)
     monkeypatch.setattr(pdf_module, "time", _FakeClock(readings))
     return login_browser, session
+
+
+def test_cdp_render_rejects_truncated_pdf(out_dir, monkeypatch):
+    from xdao.exporters.pdf import print_html_to_pdf
+
+    _, session = _prepare_budget_fakes(monkeypatch, [0.0])
+    session.pdf_bytes = TRUNCATED_PDF
+    target = out_dir / "自定义纸张.pdf"
+    target.write_bytes(b"old pdf")
+    with pytest.raises(PdfError, match="不完整"):
+        print_html_to_pdf("<html></html>", target)
+    assert target.read_bytes() == b"old pdf"
+    assert not list(out_dir.glob(".xdao-pdf-*"))
 
 
 def test_cdp_render_grants_each_phase_from_one_budget(out_dir, monkeypatch):
@@ -986,7 +1060,7 @@ class _OutlineRejectingSession(_FakeSessionForBudget):
         self.params_seen.append(dict(params or {}))
         if "generateDocumentOutline" in (params or {}) or self.always:
             raise CdpError("Invalid parameters: generateDocumentOutline")
-        return {"data": base64.b64encode(b"%PDF-1.4 fake").decode("ascii")}
+        return {"data": base64.b64encode(self.pdf_bytes).decode("ascii")}
 
 
 def _prepare_outline_fakes(monkeypatch, session):

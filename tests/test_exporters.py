@@ -2071,7 +2071,8 @@ def test_pdf_replace_failure_preserves_old_file(tmp_path, monkeypatch):
     old = tmp_path / "book.pdf"
     old.write_bytes(b"%PDF-old")
     new = tmp_path / "rendered.pdf"
-    new.write_bytes(b"%PDF-new")
+    rendered = b"%PDF-1.4\n%new\nstartxref\n9\n%%EOF\n"
+    new.write_bytes(rendered)
 
     def fail(*args, **kwargs):
         raise PermissionError("locked")
@@ -2081,7 +2082,7 @@ def test_pdf_replace_failure_preserves_old_file(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="locked"):
         _check_and_move(new, old)
     assert old.read_bytes() == b"%PDF-old"
-    assert new.read_bytes() == b"%PDF-new"
+    assert new.read_bytes() == rendered
     assert set(tmp_path.iterdir()) == {old, new}
 
 

@@ -42,6 +42,9 @@ DEFAULT_TIMEOUT = 900
 # 等待浏览器退出时检查取消请求的间隔，单位为秒。
 _POLL_INTERVAL = 0.2
 
+# 只读末尾一小段，避免为校验再次载入整份长串 PDF。
+_PDF_TAIL_BYTES = 1024
+
 
 class PdfError(Exception):
     """PDF 导出失败。"""
@@ -210,12 +213,17 @@ def _pdf_workspace(
 
 
 def _check_and_move(target: Path, output_pdf: Path, stop=None) -> None:
-    """检查文件非空且以 %PDF 开头，再移至目标路径。"""
-    if not target.exists() or target.stat().st_size == 0:
+    """检查浏览器输出的文件头和结束标记，再替换已有 PDF。"""
+    size = target.stat().st_size if target.exists() else 0
+    if not size:
         raise PdfError("渲染结果为空，没有生成 PDF。")
     with target.open("rb") as handle:
         if handle.read(4) != b"%PDF":
             raise PdfError("渲染结果不是有效的 PDF 文件")
+        handle.seek(max(0, size - _PDF_TAIL_BYTES))
+        tail = handle.read(_PDF_TAIL_BYTES).rstrip()
+        if not tail.endswith((b"\n%%EOF", b"\r%%EOF")):
+            raise PdfError("浏览器生成的 PDF 不完整，缺少文件结束标记。")
     check_cancel(stop)
     try:
         os.replace(target, output_pdf)
@@ -296,10 +304,14 @@ def _render_with_command_line(
                 process.kill()
                 process.communicate()
 
-        if not target.exists() or target.stat().st_size == 0:
+        check_cancel(stop)
+        missing = not target.exists() or target.stat().st_size == 0
+        if process.returncode != 0 or missing:
+            reason = "没有生成 PDF" if missing else "渲染 PDF 时异常退出"
             detail = (stderr or stdout or "").strip()[-400:]
             raise PdfError(
-                f"{browser.name} 没有生成 PDF（退出码 {process.returncode}）。\n{detail}{browser_launch_failure_hint(process.returncode)}"
+                f"{browser.name} {reason}（退出码 {process.returncode}）。\n"
+                f"{detail}{browser_launch_failure_hint(process.returncode)}"
             )
 
         _check_and_move(target, output_pdf, stop)
@@ -385,6 +397,7 @@ def print_html_to_pdf(
                             raise PdfError(f"浏览器没能生成 PDF：{retry_exc}") from retry_exc
                     else:
                         raise PdfError(f"浏览器没能生成 PDF：{exc}") from exc
+        check_cancel(stop)
         data = _decode_pdf_data(result)
         target.write_bytes(data)
         _check_and_move(target, output_pdf, stop)
