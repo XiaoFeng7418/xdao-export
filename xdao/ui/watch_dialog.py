@@ -120,11 +120,9 @@ class WatchDialog(tk.Toplevel):
         self.interval_var = tk.StringVar(master=self, value=str(int(self.app.settings.watch_interval)))
         ttk.Entry(schedule, textvariable=self.interval_var, width=7, font=gui.BODY_FONT).pack(side="left")
         self.verify_var = tk.BooleanVar(master=self, value=self.app.settings.verify_cached)
-        ttk.Checkbutton(
-            schedule,
-            text="校验缓存末页（可能多一次请求）",
-            variable=self.verify_var,
-        ).pack(side="left", padx=(theme.gap(2.5), 0))
+        self._verify_button = ttk.Checkbutton(schedule, variable=self.verify_var)
+        self._verify_button.pack(side="left", padx=(theme.gap(2.5), 0))
+        self._cache_trace: tuple[tk.Variable, str] | None = None
 
         Divider(footer).pack(fill="x", pady=(theme.gap(2), theme.gap(1.5)))
         actions = ttk.Frame(footer)
@@ -150,7 +148,26 @@ class WatchDialog(tk.Toplevel):
         if self._pending_poll:
             self.after_cancel(self._pending_poll)
             self._pending_poll = None
+        self._remove_cache_trace()
         super().destroy()
+
+    def _remove_cache_trace(self) -> None:
+        if self._cache_trace is not None:
+            var, token = self._cache_trace
+            var.trace_remove("write", token)
+            self._cache_trace = None
+
+    def _sync_verify_state(self, *_args) -> None:
+        # 切换配色或字号会重建主窗口的缓存开关。
+        var = getattr(self.app, "use_cache_var", None)
+        if self._cache_trace is not None and self._cache_trace[0] is not var:
+            self._remove_cache_trace()
+        if self._cache_trace is None and isinstance(var, tk.Variable):
+            self._cache_trace = (var, var.trace_add("write", self._sync_verify_state))
+        enabled = var.get() if var is not None else getattr(self.app.settings, "use_cache", True)
+        text = "校验缓存末页（可能多一次请求）" if enabled else "缓存已关，每次重抓所选页"
+        if self._verify_button.cget("text") != text:
+            self._verify_button.configure(text=text, state="normal" if enabled else "disabled")
 
     # ---------- 列表维护 ----------
 
@@ -346,6 +363,7 @@ class WatchDialog(tk.Toplevel):
         if not self.app.watch_targets:
             messagebox.showwarning("提示", "请先添加要监控的串。", parent=self)
             return
+        self.app.settings.verify_cached = bool(self.verify_var.get())
         if self.app.check_watch_once() is False:
             return
         self._sync_toggle()
@@ -370,6 +388,7 @@ class WatchDialog(tk.Toplevel):
         # 不消费共享队列：主窗口负责把结果写进日志，这里只刷新状态列。
         if not self.winfo_exists():
             return
+        self._sync_verify_state()
         self._sync_toggle()
         if self.app._watching:
             self.status_var.set(f"监控进行中（{len(self.app.watch_targets)} 个串）")
