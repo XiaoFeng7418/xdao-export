@@ -1,7 +1,4 @@
-"""HTML / TXT 导出器与公共文本处理的测试（离线）。
-
-EPUB 与 Markdown 的测试见 ``test_epub.py`` / ``test_markdown.py``。
-"""
+"""导出器、文件名处理和输出目录选择的离线测试。"""
 
 from __future__ import annotations
 
@@ -179,7 +176,7 @@ def test_sanitize_filename_handles_device_stems_with_extensions(raw, expected):
 
 
 def test_export_with_a_device_title_creates_a_real_file(out_dir):
-    """NUL 的多重扩展名不能吞掉导出内容：返回路径必须是可回读的成品。"""
+    """NUL 即使带有扩展名也是 Windows 设备名，导出时需改名。"""
     exporter = TxtBuilder(FakeClient())
     thread = sample_thread("NUL.backup")
     path = exporter.save(thread, "all", out_dir)
@@ -397,7 +394,7 @@ def test_filter_posts_scope_all_and_po():
 
 def test_filter_posts_by_hashes_ignores_scope():
     thread = sample_thread_with_po_reply()
-    # 指定饼干时以筛选为准，"只抓 PO"不再生效
+    # 指定饼干的优先级高于仅看 PO。
     assert [p.id for p in thread.filter_posts("po", ["other999"])] == [1002]
 
 
@@ -428,7 +425,7 @@ def test_html_build_contains_meta_and_escapes_body():
     html = HtmlBuilder(client).build(thread, "all")
 
     assert "<title>我的标题</title>" in html
-    # 标签不能以可执行形式出现，但作为文本必须保留下来（存档不能丢内容）
+    # 脚本标签转义为可见文本，保留原帖内容。
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;" in html
     assert "&lt;/script&gt;" in html
@@ -564,7 +561,7 @@ def test_html_embeds_images_as_data_uri():
 def test_html_falls_back_to_link_when_image_fails():
     client = FakeClient(fail_urls={"https://image.nmb.best/image/abcdef.jpg"})
     html = HtmlBuilder(client).build(sample_thread(), "all")
-    # 附件图下载失败 → 保留原始链接；正文里那张仍能内嵌
+    # 附件下载失败后保留原链接，正文图片仍可内嵌。
     assert "https://image.nmb.best/image/abcdef.jpg" in html
     assert "data:image/jpeg;base64," in html
 
@@ -584,22 +581,19 @@ def test_html_scope_po_excludes_others():
     assert "回复正文" not in html
 
 
-# ------------------------------------------------------------ 图片三选一（v0.16.0）
-# 「图片」下拉以前只对 EPUB 生效，HTML / PDF 一律 base64 内嵌（文件大、PDF 因此失败）。
-# 现在三种模式对 HTML / PDF 也生效：embed＝内嵌、url＝只留链接、drop＝去掉图。
+# ---------- 图片处理模式 ----------
 
 
 def test_html_image_mode_embed_is_the_default():
     client = FakeClient()
     html = HtmlBuilder(client).build(sample_thread(), "all")
     assert "data:image/jpeg;base64," in html
-    assert client.downloaded  # 默认模式会真的去下图
+    assert client.downloaded
 
 
 def test_html_image_mode_url_keeps_links_without_downloading():
     client = FakeClient()
     html = HtmlBuilder(client, image_mode="url").build(sample_thread(), "all")
-    # 图换成可点的链接（图床地址），但一张都不下载 —— 文件才小得下来
     assert client.downloaded == []
     assert "https://image.nmb.best/image/abcdef.jpg" in html
     assert "data:image/jpeg;base64," not in html
@@ -610,7 +604,6 @@ def test_html_image_mode_drop_removes_images():
     html = HtmlBuilder(client, image_mode="drop").build(sample_thread(), "all")
     assert client.downloaded == []
     assert "data:image/jpeg;base64," not in html
-    # 正文里应避免再次出现图床地址（图被整张去掉，而不是留个裂图）
     assert "image.nmb.best" not in html
 
 
@@ -620,8 +613,7 @@ def test_html_image_mode_unknown_value_falls_back_to_embed():
 
 
 def test_html_missing_images_summarized_in_one_line():
-    # 12 张图全下失败：日志里只逐条报前 10 张，剩下的合并成一句（不刷屏），
-    # HTML 里 12 张都保留成链接，不影响看图。
+    # 下载失败时保留所有原链接，逐张记录的日志最多十条。
     messages: list[str] = []
     fail = {f"https://image.nmb.best/image/x{i}.jpg" for i in range(12)}
     client = FakeClient(fail_urls=fail)
@@ -632,19 +624,18 @@ def test_html_missing_images_summarized_in_one_line():
     html = HtmlBuilder(client, messages.append).build(thread, "all")
 
     per_image = [m for m in messages if m.startswith("图片下载失败，已保留链接")]
-    assert len(per_image) == 10  # 只逐条报前 10 张
+    assert len(per_image) == 10
     summary = [m for m in messages if m.startswith("一共 12 张图片没下到")]
-    assert len(summary) == 1  # 剩下的合成一句
+    assert len(summary) == 1
     assert "前三张是" in summary[0]
     assert html.count("https://image.nmb.best/image/x") >= 12
 
 
-# ---------------------------------------------------------------- 正文字号
-# HTML / PDF 保持旧配置的 14px 正文默认值；配套阅读器排版可以独立升级。
+# ---------- 正文字号 ----------
 
 
 def test_html_font_size_defaults_to_the_modern_reader_css():
-    """默认字号下使用现代阅读器排版，正文仍兼容旧配置的 14px 默认值。"""
+    """正文默认 14px，标题、楼层信息和打印正文各有独立字号。"""
     html = HtmlBuilder(FakeClient()).build(sample_thread(), "all")
 
     assert "h1 { font-size: 22px;" in html
@@ -656,7 +647,7 @@ def test_html_font_size_defaults_to_the_modern_reader_css():
 
 
 def test_html_font_size_scales_the_reader_type_hierarchy():
-    """自定义正文大小按标题、元信息和打印样式各自的比例缩放。"""
+    """标题、楼层信息和打印字号随正文字号按比例缩放。"""
     html = HtmlBuilder(FakeClient(), font_size=20).build(sample_thread(), "all")
 
     assert ".content { margin-top: 3px; font-size: 20px;" in html
@@ -668,14 +659,13 @@ def test_html_font_size_scales_the_reader_type_hierarchy():
 
 
 def test_every_font_size_in_range_produces_a_full_sheet():
-    """整个允许范围（10~28）都得能渲染，且正文那一条一定在。"""
     for size in range(10, 29):
         html = HtmlBuilder(FakeClient(), font_size=size).build(sample_thread(), "all")
         assert f".content {{ margin-top: 3px; font-size: {size}px;" in html
 
 
 def test_bad_font_size_falls_back_to_the_default():
-    """坏字号（0 / 负数 / 非数字）不许把 CSS 变成 0px 或者崩掉。"""
+    """无效字号回退到默认的 14px。"""
     for bad in (0, -5, "abc", None, ""):
         html = HtmlBuilder(FakeClient(), font_size=bad).build(sample_thread(), "all")
         assert ".content { margin-top: 3px; font-size: 14px;" in html
@@ -692,17 +682,15 @@ def test_create_exporter_without_font_size_keeps_the_default():
 
 
 def test_pdf_builder_hands_the_font_size_to_its_html():
-    """PDF 就是把 HTML 打印出来 —— 字号必须递到它内部那个 HtmlBuilder 上。"""
+    """PDF 使用内部 HtmlBuilder 的正文字号。"""
     exporter = create_exporter("pdf", FakeClient(), font_size=18)
     assert exporter._html.font_size == 18
 
 
 def test_create_exporter_passes_image_mode_to_html_and_pdf():
-    """「图片」下拉以前只对 EPUB 生效；现在 HTML / PDF 也认这三种模式。"""
     assert create_exporter("html", FakeClient(), image_mode="url").image_mode == "url"
     assert create_exporter("html", FakeClient(), image_mode="drop").image_mode == "drop"
     assert create_exporter("pdf", FakeClient(), image_mode="url").image_mode == "url"
-    # 没传就是老行为（内嵌），旧配置不受影响
     assert create_exporter("html", FakeClient()).image_mode == "embed"
 
 
@@ -717,7 +705,7 @@ def test_html_include_hashes_filters_posts():
     html = HtmlBuilder(client).build(sample_thread(), "all", include_hashes=["other999"])
     assert "回复正文" in html
     assert "主帖正文" not in html
-    assert "指定饼干" in html  # 抬头会写明筛选范围
+    assert "指定饼干" in html
 
 
 def test_html_shows_scope_label():
@@ -885,11 +873,7 @@ def test_probe_cleans_up_partial_writes_and_reports_error(tmp_path, monkeypatch)
 
 
 def test_ensure_writable_tolerates_a_failed_probe(out_dir, monkeypatch):
-    """探针写不动**不等于**目录不可写，导出不能被它拦下。
-
-    实测过这个：目录用别的程序（甚至旧版本）都能写，只有本程序的探针文件
-    被拦，于是程序直接弹「导出目录不可写」拒绝开工。
-    """
+    """目录预检允许试写失败，实际保存时再判断目标文件能否写入。"""
     attempts = _block_probe_writes(monkeypatch)
     assert ensure_writable(out_dir) == out_dir
     assert attempts == [".tmp"]
@@ -897,11 +881,7 @@ def test_ensure_writable_tolerates_a_failed_probe(out_dir, monkeypatch):
 
 
 def test_probe_file_looks_like_a_normal_export(out_dir):
-    """探针必须是普通文件名，不能是隐藏的点文件。
-
-    2026-09-30 的教训：探针叫 ``.xdao-write-probe`` 时被安全软件单独挡掉，
-    探出来的结论跟真实导出物毫无关系，于是误报"目录不可写"。
-    """
+    """使用常规扩展名，避免隐藏文件名触发额外的写入限制。"""
     from xdao.exporters._shared import PROBE_NAME
 
     assert not PROBE_NAME.startswith(".")
@@ -909,12 +889,7 @@ def test_probe_file_looks_like_a_normal_export(out_dir):
 
 
 def test_can_write_dir_probes_a_subdirectory(out_dir, monkeypatch):
-    """能不能写要**往下一层**探：这一级能写、下一级不能写，算不能写。
-
-    实测过的场景：``D:\\X岛\\.cache`` 建得出来，``.cache\\pages`` 拒绝访问。
-    只探表层会把这种目录判成"能写"，于是「缓存目录写不进去就换个地方」的兜底
-    逻辑永远不触发，缓存文件每次都在同一个地方撞墙。
-    """
+    """缓存还要写入下级目录，因此需要同时检查子目录的创建权限。"""
     from xdao.exporters._shared import can_write_dir
 
     assert can_write_dir(out_dir) is True
@@ -922,9 +897,7 @@ def test_can_write_dir_probes_a_subdirectory(out_dir, monkeypatch):
     real_mkdir = Path.mkdir
 
     def fake_mkdir(self, *args, **kwargs):
-        # 只让"探针子目录"这一级失败，模拟权限只放开到上一级的目录。
-        # 两个探针名都要挡：只要有一个名字能写，v0.13.27 起就会判成"能写"
-        # （名字被安全软件拦掉是另一回事，见下面的重试用例）。
+        # 父目录允许写入，两种试写文件名对应的子目录都禁止创建。
         if ".d" in self.name and self.name.startswith("xdao-write-test."):
             raise PermissionError(13, "Permission denied", str(self))
         return real_mkdir(self, *args, **kwargs)
@@ -934,23 +907,17 @@ def test_can_write_dir_probes_a_subdirectory(out_dir, monkeypatch):
 
 
 def test_can_write_dir_leaves_no_litter(out_dir):
-    """探测要自己收拾干净：不留探针文件，也不留探针目录。"""
     from xdao.exporters._shared import can_write_dir
 
     assert can_write_dir(out_dir) is True
     assert list(out_dir.iterdir()) == []
 
 
-# ---------- 探针名被单独挡掉时不能判「目录不可写」（v0.13.27）----------
+# ---------- 写入重试与错误提示 ----------
 
 
 def test_can_write_dir_retries_with_a_second_probe_name(out_dir, monkeypatch):
-    """第一个探针名字写不动时，换个名字能写就算能写。
-
-    2026-10-02 运行环境：用户的导出目录和 %LOCALAPPDATA% 兜底**一起**被判
-    「写不进去」，可磁盘、权限、盘符都正常，导出最后也照常写完了 ——
-    错的是探针（名字被安全软件挡），不是目录。
-    """
+    """文件名可能单独受限，首次试写失败后换名重试。"""
     from xdao.exporters._shared import can_write_dir
 
     attempts = _block_probe_writes(monkeypatch, (".tmp",))
@@ -960,7 +927,7 @@ def test_can_write_dir_retries_with_a_second_probe_name(out_dir, monkeypatch):
 
 
 def test_probe_writable_reports_the_real_reason(out_dir, monkeypatch):
-    """探不通必须说得出原因 —— 实际运行中只有「写不进去」四个字是没法排查的。"""
+    """两次试写均失败时，保留两个文件名及系统错误消息。"""
     from xdao.exporters._shared import PROBE_ALT_NAME, PROBE_NAME, probe_writable
 
     _block_probe_writes(monkeypatch)
@@ -972,18 +939,16 @@ def test_probe_writable_reports_the_real_reason(out_dir, monkeypatch):
 
 
 def test_probe_writable_answers_yes_without_a_reason(out_dir):
-    """能写时不给原因，也不留垃圾。"""
     from xdao.exporters._shared import probe_writable
 
     assert probe_writable(out_dir) == (True, "")
     assert list(out_dir.iterdir()) == []
 
 
-# ---------- 导出目录写不进去时换地方（v0.5.3）----------
+# ---------- 备用导出目录 ----------
 
 
 def test_choose_writable_dir_keeps_the_requested_directory(tmp_path):
-    """能写就原样返回，不多此一举换地方，也不产生说明。"""
     from xdao.exporters._shared import choose_writable_dir
 
     choice = choose_writable_dir(tmp_path)
@@ -993,12 +958,7 @@ def test_choose_writable_dir_keeps_the_requested_directory(tmp_path):
 
 
 def test_choose_writable_dir_moves_to_localappdata_when_blocked(tmp_path, monkeypatch):
-    """请求的目录写不进去时，自动改用 LOCALAPPDATA 下的位置。
-
-    这就是实际遇到的场景：导出目录设在桌面下的新文件夹，
-    抓取全部成功、写文件时 ``[Errno 13]``（受控文件夹访问只放行白名单程序），
-    整趟白跑。
-    """
+    """桌面目录受限时优先改用 %LOCALAPPDATA%，并提示原目录和实际保存位置。"""
     from xdao.exporters import _shared
 
     local = tmp_path / "LocalAppData"
@@ -1017,7 +977,6 @@ def test_choose_writable_dir_moves_to_localappdata_when_blocked(tmp_path, monkey
 
 
 def test_choose_writable_dir_falls_back_to_temp_when_localappdata_blocked(tmp_path, monkeypatch):
-    """LOCALAPPDATA 也不可用时，退到 %TEMP%。"""
     from xdao.exporters import _shared
 
     local = tmp_path / "LocalAppData"
@@ -1034,7 +993,7 @@ def test_choose_writable_dir_falls_back_to_temp_when_localappdata_blocked(tmp_pa
 
 
 def test_choose_writable_dir_never_overwrites_an_earlier_fallback(tmp_path, monkeypatch):
-    """兜底目录已存在时换一个带序号的名字：两次导出的成品别互相覆盖。"""
+    """备用目录已存在时，新目录名追加序号，避免覆盖先前的导出文件。"""
     from xdao.exporters import _shared
 
     local = tmp_path / "LocalAppData"
@@ -1050,7 +1009,7 @@ def test_choose_writable_dir_never_overwrites_an_earlier_fallback(tmp_path, monk
 
 
 def test_choose_writable_dir_pinned_keeps_the_directory_but_explains(tmp_path):
-    """显式指定的目录不换地方（allow_fallback=False），并说明不可用的原因。"""
+    """禁用自动切换时，保留指定路径并提示写入失败的原因。"""
     from xdao.exporters._shared import choose_writable_dir
 
     blocked = tmp_path / "被拦的目录"
@@ -1062,7 +1021,7 @@ def test_choose_writable_dir_pinned_keeps_the_directory_but_explains(tmp_path):
 
 
 def test_choose_writable_dir_reports_when_everything_fails(tmp_path, monkeypatch):
-    """连兜底位置都写不进去时，如实报错而不是假装换了地方。"""
+    """所有候选目录均未通过预检时，提示仍会尝试写入原目录。"""
     from xdao.exporters import _shared
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
@@ -1074,16 +1033,11 @@ def test_choose_writable_dir_reports_when_everything_fails(tmp_path, monkeypatch
     assert choice.path == blocked
     assert choice.fallback is False
     assert "也不行" in "".join(choice.notes)
-    # 探不通也**不拦下导出**：措辞必须说清"这一趟照样写你选的目录"。
     assert "仍然写在你选的目录里" in "".join(choice.notes)
 
 
 def test_choose_writable_dir_puts_the_real_reason_in_the_note(tmp_path, monkeypatch):
-    """用真探针时，说明里要带上系统给的原话 —— 否则实际运行中没法查。
-
-    这一条复现的正是 2026-10-02 的现场：两个位置全被判不可写，而原因
-    （``Permission denied``）以前被吞掉了，日志里只剩一句「请检查磁盘」。
-    """
+    """目录选择提示保留系统返回的错误消息。"""
     from xdao.exporters import _shared
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
@@ -1100,11 +1054,7 @@ def test_choose_writable_dir_puts_the_real_reason_in_the_note(tmp_path, monkeypa
 
 
 def test_fallback_dirs_stay_inside_appdata_and_temp(tmp_path, monkeypatch):
-    """兜底候选必须落在 %LOCALAPPDATA% / %TEMP% 里。
-
-    受控文件夹访问保护的是桌面/文档/图片/视频，只有这两个位置是明确留给
-    程序写数据的 —— 兜底候选跑到别处就等于没兜底。
-    """
+    """备用目录依次选自 %LOCALAPPDATA% 和 %TEMP%。"""
     from xdao.exporters._shared import fallback_dirs
 
     local = tmp_path / "LocalAppData"
@@ -1118,10 +1068,7 @@ def test_fallback_dirs_stay_inside_appdata_and_temp(tmp_path, monkeypatch):
 
 
 def test_choose_writable_dir_creates_nothing_while_probing(tmp_path):
-    """探测（真身 can_write_dir）不会在磁盘上留下文件。
-
-    目录本身会被建出来（不然没法探下一层），但探针文件与探针子目录必须清干净。
-    """
+    """预检可以创建目标目录，结束后只清理试写文件和测试子目录。"""
     from xdao.exporters._shared import choose_writable_dir
 
     target = tmp_path / "新目录"
@@ -1132,7 +1079,6 @@ def test_choose_writable_dir_creates_nothing_while_probing(tmp_path):
 
 @pytest.mark.parametrize("key", ["html", "txt", "markdown", "epub"])
 def test_save_creates_missing_directory_and_writes(out_dir, key):
-    """目录不存在时要自己建出来（预检失败不再是拦路虎）。"""
     from xdao.exporters._shared import PROBE_NAME
 
     target = out_dir / "临时子目录"
@@ -1155,7 +1101,6 @@ def test_registry_lists_all_formats():
     assert set(EXPORTERS) == {"html", "pdf", "txt", "markdown", "epub"}
     for label, suffix, cls in EXPORTERS.values():
         assert label and suffix.startswith(".") and isinstance(cls, type)
-    # 格式键与扩展名要一一对应，界面与命令行都靠它推导文件名
     assert EXPORTERS["pdf"][1] == ".pdf"
 
 
@@ -1167,15 +1112,7 @@ def test_create_exporter_returns_right_class_and_falls_back():
 
 
 def test_create_exporter_keeps_the_pdf_only_arguments():
-    """PDF 专属的那几项要能穿过「按能力逐级回退」的链条，落到导出器身上。
-
-    这条链条的毛病很隐蔽：`PdfBuilder` 不收 `image_mode`，所以第一层只要带着
-    `image_mode` 就整体 `TypeError`，一定会掉到第二层 —— 而第二层原来没带
-    `browser_path` / `pdf_timeout` / `fallback_html`，于是**设置里指定的浏览器、超时、
-    「渲染失败就改存 HTML」这三项对 PDF 导出全都不起作用**（2026-10-02 发现；
-    `tests/test_watcher.py` 的监控 PDF 用例只钉了「传给 create_exporter 的参数」，
-    所以一直没红）。
-    """
+    """同时传入通用选项和 PDF 专用选项时，核对 PdfBuilder 实际收到的参数。"""
     from xdao.pdf_opts import PdfOptions
 
     options = PdfOptions(paper="a3", margin="none")
@@ -1200,10 +1137,7 @@ def test_create_exporter_keeps_the_pdf_only_arguments():
 
 @pytest.mark.parametrize("key", ["html", "txt", "markdown", "epub"])
 def test_create_exporter_accepts_template_and_saves(out_dir, key):
-    """四种格式都必须支持文件名模板，并且真的落盘。
-
-    PDF 单独测：它需要本机浏览器，不适合放进这个参数化列表。
-    """
+    """按文件名模板写出非空文件。PDF 依赖浏览器，单独测试。"""
     client = FakeClient()
     exporter = create_exporter(key, client, filename_template="[{id}] {title}")
     thread = sample_thread("模板测试")
@@ -1227,17 +1161,11 @@ def test_create_exporter_accepts_include_hashes(out_dir, key):
         assert "主帖正文" not in text
 
 
-# ---------- 导出器基类（2026-10-07 架构评审） ----------
+# ---------- 导出器基类 ----------
 
 
 def test_every_exporter_takes_the_same_construction_signature():
-    """五个导出器的构造签名统一成 ``(client, progress, filename_template, **options)``。
-
-    签名不一致正是 ``create_exporter`` 当初需要「带全部参数 → TypeError 就删一项再试」
-    那条五层阶梯的根因（阶梯丢过 browser_path / pdf_timeout / fallback_html /
-    pdf_options）。这条用例把「不认识的参数不炸构造、留在 options 里」钉住 —— 有了它，
-    阶梯才可以删。
-    """
+    """各导出器接受相同的通用参数，未识别的关键字参数保留在 options 中。"""
     from xdao.exporters import EpubBuilder, MarkdownBuilder
 
     client = FakeClient()
@@ -1248,17 +1176,12 @@ def test_every_exporter_takes_the_same_construction_signature():
 
 
 def test_registry_display_and_suffix_come_from_the_class():
-    """注册表不再抄一份显示名与扩展名：它与类属性必须逐字一致。
-
-    抄一份的后果是「注册表说 .md、save 里写 .md」这种两份真源可以各自走样
-    （2026-10-07 架构评审）。
-    """
+    """注册表的格式键、显示名和扩展名与导出器类属性一致。"""
     for key, (label, suffix, cls) in EXPORTERS.items():
         assert (cls.key, cls.display, cls.suffix) == (key, label, suffix)
 
 
 def test_save_uses_the_class_suffix(out_dir):
-    """扩展名只有一份真源：类属性 ``suffix``（save 不再自己拼 .html/.md/…）。"""
     from xdao.exporters import MarkdownBuilder
 
     path = MarkdownBuilder(FakeClient()).save(sample_thread(), "all", out_dir)
@@ -1267,7 +1190,6 @@ def test_save_uses_the_class_suffix(out_dir):
 
 
 def test_base_class_covers_every_registered_exporter():
-    """每个注册在册的导出器都真的继承基类（而不是各自再写一份 save）。"""
     from xdao.exporters import Exporter
 
     for _, (_, _, cls) in EXPORTERS.items():
@@ -1275,11 +1197,11 @@ def test_base_class_covers_every_registered_exporter():
         assert cls is not Exporter
 
 
-# ---------- 取消（v0.17.0）----------
+# ---------- 图片下载进度与取消操作 ----------
 
 
 def test_preload_reports_progress_for_many_images(out_dir):
-    """图多的串下载期间要报进度，否则界面看起来像卡住。"""
+    """批量下载图片时报告总数和已完成数量，进度保持单调不减。"""
     images = {f"img{i}": SAMPLE_JPEG for i in range(12)}
     client = FakeClient(images=images)
     posts = [make_post(7000 + i, f"第 {i} 楼", img=f"img{i}", ext=".jpg") for i in range(12)]
@@ -1293,7 +1215,6 @@ def test_preload_reports_progress_for_many_images(out_dir):
     progress = [m for m in messages if m.startswith("正在下载图片：")]
     assert progress, "至少要报一次进度"
     assert progress[-1] == "正在下载图片：12/12"
-    # 进度必须单调上升，不能倒回去
     numbers = [int(m.rsplit("：", 1)[1].split("/")[0]) for m in progress]
     assert numbers == sorted(numbers)
 
@@ -1312,7 +1233,7 @@ def test_html_preload_respects_cache_capacity_and_deduplicates_urls():
 
 
 def test_download_images_accepts_any_iterable_and_keeps_every_url():
-    """签名收的是 Iterable：生成器传进来也不能在 len() / map 上炸掉。"""
+    """统计总数时需保留生成器中的全部地址，供后续下载。"""
     from xdao.exporters._shared import download_images
 
     fetched: list[str] = []
@@ -1327,7 +1248,6 @@ def test_download_images_accepts_any_iterable_and_keeps_every_url():
 
 
 def test_preload_does_nothing_when_images_are_not_embedded(out_dir):
-    """只留链接 / 丢图片时不该下任何一张图。"""
     client = FakeClient(images={"abc": SAMPLE_JPEG})
     posts = [make_post(7001, "带图", img="abc", ext=".jpg")]
     thread = ThreadData(thread_id=7001, title="测试串", po_hash="", posts=posts)
@@ -1341,7 +1261,6 @@ def test_preload_does_nothing_when_images_are_not_embedded(out_dir):
 
 
 def test_save_refuses_to_write_after_cancel(out_dir):
-    """已经点了取消，就不要把半份产物写出去。"""
     import threading
 
     from xdao.cancel import ExportCancelled
@@ -1359,7 +1278,7 @@ def test_save_refuses_to_write_after_cancel(out_dir):
 
 
 def test_create_exporter_hands_the_stop_flag_to_the_builder():
-    """命令行 / 界面都把取消位交给导出器，导出器要原样收下。"""
+    """调用方和导出器共享同一个取消事件。"""
     import threading
 
     stop = threading.Event()
@@ -1368,11 +1287,11 @@ def test_create_exporter_hands_the_stop_flag_to_the_builder():
     assert exporter.stop is stop
 
 
-# ---------- 批量断点续跑：成品已存在就跳过（v0.18.0）----------
+# ---------- 跳过已有文件 ----------
 
 
 def test_save_skips_an_output_that_already_exists(out_dir):
-    """开关打开、同名成品非空：这一趟不重做，原文件一个字节都不动。"""
+    """跳过非空文件时保留原修改时间。"""
     thread = sample_thread("断点续跑")
     first = TxtBuilder(FakeClient()).save(thread, "all", out_dir)
     before = first.stat().st_mtime_ns
@@ -1386,7 +1305,6 @@ def test_save_skips_an_output_that_already_exists(out_dir):
 
 
 def test_save_rebuilds_when_the_switch_is_off(out_dir):
-    """没开开关时照旧重写（默认行为不变）。"""
     thread = sample_thread("照旧重导")
     first = TxtBuilder(FakeClient()).save(thread, "all", out_dir)
     before = first.stat().st_mtime_ns
@@ -1400,7 +1318,7 @@ def test_save_rebuilds_when_the_switch_is_off(out_dir):
 
 
 def test_save_does_not_skip_an_empty_file(out_dir):
-    """空文件不算成品：半路被杀留下的 0 字节文件要重做。"""
+    """启用跳过已有文件后，仍需重建零字节文件。"""
     thread = sample_thread("空文件重做")
     first = TxtBuilder(FakeClient()).save(thread, "all", out_dir)
     first.write_bytes(b"")
@@ -1413,7 +1331,7 @@ def test_save_does_not_skip_an_empty_file(out_dir):
 
 
 def test_html_pdf_and_epub_all_honour_skip_existing(out_dir):
-    """三种「自己写文件」的导出器都要认这个开关（PDF / EPUB 各自覆盖了 save）。"""
+    """自定义保存流程的导出器也遵循 skip_existing 设置。"""
     thread = sample_thread("三种格式")
     for key in ("html", "pdf", "epub"):
         exporter = create_exporter(key, FakeClient(), skip_existing=True)
@@ -1469,9 +1387,7 @@ def test_create_exporter_hands_the_skip_switch_to_the_builder():
     assert create_exporter("html", FakeClient(), skip_existing=True).skip_existing is True
     assert create_exporter("html", FakeClient()).skip_existing is False
 
-# ------------------------------------------------------ 图片存到同名目录（v0.19.0）
-# 第四种模式：图片写成成品旁边的 ``<成品名>.files/`` 目录，正文用相对路径引用。
-# 单文件不再是「单文件」，但体积小、打开快，图还能单独取用。
+# ---------- 同名图片目录 ----------
 
 
 def test_html_folder_mode_writes_images_next_to_the_file(out_dir):
@@ -1486,13 +1402,13 @@ def test_html_folder_mode_writes_images_next_to_the_file(out_dir):
     assert all(item.is_file() for item in folder.iterdir())
 
     html = path.read_text(encoding="utf-8")
-    assert "data:image/" not in html  # 不再 base64 内嵌
+    assert "data:image/" not in html
     folder_uri = urllib.parse.quote(folder.name)
-    assert f'src="{folder_uri}/' in html  # 相对路径引用（空格/中文已转义）
+    assert f'src="{folder_uri}/' in html  # 相对地址中的空格和中文需进行 URL 编码。
 
 
 def test_html_folder_mode_keeps_the_file_name_of_the_image(out_dir):
-    """文件名的词根从图片地址来，方便在资源管理器里对照着翻找。"""
+    """本地图片名保留源地址中的文件名主体。"""
     client = FakeClient()
     path = HtmlBuilder(client, image_mode="folder").save(sample_thread(), "all", out_dir)
     folder = path.with_name(path.stem + ".files")
@@ -1508,7 +1424,7 @@ def test_html_folder_mode_keeps_the_link_when_the_download_fails(out_dir):
 
 
 def test_html_folder_mode_falls_back_to_embed_without_a_target_path():
-    """PDF 在内存里渲染 HTML、没有同名成品：退回内嵌，别给出指向空目录的链接。"""
+    """内存渲染没有输出目录，图片改用内嵌方式。"""
     html = HtmlBuilder(FakeClient(), image_mode="folder").build(sample_thread(), "all")
     assert "data:image/jpeg;base64," in html
 
@@ -1530,7 +1446,7 @@ def test_folder_mode_still_downloads_the_images_once():
 
 
 def _folder_images(document: Path) -> list[Path]:
-    """按正文顺序解析成品的相对地址，检查离线阅读时真正会读到的文件。"""
+    """按正文中的引用顺序解析本地图片路径。"""
     text = document.read_text(encoding="utf-8")
     pattern = r'<img class="post-img" src="([^"]+)"' if document.suffix == ".html" else r"!\[图片\]\(([^)]+)\)"
     return [document.parent / urllib.parse.unquote(src) for src in re.findall(pattern, text)]
@@ -1732,7 +1648,7 @@ def test_folder_write_failure_removes_only_the_partial_image(tmp_path, monkeypat
     assert list(folder.iterdir()) == [old]
 
 
-# ---------- 合并导出（v0.21.0） ----------
+# ---------- 合并导出 ----------
 
 
 def _two_threads():
@@ -1791,7 +1707,7 @@ def test_html_merge_puts_each_thread_in_its_own_section() -> None:
 
 
 def test_html_merge_keeps_the_style_block_identical_to_single_export() -> None:
-    """合并文档必须用同一份 CSS（单串成品的外观不能因为合并功能而变）。"""
+    """单串和合并导出使用相同的 CSS。"""
     first, _second = _two_threads()
     builder = HtmlBuilder(FakeClient())
 
@@ -1811,7 +1727,7 @@ def test_html_merge_keeps_the_style_block_identical_to_single_export() -> None:
 
 
 def test_html_merge_reports_missing_images_only_once() -> None:
-    """失败很多时只汇总一句（逐条日志封顶 10 条），合并导出也不例外。"""
+    """合并导出最多记录十条缺图明细，并对整份文档汇总一次。"""
     posts = [make_post(index, f"第 {index} 楼", img=f"img{index}", ext=".jpg") for index in range(1, 13)]
     thread = ThreadData(thread_id=8003, title="缺图串", po_hash="p", posts=posts)
     urls = {f"https://image.nmb.best/image/img{index}.jpg" for index in range(1, 13)}
@@ -1829,8 +1745,7 @@ def test_pdf_merge_renders_the_merged_html_once(tmp_path: Path) -> None:
     seen: list[str] = []
 
     def fake_render(html, output_dir, target, html_writer=None) -> Path:
-        # v0.21.16 起合并导出改成流式写 HTML：这里把写出来的内容读回来核对，
-        # 同时确认调用方不再先把整份 HTML 拼成字符串（html 必须是 None）。
+        # 从暂存文件核对合并结果，确保渲染器使用流式写入接口。
         assert html is None and html_writer is not None
         staged = target.with_suffix('.staged.html')
         html_writer(staged)
@@ -1848,7 +1763,6 @@ def test_pdf_merge_renders_the_merged_html_once(tmp_path: Path) -> None:
 
 
 def test_merge_is_opt_in_and_single_export_is_unchanged(tmp_path: Path) -> None:
-    """默认不开合并：save() 一次还是只写一个串一个文件。"""
     first, second = _two_threads()
     exporter = TxtBuilder(FakeClient())
 
@@ -1880,7 +1794,7 @@ def test_epub_does_not_support_merge() -> None:
 
 
 
-# ---------- 流式写盘（v0.21.16） ----------
+# ---------- 流式写入 ----------
 
 
 @pytest.mark.parametrize("key,site", [("html", "xdao"), ("markdown", "bog")])
@@ -2018,7 +1932,7 @@ def test_html_parallel_failures_follow_post_order_and_log_on_the_writer_thread(t
 
 
 def test_html_save_writes_exactly_what_build_returns(tmp_path: Path) -> None:
-    """流式写盘与「先拼字符串」必须逐字节一致，否则老成品会变样。"""
+    """流式写入的字节应与 build() 返回值的 UTF-8 编码一致。"""
     thread = sample_thread()
     client = FakeClient()
 
@@ -2052,7 +1966,7 @@ def test_interrupted_export_protects_existing_files(tmp_path, monkeypatch, key, 
     threads = [thread, thread]
     path = builder.merged_path(threads, tmp_path) if merged else builder.target_path(thread, tmp_path)
     if key == "pdf":
-        # PDF 降级时写的是 HTML，也不能破坏用户之前导出的 HTML。
+        # PDF 渲染失败后改存 HTML，写入中断时需保留已有的 HTML 文件。
         def unavailable(*args, **kwargs):
             raise PdfError("offline")
 
@@ -2148,7 +2062,7 @@ def test_html_save_leaves_no_part_file_behind(tmp_path: Path) -> None:
 
 
 def test_cancelled_html_save_writes_no_product(tmp_path: Path) -> None:
-    """取消时既不能留下成品，也不能留下 .part 半成品。"""
+    """取消后清理本次导出的临时文件和未完成的成品。"""
     stop = threading.Event()
     stop.set()
 
@@ -2159,7 +2073,7 @@ def test_cancelled_html_save_writes_no_product(tmp_path: Path) -> None:
 
 
 def test_pdf_build_streams_the_html_into_staging(tmp_path: Path) -> None:
-    """PDF 也不再先把整份 HTML 拼成字符串，而是把写文件的动作交给 writer。"""
+    """PDF 渲染器通过 html_writer 将 HTML 写入暂存文件。"""
     thread = sample_thread()
     builder = PdfBuilder(FakeClient())
     seen: list[str] = []
