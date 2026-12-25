@@ -94,13 +94,14 @@ def _until_thread_text(raw: str) -> str:
 class SettingsDialog(tk.Toplevel):
     """网络、缓存与导出设置。"""
 
-    def __init__(self, master: tk.Tk, settings: AppSettings) -> None:
+    def __init__(self, master: tk.Tk, settings: AppSettings, *, use_cache: bool | None = None) -> None:
         from .. import gui
 
         super().__init__(master)
         gui._set_dialog_appearance(self)
         self.settings = settings
-        self.saved = False
+        self.saved: bool | None = None  # 取消时不写配置，False 表示用户已确认但写入失败。
+        self.use_cache_var = tk.BooleanVar(master=self, value=settings.use_cache if use_cache is None else use_cache)
         self.title("设置")
         self.transient(master)
         self.grab_set()
@@ -245,7 +246,6 @@ class SettingsDialog(tk.Toplevel):
         )
 
     def _build_cache(self, page: ttk.Frame) -> None:
-        self.use_cache_var = tk.BooleanVar(master=self, value=self.settings.use_cache)
         ttk.Checkbutton(
             page, text="启用本地缓存", variable=self.use_cache_var, style="Card.TCheckbutton",
         ).pack(anchor="w")

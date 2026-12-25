@@ -1492,19 +1492,20 @@ class App(
             messagebox.showerror("登录出错", str(exc))
 
     def open_settings(self) -> None:
-        dialog = SettingsDialog(self.root, self.settings)
+        dialog = SettingsDialog(self.root, self.settings, use_cache=self.use_cache_var.get())
         self.root.wait_window(dialog)
-        if dialog.saved:
-            self.apply_settings_to_client()
-            self.refresh_cache_info()
+        if dialog.saved is None:
+            return
+        self.use_cache_var.set(self.settings.use_cache)
+        self.apply_settings_to_client()
+        self.refresh_cache_info()
+        if dialog.saved or self.save_settings(loud=True):
             self.log(
                 f"设置已保存：超时 {self.settings.timeout:g} 秒、重试 {self.settings.retries} 次、"
                 f"间隔 {self.settings.throttle:g} 秒、代理 "
                 f"{'已设置' if self.settings.proxy else '直连'}、缓存 "
                 f"{'启用' if self.settings.use_cache else '关闭'}。"
             )
-        else:
-            self.save_settings(loud=True)
 
     def open_watch(self) -> None:
         if self._watch_dialog is not None and self._watch_dialog.winfo_exists():

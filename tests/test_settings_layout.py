@@ -49,6 +49,75 @@ def _tab(dialog, index):
     return notebook.nametowidget(notebook.select())
 
 
+@pytest.fixture
+def cache_app(artifacts_dir):
+    root = make_root()
+    previous = theme.PALETTE, theme.font_scale()
+    try:
+        root.geometry("+3000+3000")
+        settings = AppSettings(
+            _path=artifacts_dir / "settings.json", output_dir=str(artifacts_dir),
+            cache_dir=str(artifacts_dir / "cache"), use_cache=True,
+        )
+        yield gui.App(root, settings=settings, maintenance=False)
+    finally:
+        theme.set_palette(previous[0])
+        theme.set_font_scale(previous[1])
+        gui.refresh_colors()
+        gui.refresh_fonts(root)
+        root.destroy()
+
+
+def test_cancel_settings_preserves_unsaved_cache_choice(cache_app, monkeypatch):
+    app = cache_app
+    app.use_cache_var.set(False)
+
+    def cancel(dialog):
+        assert not dialog.use_cache_var.get()
+        dialog.use_cache_var.set(True)
+        button, = [item for item in _widgets(dialog, ttk.Button) if item["text"] == "取消"]
+        button.invoke()
+
+    monkeypatch.setattr(app.root, "wait_window", cancel)
+    app.open_settings()
+    assert not app.use_cache_var.get()
+    assert app.settings.use_cache
+    assert not app.settings.config_path.exists()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_saved_cache_setting_survives_export_preferences(cache_app, monkeypatch, enabled):
+    app = cache_app
+    app.use_cache_var.set(not enabled)
+
+    def save(dialog):
+        checkbox, = [item for item in _widgets(dialog, ttk.Checkbutton) if item["text"] == "启用本地缓存"]
+        assert checkbox.instate(["selected"]) is not enabled
+        checkbox.invoke()
+        dialog._save()
+
+    monkeypatch.setattr(app.root, "wait_window", save)
+    app.open_settings()
+    assert app.use_cache_var.get() is enabled
+    app.persist_prefs()
+    assert app.settings.use_cache is enabled
+    assert json.loads(app.settings.config_path.read_text(encoding="utf-8"))["use_cache"] is enabled
+
+
+def test_cache_setting_applies_to_current_window_if_save_fails(cache_app, monkeypatch):
+    app = cache_app
+
+    def save(dialog):
+        dialog.use_cache_var.set(False)
+        dialog._save()
+
+    monkeypatch.setattr(app.settings, "save", lambda: False)
+    monkeypatch.setattr(app.root, "wait_window", save)
+    app.open_settings()
+    assert not app.use_cache_var.get() and not app.settings.use_cache
+    assert "本次更改仅在当前窗口有效" in app.log_text.get("1.0", "end-1c")
+
+
 def test_settings_fields_use_the_dialog_root(tmp_path, monkeypatch):
     monkeypatch.setattr(tk.Toplevel, "grab_set", lambda _self: None)
     first = make_root()
