@@ -3207,6 +3207,26 @@ def test_load_thread_list_skips_entries_that_are_already_there(
     assert "新增 1 个，重复 1 个" in live_app.log_text.get("1.0", "end-1c")
 
 
+def test_load_thread_list_distinguishes_sites_but_ignores_page_numbers(
+    live_app, artifacts_dir, monkeypatch
+) -> None:
+    existing = ["7001", "https://bog.ac/t/7002", "https://bog.ac/t/12/3", "未填完"]
+    live_app.urls_text.insert("1.0", "\n".join(existing))
+    chosen = _listing(
+        artifacts_dir,
+        "https://bog.ac/t/7001/3\n7002\nhttps://bog.ac/t/12\nhttps://bog.ac/t/13\n"
+        "https://www.nmbxd1.com/t/7001\n",
+    )
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kwargs: str(chosen))
+
+    live_app.load_thread_list()
+
+    assert live_app.urls_text.get("1.0", "end-1c").splitlines() == [
+        *existing, "https://bog.ac/t/7001/3", "7002", "https://bog.ac/t/13",
+    ]
+    assert "新增 3 个，重复 2 个" in live_app.log_text.get("1.0", "end-1c")
+
+
 def test_load_thread_list_says_so_when_nothing_new_is_added(
     live_app, tmp_path, monkeypatch
 ) -> None:
@@ -4198,18 +4218,20 @@ def test_do_login_passes_the_form_hash_and_returns_the_userhash(monkeypatch) -> 
     assert dialog._result_queue.get_nowait() == ("ok", "hash-xyz")
 
 
-def test_pick_cookies_turns_a_text_reply_into_an_error(monkeypatch) -> None:
-    import queue as _queue
-    from types import SimpleNamespace
-
+def _picker_app(monkeypatch, *urls, cutoff="", pages=""):
     _no_threads(monkeypatch)
-    app = object.__new__(gui.App)
-    app._cookie_queue = _queue.Queue()
-    app.pick_cookie_button = _Button()
-    app.root = SimpleNamespace(after=lambda *a: None)
-    app.apply_settings_to_client = lambda: None
-    app._collect_urls = lambda: ["https://www.nmbxd1.com/t/50000001"]
-    app.client = SimpleNamespace(fetch_thread_page=lambda *a: "串不存在")
+    return _bare_app(
+        root=FakeRoot(), _cookie_queue=queue.Queue(), pick_cookie_button=_Button(),
+        _collect_urls=lambda: list(urls), apply_settings_to_client=lambda: None,
+        max_pages_var=_Var(pages), until_thread_var=_Var(cutoff),
+        hashes_var=_Var("Beta"), scope_var=_Var("po"),
+        client=SimpleNamespace(parse_thread_page=gui.XdaoClient().parse_thread_page),
+    )
+
+
+def test_pick_cookies_turns_a_text_reply_into_an_error(monkeypatch) -> None:
+    app = _picker_app(monkeypatch, "https://www.nmbxd1.com/t/50000001")
+    app.client.fetch_thread_page = lambda *a: "串不存在"
 
     app.pick_cookies()
 
@@ -4217,45 +4239,106 @@ def test_pick_cookies_turns_a_text_reply_into_an_error(monkeypatch) -> None:
 
 
 def test_pick_cookies_reports_the_site_side_error(monkeypatch) -> None:
-    import queue as _queue
-    from types import SimpleNamespace
-
-    _no_threads(monkeypatch)
-    app = object.__new__(gui.App)
-    app._cookie_queue = _queue.Queue()
-    app.pick_cookie_button = _Button()
-    app.root = SimpleNamespace(after=lambda *a: None)
-    app.apply_settings_to_client = lambda: None
-    app._collect_urls = lambda: ["https://www.nmbxd1.com/t/50000001"]
-    app.client = SimpleNamespace(
-        fetch_thread_page=lambda *a: {"success": False, "error": "需要登录"}
-    )
+    app = _picker_app(monkeypatch, "https://www.nmbxd1.com/t/50000001")
+    app.client.fetch_thread_page = lambda *a: {"success": False, "error": "需要登录"}
 
     app.pick_cookies()
 
     assert app._cookie_queue.get_nowait() == ("fail", "需要登录")
 
 
-def test_pick_cookies_passes_the_parsed_posts_up(monkeypatch) -> None:
-    import queue as _queue
-    from types import SimpleNamespace
+@pytest.mark.parametrize("pages", ["", "0", "1", "７"])
+def test_pick_cookies_reads_only_first_page_in_range(monkeypatch, pages) -> None:
+    app = _picker_app(monkeypatch, "1002", "1001", "1000", cutoff="1001", pages=pages)
+    calls = []
 
-    _no_threads(monkeypatch)
-    posts = [object()]
-    app = object.__new__(gui.App)
-    app._cookie_queue = _queue.Queue()
-    app.pick_cookie_button = _Button()
-    app.root = SimpleNamespace(after=lambda *a: None)
-    app.apply_settings_to_client = lambda: None
-    app._collect_urls = lambda: ["https://www.nmbxd1.com/t/50000001"]
-    app.client = SimpleNamespace(
-        fetch_thread_page=lambda *a: {"data": "ok"},
-        parse_thread_page=lambda payload, page: {"posts": posts},
-    )
+    def fetch(number, page):
+        calls.append((number, page))
+        return {"id": number, "user_hash": "Alpha", "PageCount": 10,
+                "Replies": [{"id": 1111, "user_hash": "Beta"}]}
+
+    app.client.fetch_thread_page = fetch
+    app.pick_cookies()
+
+    assert calls == [(1001, 1)]
+    kind, posts = app._cookie_queue.get_nowait()
+    assert kind == "ok"
+    assert [post.user_hash for post in posts] == ["Alpha", "Beta"]
+
+
+@pytest.mark.parametrize("number", [12, 7001])
+def test_pick_cookies_reads_bog_authors_and_keeps_current_filter(monkeypatch, number) -> None:
+    url = f"https://bog.ac/t/{number}/3"
+    app = _picker_app(monkeypatch, "7002", url, cutoff=url)
+    messages = _messagebox_calls(monkeypatch)
+    requests, pickers = [], []
+
+    def request(url):
+        requests.append(url)
+        info = {"id": number, "cookie": "Alpha", "reply": [{"id": 8001, "cookie": "Beta"}]}
+        return json.dumps({"type": "ok", "info": info}).encode()
+
+    app.client._request = request
+    monkeypatch.setattr(gui, "CookiePicker", lambda *args: pickers.append(args))
+    app.pick_cookies()
+    assert requests == [f"https://bog.ac/api/threads/{number}/1"]
+    app._poll_cookies()
+
+    assert not messages
+    assert pickers == [(app.root, {"Alpha": 1, "Beta": 1}, "Alpha", app.hashes_var)]
+    assert app.hashes_var.get() == "Beta"
+
+
+@pytest.mark.parametrize("url", ["1001", "https://bog.ac/t/1001"])
+def test_pick_cookies_rejects_a_different_thread(monkeypatch, url) -> None:
+    app = _picker_app(monkeypatch, url)
+    app.client.fetch_thread_page = lambda *a: {"id": 1002, "user_hash": "Other"}
+    app.client._request = lambda url: b'{"type":"ok","info":{"id":1002,"cookie":"Other"}}'
 
     app.pick_cookies()
 
-    assert app._cookie_queue.get_nowait() == ("ok", posts)
+    kind, message = app._cookie_queue.get_nowait()
+    assert kind == "fail" and "不一致" in message
+
+
+@pytest.mark.parametrize(("url", "pages", "cutoff", "hint"), [
+    ("1001", "1e3", "", "最多页数"), ("1001", "", "1001.5", "截止串号"),
+    ("1001", "", "1000", "截止"), ("https://invalid.example/t/1001", "", "", "无法识别"),
+    ("²", "", "1000", "无法识别"), ("https://bog.ac/t/1001/0", "", "", "无法识别"),
+])
+def test_pick_cookies_stops_before_loading_invalid_input(
+    live_app, monkeypatch, url, pages, cutoff, hint
+) -> None:
+    live_app.urls_text.insert("1.0", url)
+    live_app.hashes_var.set("Beta")
+    live_app.max_pages_var.set(pages)
+    live_app.until_thread_var.set(cutoff)
+    messages = _messagebox_calls(monkeypatch)
+    live_app.apply_settings_to_client = lambda: pytest.fail("不应开始读取")
+
+    live_app.pick_cookies()
+
+    assert len(messages) == 1 and hint in messages[0][2]
+    assert str(live_app.pick_cookie_button.cget("state")) == "normal"
+    assert live_app.hashes_var.get() == "Beta"
+    if hint in ("最多页数", "截止串号"):
+        entry = live_app.max_pages_entry if pages else live_app.until_thread_entry
+        assert entry.get() == (pages or cutoff) and entry.selection_present()
+
+
+def test_pick_cookies_restores_button_when_thread_cannot_start(monkeypatch) -> None:
+    app = _picker_app(monkeypatch, "1001")
+    messages = _messagebox_calls(monkeypatch)
+
+    def fail(self):
+        raise RuntimeError("无法启动线程")
+
+    monkeypatch.setattr(_ImmediateThread, "start", fail)
+    app.pick_cookies()
+
+    assert app.pick_cookie_button.calls[-1] == {"state": "normal", "text": "从串中挑选…"}
+    assert not app.root.after_calls and app._cookie_queue.empty()
+    assert messages == [("showerror", "读取失败", "无法启动线程")]
 
 # ---------- 监控窗与设置窗的角落分支（v0.21.12）----------
 

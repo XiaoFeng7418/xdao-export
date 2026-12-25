@@ -8,8 +8,9 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from ..cache import parse_thread_id
-from ..client import XdaoError
+from ..cache import filter_until_thread_id
+from ..sites import get_site_adapter, resolve_thread_ref
+from ..sites.base import normalized_page
 from .cache_files import CacheReport, check_cache_dir, clear_download_cache, estimate_cache
 
 
@@ -232,11 +233,8 @@ class FileActions:
             return
         self.root.after(80, poll)
 
-    # ---------- 饼干挑选 ----------
-
     def load_thread_list(self) -> None:
         """追加清单中尚未输入的串。存在无效行时拒绝导入并提示行号。"""
-        from ..cache import parse_thread_id
         from ..threadlist import ThreadListError, read_thread_list
 
         chosen = filedialog.askopenfilename(
@@ -251,49 +249,61 @@ class FileActions:
             messagebox.showerror("无法读取清单", str(exc))
             return
 
-        existing = {
-            parse_thread_id(line)
-            for line in self.urls_text.get("1.0", "end").splitlines()
-            if line.strip()
-        }
-        added = [entry for entry in entries if parse_thread_id(entry) not in existing]
+        current = self.urls_text.get("1.0", "end-1c")
+        # 同站同串的不同页只导入一次，两站的同号串分别保留。
+        existing = {ref.cache_key for line in current.splitlines() if (ref := resolve_thread_ref(line))}
+        added = [
+            entry for entry in entries
+            if (ref := resolve_thread_ref(entry)) is None or ref.cache_key not in existing
+        ]
         skipped = len(entries) - len(added)
         if not added:
             self.log(f"清单中的 {len(entries)} 个串均已添加。")
             return
-        current = self.urls_text.get("1.0", "end-1c")
         prefix = "" if not current or current.endswith("\n") else "\n"
         self.urls_text.insert("end", prefix + "\n".join(added) + "\n")
         self.log(f"清单共 {len(entries)} 个串，新增 {len(added)} 个，重复 {skipped} 个。")
 
     def pick_cookies(self) -> None:
+        """列出截止范围内第一个串的首页作者，保留当前筛选供用户调整。"""
         from .. import gui
 
         urls = self._collect_urls()
         if not urls:
             messagebox.showwarning("提示", "请先输入串网址或串号。")
             return
-        thread_id = parse_thread_id(urls[0])
-        if thread_id is None:
+        limits = self.validate_export_range()
+        if limits is None:
+            return
+        _, until = limits
+        urls, _ = filter_until_thread_id(urls, until)
+        if not urls:
+            messagebox.showwarning("没有可读取的串", "所有串号均大于截止串号。请调大或清空「截止串号」后重试。")
+            return
+        ref = resolve_thread_ref(urls[0])
+        if ref is None:
             messagebox.showwarning("提示", "无法识别第一项的串号。")
             return
 
         self.apply_settings_to_client()
+        client = self.client
+        adapter = get_site_adapter(ref.site)
         self.pick_cookie_button.config(state="disabled", text="读取中…")
 
         def work() -> None:
             try:
-                payload = self.client.fetch_thread_page(thread_id, 1)
-                if isinstance(payload, str):
-                    raise XdaoError(payload)
-                if isinstance(payload, dict) and payload.get("success") is False:
-                    raise XdaoError(str(payload.get("error") or "无法读取该串"))
-                parsed = self.client.parse_thread_page(payload, 1)
-                self._cookie_queue.put(("ok", parsed["posts"]))
+                payload = adapter.fetch_page(client, ref.thread_id, 1)
+                adapter.raise_for_error(payload, ref.thread_id)
+                self._cookie_queue.put(("ok", normalized_page(payload).posts))
             except Exception as exc:
                 self._cookie_queue.put(("fail", str(exc)))
 
-        gui.threading.Thread(target=work, daemon=True).start()
+        try:
+            gui.threading.Thread(target=work, daemon=True).start()
+        except RuntimeError as exc:
+            self.pick_cookie_button.config(state="normal", text="从串中挑选…")
+            messagebox.showerror("读取失败", str(exc))
+            return
         self.root.after(80, self._poll_cookies)
 
     def _poll_cookies(self) -> None:
