@@ -1197,8 +1197,8 @@ def _joined_leaf_notes(page_note: str, http_note: str) -> str:
         return http_note
     if not http_note:
         return page_note
-    if not http_note.startswith(("站点请求：", "站点请求失败：")):
-        http_note = f"站点请求：{http_note}"
+    if not http_note.startswith(("站点响应：", "站点请求失败：")):
+        http_note = f"站点响应：{http_note}"
     return f"{page_note}\n{http_note}"
 
 

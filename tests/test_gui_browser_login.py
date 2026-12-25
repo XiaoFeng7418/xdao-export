@@ -842,7 +842,7 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
     # 测试线程设置页面状态前，后台线程可能已发出第一条提示。
     # 明确等待登录页提示，避免把其他非空消息当作目标状态。
     assert _wait_for(
-        root_window, lambda: "页面停在登录页" in dialog.hint_var.get(), timeout=10.0
+        root_window, lambda: dialog.hint_var.get() == "请在当前浏览器窗口完成 X 岛登录。", timeout=10.0
     ), f"诊断未显示页面仍停在登录页：{dialog.hint_var.get()!r}"
     assert _wait_for(
         root_window, lambda: len(session.cookie_reads) > 6, timeout=10.0
@@ -851,7 +851,7 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
     assert not [
         url for url in session.navigations if "/Cookie/" in url
     ], "等待登录时不应离开登录页"
-    assert "还没登录" in dialog.hint_var.get()
+    assert "在当前浏览器窗口完成 X 岛登录" in dialog.hint_var.get()
 
     # 只更新一次模拟登录状态，防止测试反复重设地址，干扰对话框自身的页面判断。
     for item in _dialog_sessions():
@@ -899,7 +899,7 @@ def test_timeout_message_lists_the_steps_the_program_tried(
     # 模拟仅有匿名会话标识的登录页。
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
-        root_window, lambda: "还没登录" in dialog.hint_var.get(), timeout=5.0
+        root_window, lambda: "在当前浏览器窗口完成 X 岛登录" in dialog.hint_var.get(), timeout=5.0
     ), "未显示未登录提示"
 
     assert _wait_for(
@@ -909,7 +909,7 @@ def test_timeout_message_lists_the_steps_the_program_tried(
     status = dialog.failure
     assert "①" in status and "②" in status, status
     # 轮询先报告 Cookie 状态，再给出页面判断。
-    assert status.index("浏览器饼干") < status.index("还没登录"), status
+    assert status.index("浏览器饼干") < status.index("在当前浏览器窗口完成 X 岛登录"), status
     assert "程序最后试到的一步" not in status
 
 
@@ -929,11 +929,11 @@ def test_the_dialog_keeps_working_after_the_http_path_fails(
         browser_login,
         "apply_leaf_cookie_over_http",
         lambda cookies, **kwargs: browser_login.LeafCookie(
-            None, "服务端说：这块饼干已经过期了"
+            None, "当前饼干已过期"
         ),
     )
     assert _wait_for(
-        root_window, lambda: "服务端说" in dialog.http_var.get(), timeout=10.0
+        root_window, lambda: "当前饼干已过期" in dialog.http_var.get(), timeout=10.0
     ), "未显示站点请求结果"
     reads = len(session.cookie_reads)
     assert _wait_for(
@@ -1435,13 +1435,13 @@ def test_the_diagnosis_joins_what_the_program_learned() -> None:
     assert dialog._diagnosis() == ""
     dialog._jar_note = "浏览器饼干：PHPSESSID（缺少 userhash）。"
     assert dialog._diagnosis() == dialog._jar_note
-    dialog._http_note = "服务端说：这块饼干已经过期了"
+    dialog._http_note = "当前饼干已过期"
     assert dialog._diagnosis() == (
         "浏览器饼干：PHPSESSID（缺少 userhash）。\n"
-        "站点响应：服务端说：这块饼干已经过期了"
+        "站点响应：当前饼干已过期"
     )
     dialog._jar_note = ""
-    assert dialog._diagnosis() == "站点响应：服务端说：这块饼干已经过期了"
+    assert dialog._diagnosis() == "站点响应：当前饼干已过期"
 
 
 def test_the_failure_reason_carries_the_diagnosis(
@@ -1459,7 +1459,7 @@ def test_the_failure_reason_carries_the_diagnosis(
         browser_login,
         "apply_leaf_cookie_over_http",
         lambda cookies, **kwargs: browser_login.LeafCookie(
-            None, "服务端说：这块饼干已经过期了"
+            None, "当前饼干已过期"
         ),
     )
     assert _wait_for(
@@ -1482,7 +1482,7 @@ def test_the_failure_reason_carries_the_diagnosis(
     assert failure.count("\n浏览器饼干") == 1, failure
     # 页面请求和 HTTP 请求的提示可能合并显示，分别检查标签与站点原文。
     assert failure.count("\n站点响应：") == 1, failure
-    assert "服务端说：这块饼干已经过期了" in failure, failure
+    assert "当前饼干已过期" in failure, failure
 
 
 def test_the_jar_summary_says_which_cookies_are_in_the_browser() -> None:
@@ -1619,7 +1619,7 @@ def test_the_http_verdict_gets_its_own_line_and_the_log(
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
     home = f"{browser_login.COOKIE_SITE}/Member/User/Index/index.html"
-    verdict = "站点说：这个账号还没有可用的饼干"
+    verdict = "账号没有可用的饼干"
 
     def fake_http(cookies, **kwargs):
         return browser_login.LeafCookie(None, verdict)
@@ -1635,7 +1635,9 @@ def test_the_http_verdict_gets_its_own_line_and_the_log(
     assert _wait_for(
         root_window, lambda: verdict in dialog.http_var.get(), timeout=10.0
     ), f"站点响应缺少验证结果：{dialog.http_var.get()!r}"
-    assert dialog.http_var.get().startswith("站点响应："), dialog.http_var.get()
+    response = dialog.http_var.get()
+    assert response.startswith("页面请求："), response
+    assert response.splitlines()[-1] == f"站点响应：{verdict}", response
     assert any(verdict in line for line in logged), logged
 
 
@@ -1863,7 +1865,7 @@ def test_both_leaf_paths_failing_shows_the_whole_picture() -> None:
     assert value is None
     assert note == (
         "页面请求：暂时无法加载饼干列表。请等待页面加载完成后重试。\n"
-        "站点请求：登录请求失败。请检查网络连接后重试。"
+        "站点响应：登录请求失败。请检查网络连接后重试。"
     ), note
 
 
@@ -1877,7 +1879,7 @@ def test_page_fetch_shape_mismatch_is_written_not_swallowed() -> None:
     assert "页面返回的 userhash 格式无效" in note, note
     assert secret not in note, "诊断中不能包含原值"
     assert backend.handed == [jar], "页面返回值格式无效后应继续尝试 HTTP 请求"
-    assert "站点请求：站点未响应。" in note, note
+    assert "站点响应：站点未响应。" in note, note
 
 
 def test_page_fetch_crash_becomes_a_line_and_http_still_runs() -> None:
@@ -1893,14 +1895,14 @@ def test_joined_leaf_notes_only_joins_when_both_have_something_to_say() -> None:
     """仅一项诊断有内容时应原样返回，省略额外前缀。"""
     assert gui._joined_leaf_notes("", "乙") == "乙"
     assert gui._joined_leaf_notes("甲", "") == "甲"
-    assert gui._joined_leaf_notes("甲", "乙") == "甲\n站点请求：乙"
+    assert gui._joined_leaf_notes("甲", "乙") == "甲\n站点响应：乙"
     assert gui._joined_leaf_notes("甲。", "站点请求失败：乙") == "甲。\n站点请求失败：乙"
 
 
 def test_combined_login_diagnostics_keep_labels_and_line_breaks() -> None:
     """两次请求都失败时，超时详情应各显示一条诊断。"""
     dialog = object.__new__(gui.BrowserLoginDialog)
-    note = "页面请求：页面正在加载。\n站点请求：连接失败。"
+    note = "页面请求：页面正在加载。\n站点响应：连接失败。"
     dialog._http_note = note
     for jar in ("", "浏览器饼干：尚未登录。"):
         dialog._jar_note = jar
@@ -1983,7 +1985,7 @@ def test_http_leaf_cookie_detail_reaches_the_timeout_message(
     home = f"{browser_login.COOKIE_SITE}/Member/User/Index/index.html"
     pages = {home: {"url": home, "login": False, "jump": "", "kind": "other", "ids": []}}
     urls = {"home": home}
-    marker = "服务端说：这块饼干已经过期了"
+    marker = "当前饼干已过期"
 
     monkeypatch.setattr(
         browser_login,
@@ -2023,7 +2025,7 @@ def test_the_http_path_is_throttled_by_time_not_by_the_jar(
 
     def fake_http(cookies, **kwargs):
         calls.append(list(cookies))
-        return browser_login.LeafCookie(None, "站点说：这个账号还没有可用的饼干")
+        return browser_login.LeafCookie(None, "账号没有可用的饼干")
 
     monkeypatch.setattr(browser_login, "apply_leaf_cookie_over_http", fake_http)
 
@@ -2063,7 +2065,7 @@ def test_the_http_path_keeps_trying_even_when_nothing_changes(
 
     def fake_http(cookies, **kwargs):
         calls.append(list(cookies))
-        return browser_login.LeafCookie(None, "站点说：这个账号还没有可用的饼干")
+        return browser_login.LeafCookie(None, "账号没有可用的饼干")
 
     monkeypatch.setattr(browser_login, "apply_leaf_cookie_over_http", fake_http)
 

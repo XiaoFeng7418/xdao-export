@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from .. import gui
 
 
-_RESPONSE_PREFIXES = ("站点响应：", "页面请求：", "页面请求失败：", "站点请求失败：", "站点请求：")
+_RESPONSE_PREFIXES = ("站点响应：", "页面请求：", "页面请求失败：", "站点请求失败：")
 
 
 class BrowserDialogView(tk.Toplevel):
@@ -290,7 +290,9 @@ class BrowserDialogView(tk.Toplevel):
                 self._set_http_note(str(payload))
                 continue
             if kind in {"forensics", "census"}:
-                self._say_log(f"登录诊断：{payload}" if kind == "forensics" else str(payload))
+                if kind == "forensics" and not str(payload).startswith("轮询诊断："):
+                    payload = f"登录诊断：{payload}"
+                self._say_log(str(payload))
                 continue
             if kind == "paste_nudge":
                 self._paste_nudges += 1
