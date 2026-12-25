@@ -20,7 +20,7 @@ from .exporters.base import ImageRepairFailed, staged_output
 from .notifications import Notifier, message_for
 from .sites import resolve_thread_ref
 
-# 首次缺图在下一轮补抓，连续失败时降低重试频率。
+# 首次缺图在下次检查时补抓，连续失败后再延长重试间隔。
 _IMAGE_RETRY_SECONDS = 30 * 60
 
 

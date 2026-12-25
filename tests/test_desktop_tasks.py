@@ -12,7 +12,7 @@ from xdao.desktop.service import Task
 from xdao.exporters import PdfBuilder, PdfError
 from xdao.settings import AppSettings
 from xdao.sites import ThreadPage
-from xdao.watcher import WatchResult
+from xdao.watcher import WatchResult, WatchTarget
 
 
 def example(number):
@@ -49,7 +49,10 @@ def test_each_task_uses_the_native_login_client_and_current_network_settings(kin
 
         monkeypatch.setattr(tasks.watcher, 'check_once', check)
         monkeypatch.setattr(tasks.watcher, 'watch_forever', check)
-        tasks.monitor(settings, [SimpleNamespace(label='串', state='完成')], tmp_path, True, task)
+        target = WatchTarget('1000', max_pages=2, state='完成')
+        tasks.monitor(settings, [target], tmp_path, True, task)
+        if kind == 'once':
+            assert task.snapshot()['events'][-1][2:] == ('ok', 'No.1000（最多 2 页） · 完成')
     assert configured == [settings] and used == [task.client]
     assert 'client' not in task.snapshot()
 
