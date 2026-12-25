@@ -284,11 +284,8 @@ def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) ->
     notifier = Notifier(min_interval=settings.notify_interval) if settings.notify else None
     if notifier and not notifier.available():
         task.log("桌面通知不可用，请在任务日志中查看更新。", "warn")
-    errors = 0
 
     def on_result(result):
-        nonlocal errors
-        errors += int(not result.ok)
         level = "error" if result.error else "warn" if result.image_note else "ok"
         task.log(f"{result.target.rule_label} · {result.error or result.target.state}", level)
 
@@ -296,11 +293,24 @@ def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) ->
         task.update(message=f"监控 {len(targets)} 个串 · 每 {settings.watch_interval:g} 秒检查")
         watcher.watch_forever(client, targets, output, settings.watch_interval, stop_event=task.stop,
                               on_result=on_result, notifier=notifier, **options)
-    else:
+        return
+
+    total = len(targets)
+    checked = errors = missing_images = 0
+    try:
         for i, target in enumerate(targets):
             cancel.check(task.stop)
-            task.update(done=i, total=len(targets), message=f"正在检查 {i + 1} / {len(targets)}")
+            task.update(done=i, total=total, message=f"正在检查 {i + 1} / {total}")
             result = watcher.check_once(client, target, output, progress=task.log, stop_event=task.stop, **options)
+            checked += 1
+            errors += int(not result.ok)
+            missing_images += int(bool(result.image_note))
             on_result(result)
             watcher.notify_result(notifier, result)
-        task.update(done=len(targets), message=f"已检查 {len(targets)} 个串，失败 {errors} 个")
+    finally:
+        # 取消后仍显示已检查条目的问题，未检查的条目不计入失败。
+        if checked:
+            summary = f"已检查 {checked} 个串，失败 {errors} 个"
+            if missing_images:
+                summary += f"，{missing_images} 个串缺图"
+            task.update(done=checked, message=summary, failed=errors == total, warning=bool(errors or missing_images))

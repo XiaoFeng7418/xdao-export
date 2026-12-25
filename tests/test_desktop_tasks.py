@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from xdao import cache
+from xdao import cache, cancel
 from xdao.cache import CachedThread, ThreadMeta
 from xdao.client import Post
 from xdao.desktop import tasks
-from xdao.desktop.service import Task
+from xdao.desktop.service import Service, Task
 from xdao.exporters import PdfBuilder, PdfError
 from xdao.settings import AppSettings
 from xdao.sites import ThreadPage
@@ -55,6 +55,77 @@ def test_each_task_uses_the_native_login_client_and_current_network_settings(kin
             assert task.snapshot()['events'][-1][2:] == ('ok', 'No.1000（最多 2 页） · 完成')
     assert configured == [settings] and used == [task.client]
     assert 'client' not in task.snapshot()
+
+
+@pytest.fixture
+def check_rules(artifacts_dir, monkeypatch):
+    from tests.test_cache import build_three_page_api
+
+    api = build_three_page_api()
+    api.pages[1]['Replies'][0].update(img='photo', ext='.jpg')
+    api.download_image = lambda url: None
+    monkeypatch.setattr(tasks, 'make_client', lambda settings: api)
+    settings = AppSettings(output_dir=str(artifacts_dir), cache_dir=str(artifacts_dir / 'cache'),
+                           _path=artifacts_dir / 'config.json', notify=False)
+    service = Service(settings, lambda action: None)
+
+    def run(*targets):
+        service.settings.watch_targets = [target.to_dict() for target in targets]
+        assert service.command('once', {'options': {}}) == {'result': {'started': True}}
+        service.worker.join(5)
+        assert not service.worker.is_alive()
+        state = service.command('poll', {})['result']
+        assert not state['running'] and state['total'] == len(targets)
+        return state
+
+    return run
+
+
+@pytest.mark.parametrize('other', [None, 'txt', 'html'])
+def test_single_check_distinguishes_failed_and_mixed_results(check_rules, other):
+    rules = [WatchTarget('7001', max_pages=2, include_hashes=['no-match'])]
+    if other:
+        rules.append(WatchTarget('7001', format_key=other, image_mode='folder' if other == 'html' else 'url'))
+    state = check_rules(*rules)
+
+    assert state['done'] == len(rules) and '失败 1 个' in state['message']
+    assert state['failed'] is (other is None) and state['warning']
+    assert ('1 个串缺图' in state['message']) == (other == 'html')
+    results = [event[2:] for event in state['events'] if event[3].startswith('No.7001')]
+    assert results[0][0] == 'error' and '最多 2 页' in results[0][1] and '筛选范围内没有楼层' in results[0][1]
+    if other:
+        assert results[1][0] == ('warn' if other == 'html' else 'ok')
+        assert '已导出' in results[1][1]
+
+
+def test_single_check_reports_missing_images_and_retry_status(check_rules):
+    rule = WatchTarget('7001', image_mode='folder')
+    for level, detail in [('warn', '下次检查时重试'), ('error', '已保留原文档'), ('warn', '等待重试')]:
+        state = check_rules(rule)
+        assert state['done'] == 1 and state['warning'] and state['failed'] is (level == 'error')
+        if level == 'warn':
+            assert '失败 0 个' in state['message'] and '1 个串缺图' in state['message']
+        else:
+            assert '失败 1 个' in state['message']
+        assert any(e[2] == level and '缺图 1 张' in e[3] and detail in e[3] for e in state['events'])
+
+    clean = check_rules(WatchTarget('7001', format_key='txt'))
+    assert not clean['warning'] and not clean['failed'] and '缺图' not in clean['message']
+
+
+def test_cancel_single_check_keeps_earlier_image_warning(check_rules, monkeypatch):
+    fetch = tasks.CachedThreadFetcher.fetch
+
+    def cancel_second(fetcher, entry, **kwargs):
+        if entry == '7002':
+            raise cancel.ExportCancelled
+        return fetch(fetcher, entry, **kwargs)
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', cancel_second)
+    state = check_rules(WatchTarget('7001', image_mode='folder'), WatchTarget('7002'))
+    assert state['cancelled'] and state['warning'] and not state.get('failed')
+    assert state['done'] == 1 and '已取消' in state['message'] and '1 个串缺图' in state['message']
+    assert state['events'][-1][2:] == ('warn', state['message'])
 
 
 @pytest.mark.parametrize('merge', [False, True])
