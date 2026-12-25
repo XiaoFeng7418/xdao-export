@@ -17,6 +17,8 @@ from ..threadlist import ThreadListError, read_thread_list
 from ..watcher import WatchTarget, target_key
 from . import options, tasks
 
+_CONFIG_UNREADABLE = '配置文件读取失败，已暂停保存设置和导出监控列表。导出目录仅在当前窗口有效。请修复配置文件后重新启动。'
+
 
 def _clean(text, private) -> str:
     value = str(text)
@@ -29,7 +31,7 @@ def _clean(text, private) -> str:
 class Task:
     """每个窗口一次只运行一个任务。保留最近 500 条日志，按序号增量读取。"""
 
-    def __init__(self, kind: str, settings: AppSettings, client=None, *, saved_login=None):
+    def __init__(self, kind: str, settings: AppSettings, client=None, *, saved_login=None, notice=''):
         self.kind = kind
         self.client = client
         self.stop = threading.Event()
@@ -38,6 +40,9 @@ class Task:
         self.sequence = 0
         self.state = dict(kind=kind, running=True, message='正在准备…', done=0, total=0)
         self._private = (settings.userhash, saved_login, settings.proxy)
+        self.notice = notice
+        if notice:
+            self.log(notice, 'warn')
 
     def clean(self, text) -> str:
         return _clean(text, self._private)
@@ -53,7 +58,11 @@ class Task:
 
     def snapshot(self, after=0):
         with self.lock:
-            return dict(self.state, events=[entry for entry in self.events if entry[0] > after])
+            state = dict(self.state, events=[entry for entry in self.events if entry[0] > after])
+            # 持续监控时，跳过记录的提示可能已滚出日志。
+            if self.notice:
+                state.update(warning=True, message=f"{state['message']} · {self.notice}")
+            return state
 
 
 class Service:
@@ -73,23 +82,35 @@ class Service:
         self.switch_to_classic = False
         self.closing = False
 
-    def _targets(self):
-        return [watch_list.target_from_entry(record) for record in self.settings.watch_targets]
+    def _targets(self) -> list[WatchTarget | None]:
+        return watch_list.saved_targets(self.settings.watch_targets)
+
+    def _valid_targets(self, *, required: bool) -> tuple[list[WatchTarget], str]:
+        if self.settings.load_failed:
+            raise ValueError(_CONFIG_UNREADABLE)
+        targets = [target for target in self._targets() if target is not None]
+        skipped = len(self.settings.watch_targets) - len(targets)
+        if required and not targets:
+            if skipped:
+                raise ValueError(f'列表中的 {skipped} 条监控均无效，请移除后重新添加。')
+            raise ValueError('请先添加要监控的串。')
+        return targets, f'已跳过 {skipped} 条无效监控记录' if skipped else ''
 
     def _summary(self):
         labels = []
-        for record in self.settings.watch_targets:
-            try:
-                target = watch_list.target_from_entry(record)
-                scope = '筛选作者' if target.include_hashes else '只看 PO' if target.scope == 'po' else '全部楼层'
-                limit = f' · 最多 {target.max_pages} 页' if target.max_pages else ''
-                labels.append(f'{target.label} · {target.format_key.upper()} · {scope}{limit}')
-            except (watch_list.WatchListError, ValueError, TypeError):
-                labels.append('此条目无效，请移除或在经典版中检查')
+        for target in self._targets():
+            if target is None:
+                labels.append('此条目无效，请移除后重新添加')
+                continue
+            scope = '筛选作者' if target.include_hashes else '只看 PO' if target.scope == 'po' else '全部楼层'
+            limit = f' · 最多 {target.max_pages} 页' if target.max_pages else ''
+            labels.append(f'{target.label} · {target.format_key.upper()} · {scope}{limit}')
         public = options.public_settings(self.settings)
         public.update(self._login_status())
-        return dict(version=VERSION, settings=public,
-                    directory=str(self.directory), targets=labels)
+        summary = dict(version=VERSION, settings=public, directory=str(self.directory), targets=labels)
+        if self.settings.load_failed:
+            summary['note'] = _CONFIG_UNREADABLE
+        return summary
 
     @property
     def temporary_login(self) -> bool:
@@ -115,6 +136,8 @@ class Service:
         except Exception:
             raise ValueError('登录未完成，请重新打开登录窗口。') from None
         if remember:
+            if self.settings.load_failed:
+                raise ValueError(_CONFIG_UNREADABLE + '取消勾选「记住登录状态」后可临时登录。')
             try:
                 self._save(replace(self.settings, userhash=value))
             except Exception:
@@ -124,25 +147,32 @@ class Service:
         return self._login_status()
 
     def _save(self, settings):
+        if settings.load_failed:
+            raise ValueError(_CONFIG_UNREADABLE)
         if not settings.save():
             raise ValueError('设置写入失败，请检查配置目录权限。')
         self.settings = settings
 
     def _watch_list(self, action, data):
         records = list(self.settings.watch_targets)
-        note = ''
         if action == 'remove':
+            if self.settings.load_failed:
+                raise ValueError(_CONFIG_UNREADABLE)
             index = data.get('index')
             if type(index) is not int or not 0 <= index < len(records):
                 raise ValueError('监控条目不存在。')
             del records[index]
-        elif action == 'add':
+            self._save(replace(self.settings, watch_targets=records))
+            return dict(targets=self._summary()['targets'], note='')
+
+        targets, notice = self._valid_targets(required=action == 'saveWatch')
+        if action == 'add':
             prefs = options.validated(self.settings, data.get('options'), options.EXPORT)
             entries = options.parse_entries(data.get('text'))
             entries, skipped = filter_until_thread_id(entries, parse_thread_id(prefs.until_thread_id))
             if not entries:
                 raise ValueError('截止范围内没有可添加的串。请调大或清空「截止串号」后重试。')
-            keys = {target_key(t) for t in self._targets()}
+            keys = {target_key(t) for t in targets}
             for value in entries:
                 target = WatchTarget(value, prefs.scope, prefs.format_key, prefs.parse_hashes(),
                                      prefs.image_mode, prefs.max_pages)
@@ -151,18 +181,29 @@ class Service:
                     keys.add(target_key(target))
             note = f'新增 {len(records) - len(self.settings.watch_targets)} 条监控'
             if skipped:
-                note += f'，按截止串号跳过 {len(skipped)} 个串。'
+                note += f'，按截止串号跳过 {len(skipped)} 个串'
         else:
-            path = self.choose(action)
-            if not path:
-                return None
-            if action == 'saveWatch':
-                watch_list.export_targets(self._targets(), path)
-                return dict(note='已导出监控列表')
-            result = watch_list.import_targets(self._targets(), path)
+            try:
+                path = self.choose(action)
+                if not path:
+                    return None
+                if action == 'saveWatch':
+                    watch_list.export_targets(targets, path, config_path=self.settings.config_path)
+                    note = f'已导出 {len(targets)} 条监控'
+                    return dict(note=f'{note}，{notice}' if notice else note)
+                result = watch_list.import_targets(targets, path)
+            except watch_list.WatchListDestinationError as exc:
+                raise ValueError(str(exc)) from None
+            except (watch_list.WatchListError, OSError, ValueError):
+                if action == 'saveWatch':
+                    raise ValueError('监控列表导出失败，请检查目标位置的写入权限。') from None
+                raise ValueError('监控列表导入失败，请检查文件格式、大小和读取权限。') from None
             records.extend(target.to_dict() for target in result.added)
             note = result.summary
-        self._save(replace(self.settings, watch_targets=records))
+        if len(records) != len(self.settings.watch_targets):
+            self._save(replace(self.settings, watch_targets=records))
+        if notice:
+            note += f'。{notice}，原记录已保留'
         return dict(targets=self._summary()['targets'], note=note)
 
     @property
@@ -171,19 +212,20 @@ class Service:
 
     def _start(self, kind, data):
         settings = self.settings
+        notice = ''
         if kind in ('preview', 'export'):
             entries = options.parse_entries(data.get('text'))
             settings = options.validated(settings, data.get('options'), options.EXPORT)
         else:
-            targets = self._targets()
-            if not targets:
-                raise ValueError('请先添加要监控的串。')
+            targets, notice = self._valid_targets(required=True)
             settings = options.validated(settings, data.get('options'), options.WATCH)
         # 临时饼干只传给当前任务，避免保存偏好或自动调整并发时写入配置文件。
         active = replace(settings, userhash=self._temporary_login) if self._temporary_login else settings
-        task = Task(kind, active, self._client, saved_login=settings.userhash)
+        task = Task(kind, active, self._client, saved_login=settings.userhash, notice=notice)
         if kind != 'preview':
-            if not settings.save():
+            if settings.load_failed:
+                task.log(_CONFIG_UNREADABLE, 'warn')
+            elif not settings.save():
                 task.log('设置未能保存，本次仍然生效。', 'warn')
             self.settings = settings
         settings = active
@@ -208,7 +250,7 @@ class Service:
             except cancel.ExportCancelled:
                 task.stop.set()
             except Exception as exc:
-                failure = f'任务失败 · {exc}'
+                failure = '监控检查失败，请检查网络和导出目录。' if kind in ('once', 'watch') else f'任务失败 · {exc}'
                 if task.state.get('incomplete') or task.state.get('warning'):
                     failure = f"{task.state['message']}。{failure}"
                 task.update(message=task.clean(failure), failed=True)
@@ -223,7 +265,7 @@ class Service:
                         task.log(task.state['message'], 'error' if task.state.get('failed') else 'warn')
                     if task.state.get('workers'):
                         self.settings.page_workers = task.state['workers']
-                        if not self.settings.save():
+                        if not self.settings.load_failed and not self.settings.save():
                             task.log('未能保存调整后的「同时读取页数」。', 'warn')
                     if task.state.get('directory'):
                         self.directory = Path(task.state['directory'])
@@ -270,7 +312,11 @@ class Service:
         if action == 'folder':
             path = self.choose('folder')
             if path:
-                self._save(replace(self.settings, output_dir=str(path)))
+                updated = replace(self.settings, output_dir=str(path))
+                if updated.load_failed:
+                    self.settings = updated
+                else:
+                    self._save(updated)
                 self.directory = Path(path)
                 self.pinned = True
             return str(self.directory)

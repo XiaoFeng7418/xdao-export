@@ -484,6 +484,23 @@ def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
     assert not desktop.busy
 
 
+def test_unreadable_config_allows_temporary_export_folder(desktop, monkeypatch):
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    desktop.settings.load_failed = True
+    original, path = desktop.directory, desktop.settings.config_path
+    path.write_bytes(b'{')
+    folder = original / 'chosen'
+    folder.mkdir()
+    desktop.choose = lambda action: folder
+    assert result(desktop, 'folder') == str(folder) and desktop.pinned
+    assert desktop.settings.output_dir == str(folder) and desktop.settings.load_failed
+    result(desktop, 'export', text='1000', options={'format_key': 'html', 'image_mode': 'drop'})
+    state = join(desktop)
+    assert state['done'] == 1 and len(list(folder.glob('*.html'))) == 1
+    assert not list(original.glob('*.html')) and path.read_bytes() == b'{'
+    assert '读取失败' in str(state['events'])
+
+
 def test_pickers_use_native_choices_and_preserve_folder(desktop):
     path = desktop.directory / 'list.txt'
     path.write_text('1000\n1000\n# sample\n1001', encoding='utf-8-sig')
@@ -594,6 +611,145 @@ def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
     result(desktop, 'once', options={'verify_cached': True, 'notify': False})
     assert join(desktop)['done'] == 2
     assert sorted(calls) == [('bog', 'txt', True), ('xdao', 'txt', True)]
+
+
+def test_watch_list_keeps_original_indices_and_exports_only_valid_rules(desktop):
+    from tests.test_settings import load_config
+
+    legacy = {'url_or_id': '1000', 'image_mode': 'dir', 'max_pages': 'old'}
+    bad = {'url_or_id': '1001', 'site': 'private-site'}
+    other = {'url_or_id': '1002', 'hashes': ['private-author']}
+    desktop.settings.watch_targets = [legacy, bad, other, None]
+    assert desktop.settings.save()
+    desktop.settings = load_config(desktop.settings.config_path)
+    initial = result(desktop, 'init')
+    first, invalid, third, last = initial['targets']
+    assert '1000' in first and '1002' in third and '筛选作者' in third
+    assert '无效' in invalid and '无效' in last and 'private' not in str(initial)
+
+    added = result(desktop, 'add', text='1000\n1003\n1004', options={'image_mode': 'folder', 'until_thread_id': '1003'})
+    assert '新增 1 条监控' in added['note'] and '按截止串号跳过 1 个串' in added['note']
+    assert '跳过 2 条无效' in added['note'] and 'private' not in str(added)
+    path = desktop.directory / 'watch.json'
+    desktop.choose = lambda action: path
+    path.write_text(json.dumps({'targets': [other, {'url_or_id': '1005'}, {'site': 'private-bad'}]}), encoding='utf-8')
+    imported = result(desktop, 'loadWatch')
+    assert '新增 1 条' in imported['note'] and '原本就有 1 条' in imported['note']
+    assert '跳过 2 条无效' in imported['note'] and '原记录已保留' in imported['note'] and 'private' not in str(imported)
+    saved = result(desktop, 'saveWatch')
+    assert '跳过 2 条无效' in saved['note'] and 'private' not in str(saved)
+    exported = json.loads(path.read_text(encoding='utf-8'))['targets']
+    assert [t['thread_id'] for t in exported] == [1000, 1002, 1003, 1005]
+    assert exported[0]['image_mode'] == 'folder' and exported[0]['max_pages'] == 0
+
+    assert result(desktop, 'remove', index=2)['targets'][:3] == [first, invalid, last]
+    assert desktop.settings.watch_targets[:3] == [legacy, bad, None]
+    result(desktop, 'remove', index=1)
+    desktop.settings = load_config(desktop.settings.config_path)
+    assert desktop.settings.watch_targets[:2] == [legacy, None]
+    assert len(result(desktop, 'remove', index=1)['targets']) == 3
+
+
+@pytest.mark.parametrize('kind', ['once', 'watch'])
+def test_watch_skips_invalid_rules_and_keeps_warning(desktop, monkeypatch, kind):
+    desktop.settings.watch_targets = [None, {'url_or_id': '1000', 'image_mode': 'dir'}, {'scope': 'private'}]
+    calls = []
+
+    def monitor(settings, targets, output, pinned, task):
+        calls.extend((t.thread_id, t.image_mode) for t in targets)
+        task.update(message='已检查 1 个串', warning=False)
+        if kind == 'watch':
+            task.stop.set()
+
+    monkeypatch.setattr(tasks, 'monitor', monitor)
+    result(desktop, kind, options={})
+    state = join(desktop)
+    assert calls == [(1000, 'folder')] and 'private' not in str(state)
+    assert state['warning'] and '跳过 2 条无效' in state['message']
+    assert ('已检查 1 个串' if kind == 'once' else '已停止监控') in state['message']
+    assert any(level == 'warn' and '跳过 2 条无效' in text for _, _, level, text in state['events'])
+
+
+def test_invalid_watch_list_never_overwrites_a_backup_or_starts_a_worker(desktop):
+    backup = desktop.directory / 'backup.json'
+    backup.write_bytes(b'original')
+    chosen = []
+    desktop.choose = lambda action: chosen.append(action) or backup
+    desktop.settings.watch_targets = [None, {'url_or_id': 'private-link'}]
+    for action in ('saveWatch', 'watch', 'once'):
+        error = desktop.command(action, {'options': {}})['error']
+        assert '2 条' in error and '无效' in error and 'private' not in error
+    assert not chosen and backup.read_bytes() == b'original' and desktop.task is None
+    assert len(result(desktop, 'add', text='1000', options={})['targets']) == 3
+
+
+def test_watch_export_refuses_to_overwrite_settings(desktop):
+    desktop.settings.watch_targets = [{'url_or_id': '1000'}]
+    assert desktop.settings.save()
+    path = desktop.settings.config_path
+    before = path.read_bytes()
+    desktop.choose = lambda action: path
+    response = desktop.command('saveWatch', {})
+    assert path.read_bytes() == before
+    assert '配置文件' in response['error']
+
+
+@pytest.mark.parametrize('action', ['add', 'loadWatch'])
+def test_duplicate_rule_does_not_require_a_settings_write(desktop, action):
+    desktop.settings.watch_targets = [{'url_or_id': '1000'}]
+    path = desktop.directory / 'list.json'
+    path.write_text(json.dumps({'targets': desktop.settings.watch_targets}), encoding='utf-8')
+    desktop.choose = lambda action: path
+    response = result(desktop, action, options={}, text='1000')
+    assert '新增 0 条' in response['note']
+    assert not desktop.settings.config_path.exists()
+
+
+def test_watch_list_errors_do_not_expose_schema_paths_or_worker_errors(desktop, monkeypatch):
+    desktop.settings.watch_targets = [{'url_or_id': '1000'}]
+    path = desktop.directory / 'private-path.json'
+    desktop.choose = lambda action: path
+    path.write_text(json.dumps({'schema': 'private-schema', 'targets': []}), encoding='utf-8')
+    error = desktop.command('loadWatch', {})['error']
+    assert '导入' in error and 'private' not in error
+
+    def fail(*args, **kwargs):
+        raise OSError('private-error')
+
+    monkeypatch.setattr('xdao.watch_list.export_targets', fail)
+    error = desktop.command('saveWatch', {})['error']
+    assert '导出' in error and 'private' not in error
+    monkeypatch.setattr(tasks, 'monitor', fail)
+    result(desktop, 'once', options={})
+    state = join(desktop)
+    assert state['failed'] and 'private' not in str(state)
+
+
+def test_unreadable_settings_protect_watch_backup_and_explain_save_failures(artifacts_dir, monkeypatch):
+    from tests.test_settings import load_config
+
+    path = artifacts_dir / 'config.json'
+    path.write_bytes(b'{"private":')
+    backup = artifacts_dir / 'backup.json'
+    backup.write_bytes(b'original')
+    chosen = []
+    desktop = Service(load_config(path), lambda action: chosen.append(action) or backup)
+    desktop.directory = artifacts_dir
+    initial = result(desktop, 'init')
+    assert '配置文件读取失败' in initial['note'] and 'private' not in str(initial)
+    desktop.login = lambda *args: ('private-login', True)
+    for action in ('saveWatch', 'loadWatch', 'add', 'remove', 'once', 'watch', 'theme', 'preferences', 'login'):
+        error = desktop.command(action, dict(text='1000', options={}, mode='dark') if action != 'login' else {})['error']
+        assert '配置文件读取失败' in error and 'private' not in error
+    assert not chosen and desktop.task is None
+    desktop.login = lambda *args: ('private-login', False)
+    assert result(desktop, 'login')['temporary_login']
+    monkeypatch.setattr(tasks, 'export', lambda *args: args[-1].update(workers=1))
+    result(desktop, 'export', text='1000', options={})
+    state = join(desktop)
+    assert not state.get('failed') and 'private' not in str(state)
+    assert any(level == 'warn' and '配置文件读取失败' in text for _, _, level, text in state['events'])
+    assert backup.read_bytes() == b'original' and path.read_bytes() == b'{"private":'
 
 
 def test_cancel_single_watch_check_reaches_active_target(desktop, monkeypatch):

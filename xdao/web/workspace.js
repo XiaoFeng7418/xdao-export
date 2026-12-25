@@ -198,6 +198,10 @@ async function connect() {
   formatChanged();
   destination(initial.directory);
   listTargets(initial.targets);
+  if (initial.note) {
+    appendLog([[0, new Date().toLocaleTimeString(), "warn", initial.note]]);
+    notify(initial.note);
+  }
   $("#version").textContent = `X岛串导出 · v${initial.version}`;
   showAccount();
   $("#thread").oninput = invalidate;
