@@ -915,6 +915,50 @@ def test_theme_switch_repaints_and_keeps_what_the_user_typed(
     assert not requests, "没在忙，不该弹「任务进行中」"
 
 
+def test_appearance_keeps_an_empty_folder_and_its_cache_location(app: gui.App) -> None:
+    app.settings.cache_dir = ""
+    app.output_var.set("")
+    location = app._cache_location()
+    app.cache_info_var.set(str(location[1]))
+    app.switch_theme("dark")
+    _settle(app)
+    assert app.output_var.get() == ""
+    assert app._cache_location() == location
+    assert app.cache_info_var.get() == str(location[1])
+
+
+@pytest.mark.parametrize("change", ["theme", "font"])
+def test_appearance_keeps_reading_position_and_selection(compact_app: gui.App, change: str) -> None:
+    app = compact_app
+    app.urls_text.insert("1.0", "\n".join(str(i) for i in range(7001, 7101)))
+    for i in range(100):
+        app.log(f"导出失败：第 {i} 项")
+    app.progress_var.set("导出完成，有缺页")
+    _settle(app)
+    app.urls_text.mark_set("insert", "32.2")
+    app.urls_text.tag_add("sel", "31.0", "31.4")
+    app.urls_text.yview("30.0")
+    app.log_text.yview("59.0")
+    scroll_canvas(app).yview_moveto(1)
+    _settle(app)
+    first_url = app.urls_text.index("@0,0")
+    first_log = app.log_text.index("@0,0")
+    assert first_url == "30.0" and first_log == "59.0"
+    assert scroll_canvas(app).yview()[0] > 0
+
+    if change == "theme":
+        app.switch_theme("dark")
+    else:
+        app.switch_font_scale(1.3)
+    _settle(app)
+    assert app.urls_text.index("insert") == "32.2"
+    assert tuple(map(str, app.urls_text.tag_ranges("sel"))) == ("31.0", "31.4")
+    assert app.urls_text.index("@0,0") == first_url
+    assert app.log_text.index("@0,0") == first_log
+    assert scroll_canvas(app).yview()[1] == 1
+    assert app.progress_var.get() == "导出完成，有缺页"
+
+
 def test_theme_switch_is_skipped_for_the_same_palette(app: gui.App) -> None:
     """重复应用同一配色时返回 False。"""
     app.switch_theme("light")

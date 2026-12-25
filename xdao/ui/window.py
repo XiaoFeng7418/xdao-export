@@ -49,6 +49,41 @@ class WindowView:
             )
         }
 
+    def _rebuild_ui(self, message: str) -> None:
+        """应用新样式，保留清单和日志的阅读位置。"""
+        log_text = self.log_text.get("1.0", "end-1c")
+        log_tags = self._log_color_ranges()
+        urls = self.urls_text.get("1.0", "end-1c")
+        positions = [
+            (box.index("insert"), box.index("@0,0"), tuple(map(str, box.tag_ranges("sel"))))
+            for box in (self.urls_text, self.log_text)
+        ]
+        follow_log = self.log_text.yview()[1] >= 0.999
+        start, end = self._settings_canvas.yview()
+
+        for widget in self._widget_roots:
+            try:
+                widget.destroy()
+            except tk.TclError:  # pragma: no cover - 已被销毁
+                pass
+        self._widget_roots.clear()
+        self._build_ui(log_text, log_tags)
+        if urls:
+            self.urls_text.insert("1.0", urls)
+        self.log(message)
+
+        # 字号变化会改变行高和换行位置，布局完成后按原文索引定位。
+        self.root.update_idletasks()
+        for box, (cursor, top, selection) in zip((self.urls_text, self.log_text), positions, strict=True):
+            box.mark_set("insert", cursor)
+            if selection:
+                box.tag_add("sel", *selection)
+            if box is self.log_text and follow_log:
+                box.see("end")
+            else:
+                box.yview(top)
+        self._settings_canvas.yview_moveto(1 if start > 0 and end >= 1 else start)
+
     def switch_theme(self, name: str, *, persist: bool = True) -> bool:
         """切换配色并重建主界面。配色未改变时返回 False。
 
@@ -66,19 +101,6 @@ class WindowView:
         if persist:
             self.persist_prefs()
 
-        keep_log = ""
-        keep_tags = {}
-        keep_urls = ""
-        try:
-            keep_log = self.log_text.get("1.0", "end-1c")
-            keep_tags = self._log_color_ranges()
-        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
-            pass
-        try:
-            keep_urls = self.urls_text.get("1.0", "end-1c")
-        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
-            pass
-
         theme.set_palette(palette)
         self.style = gui.apply_theme(self.root, palette)
         # 已打开的对话框需要根据旧配色替换各控件的颜色。
@@ -87,17 +109,7 @@ class WindowView:
         self.root.configure(bg=gui._PAL.bg)
         gui.refresh_open_dialogs(self.root, previous, palette)
 
-        for widget in self._widget_roots:
-            try:
-                widget.destroy()
-            except tk.TclError:  # pragma: no cover - 已被销毁
-                pass
-        self._widget_roots.clear()
-
-        self._build_ui(keep_log, keep_tags)
-        if keep_urls:
-            self.urls_text.insert("1.0", keep_urls)
-        self.log(f"界面配色已切换为{'深色' if palette.name == 'dark' else '浅色'}。")
+        self._rebuild_ui(f"界面配色已切换为{'深色' if palette.name == 'dark' else '浅色'}。")
         return True
 
     def sync_theme_selector(self) -> None:
@@ -169,35 +181,12 @@ class WindowView:
         if persist:
             self.persist_prefs()
 
-        keep_log = ""
-        keep_tags = {}
-        keep_urls = ""
-        try:
-            keep_log = self.log_text.get("1.0", "end-1c")
-            keep_tags = self._log_color_ranges()
-        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
-            pass
-        try:
-            keep_urls = self.urls_text.get("1.0", "end-1c")
-        except (AttributeError, tk.TclError):  # pragma: no cover - 控件尚未创建
-            pass
-
         # ttk 样式依赖字体别名，须先更新字体。
         gui.refresh_fonts(self.root)
         self.style = gui.apply_theme(self.root, theme.palette(self._theme_name))
         self.root.minsize(*self._scaled_window_size(940, 680))
 
-        for widget in self._widget_roots:
-            try:
-                widget.destroy()
-            except tk.TclError:  # pragma: no cover - 已被销毁
-                pass
-        self._widget_roots.clear()
-
-        self._build_ui(keep_log, keep_tags)
-        if keep_urls:
-            self.urls_text.insert("1.0", keep_urls)
-        self.log(f"界面字号已切换为「{theme.font_scale_label()}」。")
+        self._rebuild_ui(f"界面字号已切换为「{theme.font_scale_label()}」。")
         return True
 
     def sync_font_selector(self) -> None:

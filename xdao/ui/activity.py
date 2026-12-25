@@ -45,7 +45,8 @@ class ActivityView:
         self.progress_bar = ModernProgress(activity.body)
         self.progress_bar.configure(bg=gui._PAL.surface)
         self.progress_bar.pack(fill="x")
-        self.progress_var = tk.StringVar(master=self.root, value="等待开始")
+        if not hasattr(self, "progress_var"):
+            self.progress_var = tk.StringVar(master=self.root, value="等待开始")
         self._activity_detail = ttk.Label(activity.body, style="CardFaint.TLabel", justify="left")
         self._activity_detail.pack(fill="x", pady=(theme.gap(1.5), 0))
         self._activity_detail.bind("<Button-1>", self._show_activity_detail)

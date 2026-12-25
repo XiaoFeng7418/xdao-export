@@ -250,9 +250,9 @@ class ExportForm:
         folder_card = Card(inner, padding=theme.gap(3))
         folder_card.grid(row=1, column=0, sticky="ew", pady=(theme.gap(2), 0))
         SectionHeading(folder_card.body, "导出目录").pack(fill="x")
-        self.output_var = tk.StringVar(
-            master=self.root, value=self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
-        )
+        if not hasattr(self, "output_var"):
+            default = self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
+            self.output_var = tk.StringVar(master=self.root, value=default)
         folder_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         folder_row.pack(fill="x", pady=(theme.gap(1.25), 0))
         self._output_entry = ttk.Entry(folder_row, textvariable=self.output_var, font=gui.SMALL_FONT)
@@ -374,6 +374,7 @@ class ExportForm:
             width=theme.settings_column_width(),
             height=theme.SETTINGS_VIEWPORT_HEIGHT,
         )
+        self._settings_canvas = canvas
         scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         # 预留滚动条宽度，避免换行引起布局反复变化。
         holder.rowconfigure(0, weight=1)
