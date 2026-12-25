@@ -1,7 +1,6 @@
-"""本地配置：登录状态、导出偏好、网络选项与监控列表的持久化。
+"""保存登录状态、导出偏好、网络选项和监控列表。
 
-配置文件位置：``%APPDATA%\\xdao-export\\config.json``。
-只保存 userhash 这类本地状态，不保存明文账号密码。
+Windows 默认使用 %APPDATA%\\xdao-export\\config.json。登录信息只保存 userhash。
 """
 
 from __future__ import annotations
@@ -21,53 +20,41 @@ from .theme_rules import PALETTE_NAMES, normalize_font_scale
 
 APP_DIR_NAME = "xdao-export"
 
-# 默认值集中在这里，便于界面展示与重置。
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
 DEFAULT_THROTTLE = 0.08
 DEFAULT_WATCH_INTERVAL = 300.0
-# 同一个串两次桌面通知的最小间隔：监控每轮都可能报"有更新"，不节流会刷屏。
+# 同一串两次桌面通知的最短间隔（秒）。
 DEFAULT_NOTIFY_INTERVAL = 900.0
-# 并行抓页的默认并发数：2 ＝ 两路并发下载。v0.21.21 时默认是 1（串行），
-# v0.22.0 起改成 2：实测 79 页的串串行要 346.9 秒，其中绝大多数时间在等
-# 服务器回话，两路并发能省掉将近一半。真正做归一化的是 cache.normalize_page_workers。
 DEFAULT_PAGE_WORKERS = 2
-#: 配置文件结构版本。老配置没有这个键；``_apply`` 靠它做一次性迁移
-#: （v0.22.0：把当年那个「默认 1」升级成新的默认 2，改动过的值不动）。
+#: _apply 通过 schema 字段区分需要迁移的旧配置。
 SCHEMA_VERSION = 2
 
-# ---------- PDF 纸张 / 边距的默认值 ----------
-# 这组默认值等价于 v0.7.0 的行为：跟随网页样式（纸张与页边距都交给浏览器）、
-# 缩放 100%、打印背景、全部页码。老配置文件里没有这些键时必须落在这里，
-# 少一项都会改变老用户的成品外观。
+# 兼容旧版 PDF 输出，默认跟随网页纸张和页边距，按原比例打印全部页面及背景。
 DEFAULT_PDF_PAPER = "default"
 DEFAULT_PDF_ORIENTATION = "portrait"
 DEFAULT_PDF_MARGIN = "default"
 DEFAULT_PDF_MARGIN_MM = ""
-# 缩放存字符串：浮点写进 JSON 再读回来会出现 0.30000000000000004 这类尾数。
+# 缩放按字符串保存，避免浮点转换改变输入精度。
 DEFAULT_PDF_SCALE = "1.0"
 DEFAULT_PDF_BACKGROUND = True
 DEFAULT_PDF_PAGE_RANGES = ""
 
-# ---------- 导出范围的默认值 ----------
-# 0 表示使用 cache.SAFETY_MAX_PAGES，正整数可指定更小或更大的上限。
+# 0 使用 cache.SAFETY_MAX_PAGES，正整数可指定更小或更大的页数上限。
 DEFAULT_MAX_PAGES = 0
-# 串号截止：空串表示不截止；「含它」的语义见 cache.filter_until_thread_id。
+# 串号上限包含指定串号，空字符串表示不限制。
 DEFAULT_UNTIL_THREAD_ID = ""
 
-# ---------- 字号的默认值 ----------
-# 导出成品的正文字号（px）。14 是 v0.15.0 之前写死在 xdao/exporters/html.py
-# 里的值，**默认必须仍是它**：老配置里没有这个键，默认值一变，老用户升级后
-# 成品的字号就跟着变（和 PDF 那组默认值同一个道理）。
+# 旧配置未指定正文字号时，沿用 14 px 以保持导出版式。
 DEFAULT_EXPORT_FONT_SIZE = 14
 EXPORT_FONT_SIZE_MIN = 10
 EXPORT_FONT_SIZE_MAX = 28
-# 界面字号比例：1.0 ＝ xdao/theme.py 里各 SIZE_* 的原值。
+# 界面字号按主题中的基准字号缩放。
 DEFAULT_UI_FONT_SCALE = 1.0
 
 
 def app_config_dir() -> Path:
-    """用户配置目录。"""
+    """优先使用 APPDATA，未设置时使用用户主目录下的 .xdao-export。"""
     base = os.environ.get("APPDATA")
     if base:
         return Path(base) / APP_DIR_NAME
@@ -75,11 +62,10 @@ def app_config_dir() -> Path:
 
 
 def _default_config_path() -> Path:
-    # 优先存在用户自己的配置目录，避免污染程序目录。
     return app_config_dir() / "config.json"
 
 
-# 并发替换同名文件在 Windows 上可能互相拒绝访问。配置写入很少，同进程串行提交。
+# 同一进程内串行保存，避免 Windows 并发替换同名文件时拒绝访问。
 _SAVE_LOCK = Lock()
 
 
@@ -147,8 +133,7 @@ def _write_config(path: Path, text: str) -> None:
                     os.fchown(fd, original.st_uid, original.st_gid)
                 os.fchmod(fd, original.st_mode & 0o777)
             os.fsync(handle.fileno())
-        # Windows 上其他进程短暂读取配置就可能挡住替换。只重试这一小步，
-        # 一直被占用仍按保存失败处理，不能退回直接覆盖。
+        # Windows 上临时占用可能阻止替换。只重试原子替换，失败时保留原文件。
         for attempt in range(4):
             try:
                 os.replace(pending, target)
@@ -171,82 +156,66 @@ class AppSettings:
     userhash: str | None = None
     output_dir: str | None = None
 
-    # ---------- 网络 ----------
+    # 网络
     proxy: str = ""
     timeout: float = DEFAULT_TIMEOUT
     retries: int = DEFAULT_RETRIES
     throttle: float = DEFAULT_THROTTLE
-    # 并行抓页的并发数：1＝串行（默认，最稳）；2~6 会同时下几页。
-    # 长串（几十页以上）快很多，但请求更密 —— 碰到限流时抓取层自动退回串行。
+    # 1 表示串行。抓取层遇到限流时可退回串行。
     page_workers: int = DEFAULT_PAGE_WORKERS
 
-    # ---------- 导出偏好 ----------
+    # 导出偏好
     format_key: str = "html"
     scope: str = "all"
     filename_template: str = ""
     include_hashes: str = ""
-    # EPUB 的图片处理方式：embed 内嵌 / url 仅链接 / drop 丢弃
+    # 图片可内嵌、保留链接或丢弃。HTML 和 Markdown 还支持单独保存到目录。
     image_mode: str = "embed"
-    # 导出 PDF 时使用的浏览器；留空表示自动探测 Chrome / Edge
+    # PDF 浏览器路径留空时自动查找。
     pdf_browser: str = ""
 
-    # ---------- 导出范围 ----------
+    # 导出范围
     max_pages: int = DEFAULT_MAX_PAGES
-    # 抓到该串号为止（**含它**）；空串＝不截止。串号从网址里解析。
     until_thread_id: str = DEFAULT_UNTIL_THREAD_ID
 
-    # ---------- 字号 ----------
-    # 导出成品的正文字号（px）：HTML / PDF / EPUB 读它；TXT 与 Markdown 是
-    # 纯文本，没有字号可言（发布说明与界面提示里都这么写）。
+    # 正文字号（px）仅用于 HTML、PDF 和 EPUB。
     export_font_size: int = DEFAULT_EXPORT_FONT_SIZE
-    # 界面字号比例（档位见 theme.FONT_SCALE_CHOICES），改完立刻重建界面生效。
+    # 界面字号比例的可选值见 theme_rules.FONT_SCALE_CHOICES。
     ui_font_scale: float = DEFAULT_UI_FONT_SCALE
 
-    # ---------- 批量断点续跑 ----------
-    # 打开后：成品同名文件已存在且非空，就跳过不重做（一次贴很多串、跑到一半断了
-    # 可以接着跑）。只用于手动/命令行导出 —— 监控每轮就是要重新导出新回复，
-    # 所以监控那条路不看这个开关。
+    # 手动和命令行导出可跳过已有的非空文件。监控需写入新回复，忽略此选项。
     skip_existing: bool = False
-
-    # ---------- 合并导出 ----------
-    # 打开后：多个串导进同一个文件（HTML / TXT / Markdown / PDF 支持）。
-    # 默认关闭 —— 不打开时行为与旧版逐字节一致（一个串一份文件）。
+    # 仅在导出器支持合并时将多个串写入同一文件。
     merge_export: bool = False
 
-    # ---------- PDF 纸张 / 页边距 ----------
-    # 归一化全部交给 xdao/pdf_opts.py（界面与命令行同一套规则）；
-    # 这里只负责持久化，坏值一律回落到上面那组默认值。
+    # PDF 选项与命令行共用 pdf_opts 的校验规则。
     pdf_paper: str = DEFAULT_PDF_PAPER
     pdf_orientation: str = DEFAULT_PDF_ORIENTATION
     pdf_margin: str = DEFAULT_PDF_MARGIN
-    # 自定义页边距（毫米）；空串表示没设、用 pdf_margin 那个预设
+    # 自定义页边距以毫米计，留空时使用 pdf_margin 预设。
     pdf_margin_mm: str = DEFAULT_PDF_MARGIN_MM
     pdf_scale: str = DEFAULT_PDF_SCALE
     pdf_background: bool = DEFAULT_PDF_BACKGROUND
-    # 只导出这些页码，写法例如 "1-3,5"；空串表示全部
+    # 页码范围如 "1-3,5"，留空时导出全部页面。
     pdf_page_ranges: str = DEFAULT_PDF_PAGE_RANGES
 
-    # ---------- 缓存 ----------
+    # 缓存
     use_cache: bool = True
     cache_dir: str = ""
 
-    # ---------- 监控 ----------
+    # 监控
     watch_interval: float = DEFAULT_WATCH_INTERVAL
     verify_cached: bool = False
     watch_targets: list[dict] = field(default_factory=list)
-    # 监控到更新时弹桌面通知；同一串的提醒间隔（秒），避免刷屏
     notify: bool = True
     notify_interval: float = DEFAULT_NOTIFY_INTERVAL
 
-    # ---------- 界面 ----------
-    # 配色：light / dark（见 theme_rules.PALETTE_NAMES）；不认识的取值回落到 light
+    # 界面
     theme_name: str = "light"
 
     extra: dict = field(default_factory=dict)
 
     _path: Path = field(default_factory=_default_config_path, repr=False, compare=False)
-
-    # ---------- 读写 ----------
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -256,7 +225,7 @@ class AppSettings:
                 data = json.loads(settings._path.read_text(encoding="utf-8"))
                 settings._apply(data)
         except Exception:
-            # 配置损坏时静默回退到默认值，不影响启动。
+            # 配置读取失败时允许继续启动。
             pass
         return settings
 
@@ -269,15 +238,12 @@ class AppSettings:
         self.timeout = _as_float(data.get("timeout"), DEFAULT_TIMEOUT)
         self.retries = _as_int(data.get("retries"), DEFAULT_RETRIES)
         self.throttle = _as_float(data.get("throttle"), DEFAULT_THROTTLE)
-        # 并行抓页：归一化上限在 cache 里（同一套规则给命令行、界面和配置用）。
         from .cache import PAGE_WORKERS_MIN, normalize_page_workers
 
         stored_workers = data.get("page_workers", DEFAULT_PAGE_WORKERS)
         if "schema" not in data and stored_workers in (None, "", PAGE_WORKERS_MIN):
-            # v0.22.0 的一次性迁移：老配置里存着的那个 1 是**当年的默认值**
-            # （v0.21.21 之前默认就是一页一页抓），不是用户特意选成串行的。
-            # 跟着新默认走一次；被限流退回串行后界面会存 1，那时配置里已有
-            # schema 键，就不会再被这条规则改回去。
+            # 无 schema 时将空值和旧默认值 1 迁移到当前默认值。
+            # 保存后带有 schema，后续手动设置或限流回退得到的 1 会保留。
             stored_workers = DEFAULT_PAGE_WORKERS
         self.page_workers = normalize_page_workers(stored_workers)
         self.format_key = str(data.get("format_key") or "html")
@@ -293,18 +259,15 @@ class AppSettings:
         self.until_thread_id = _until_thread_id(
             data.get("until_thread_id"), DEFAULT_UNTIL_THREAD_ID
         )
-        # 字号：坏值一律回落默认（导出的默认值必须与老版本写死的 14px 一致）
         self.export_font_size = _export_font_size(
             data.get("export_font_size"), DEFAULT_EXPORT_FONT_SIZE
         )
         self.ui_font_scale = _ui_font_scale(
             data.get("ui_font_scale"), DEFAULT_UI_FONT_SCALE
         )
-        # 老配置没有这个键 → 关闭（默认行为与以前一致：总是重新导出）
         self.skip_existing = _as_bool(data.get("skip_existing"), False)
         self.merge_export = _as_bool(data.get("merge_export"), False)
-        # 逐字段解析：老配置没有这些键 → 取默认值（＝ v0.7.0 的成品外观）；
-        # 有键但值坏 → 同样回落默认，绝不让读配置抛异常。
+        # 各项独立校验，缺失或无效的值不影响其他 PDF 设置。
         self.pdf_paper = _pdf_choice(data.get("pdf_paper"), DEFAULT_PDF_PAPER, "normalize_paper")
         self.pdf_orientation = _pdf_choice(
             data.get("pdf_orientation"), DEFAULT_PDF_ORIENTATION, "normalize_orientation"
@@ -329,21 +292,12 @@ class AppSettings:
         self.notify_interval = _as_float(
             data.get("notify_interval"), DEFAULT_NOTIFY_INTERVAL
         )
-        # 配色的合法值由 theme_rules.PALETTE_NAMES 说了算；写了不认识的名字就当没写，
-        # 免得界面上出现一个空白选项。
         theme_name = str(data.get("theme") or "light")
         self.theme_name = theme_name if theme_name in PALETTE_NAMES else "light"
         self.extra = data.get("extra") or {}
 
     def save(self) -> bool:
-        """把设置写进配置文件；写成功 ``True``，写不进去 ``False``（v0.13.53）。
-
-        返回保存结果的原因是：以前这里是 ``except Exception: pass`` —— 写失败也
-        一声不响，界面照着报「登录成功，饼干已保存。」。2026-10-11 实际运行中就出现了
-        这种自相矛盾：日志说保存成功，``config.json`` 的修改时间却停在两周前、里面
-        ``userhash`` 是空的，重启程序还得重新登录。写不进去是环境问题（目录没有写
-        权限、被安全软件拦、程序放在受限目录里），但**必须让调用方有机会说出来**。
-        """
+        """返回配置是否写入成功，供调用方区分登录成功与登录信息已保存。"""
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             data = {
@@ -388,18 +342,15 @@ class AppSettings:
             with _SAVE_LOCK:
                 _write_config(self._path, text)
         except Exception:
-            # 保存失败不该把程序崩掉，但要把结果交给调用方去告诉用户。
             return False
         return True
-
-    # ---------- 便捷方法 ----------
 
     @property
     def config_path(self) -> Path:
         return self._path
 
     def resolved_cache_dir(self, output_dir: Path | str | None = None) -> Path:
-        """实际使用的缓存目录：显式设置优先，其次跟随导出目录，最后回落到配置目录。"""
+        """依次选用指定缓存目录、导出目录下的 .cache 或应用默认缓存目录。"""
         from .cache import default_cache_dir
 
         if self.cache_dir.strip():
@@ -409,7 +360,7 @@ class AppSettings:
         return default_cache_dir()
 
     def parse_hashes(self, raw: str | None = None) -> list[str]:
-        """把「饼干筛选」文本框解析成列表，支持逗号、空格、换行分隔。"""
+        """按逗号或空白拆分筛选条件，去重并保留首次出现的顺序。"""
         text = self.include_hashes if raw is None else raw
         parts = [p.strip() for p in str(text or "").replace(",", " ").split()]
         seen: set[str] = set()
@@ -447,32 +398,22 @@ def _max_pages(value, fallback: int) -> int:
 
 
 def _until_thread_id(value, fallback: str) -> str:
-    """串号截止：只认能解析出串号的写法（网址或纯数字），其余回落默认（空串＝不截止）。
-
-    存的是用户写的那串原文（网址原样留着），解析交给
-    :func:`xdao.cache.parse_thread_id`；这里借它来判"这值坏没坏"，
-    不另外实现一套解析规则。
-    """
+    """用 cache.parse_thread_id 校验截止串号，保留输入的网址或数字文本。"""
     text = str(value if value is not None else "").strip()
-    # 0 / "0" 不是串号（parse_thread_id 那边也把 0 当无效）：配置里手写成 0 时
-    # 按"没填"处理，免得存下一个 "0" 让截止逻辑去比一个不存在的串号。
+    # 配置中手写的 0 按未设置处理。
     if not text or text == "0":
         return fallback
     try:
         from .cache import parse_thread_id
 
         thread_id = parse_thread_id(text)
-    except Exception:  # noqa: BLE001 —— 解析模块出问题也不该让读配置失败
+    except Exception:  # noqa: BLE001  解析失败时保留其他配置
         return fallback
     return text if thread_id is not None else fallback
 
 
 def _export_font_size(value, fallback: int) -> int:
-    """导出成品的正文字号：整数，且收在 ``EXPORT_FONT_SIZE_MIN~MAX`` 之间。
-
-    坏值（非数字、0、负数、超出范围）一律回落默认 —— 默认必须是 14，理由见
-    ``DEFAULT_EXPORT_FONT_SIZE`` 那段注释。
-    """
+    """校验正文字号。无效或超出范围时返回 fallback。"""
     try:
         result = int(value)
     except (TypeError, ValueError):
@@ -483,19 +424,12 @@ def _export_font_size(value, fallback: int) -> int:
 
 
 def _ui_font_scale(value, fallback: float) -> float:
-    """界面字号比例：收口交给 :func:`xdao.theme_rules.normalize_font_scale`。
-
-    那边已经有 0.7~2.0 的上下限与「认不出来就回落」的规则，这里不重写一份。
-    """
+    """按主题规则校验界面字号比例。"""
     return normalize_font_scale(value, fallback)
 
 
 def _as_bool(value, fallback: bool) -> bool:
-    """宽容地读布尔项。
-
-    JSON 里本该是 true/false，但配置是纯文本、用户会手改，所以 "0"/"否"
-    这类写法也认。认不出来（含空串）时回落到 fallback。
-    """
+    """兼容 JSON 布尔值及手写的中英文开关值。空值或未知值返回 fallback。"""
     if value is None:
         return fallback
     if isinstance(value, bool):
@@ -509,20 +443,16 @@ def _as_bool(value, fallback: bool) -> bool:
 
 
 def _pdf_normalizer(name: str):
-    """取 :mod:`xdao.pdf_opts` 里的归一化函数；取不到就返回 None。
-
-    归一化规则只有一套（pdf_opts），配置层不另写一遍 —— 但也绝不因为
-    它取不到/抛异常就让读配置失败，那种情况按"坏值"处理即可。
-    """
+    """获取 pdf_opts 中的归一化函数。模块或函数不可用时返回 None。"""
     try:
         from . import pdf_opts
-    except Exception:  # noqa: BLE001 —— 归一化模块缺失不该挡住启动
+    except Exception:  # noqa: BLE001  PDF 选项模块不可用时使用默认配置
         return None
     return getattr(pdf_opts, name, None)
 
 
 def _pdf_choice(value, fallback: str, normalizer_name: str) -> str:
-    """纸张 / 方向 / 页边距这类枚举项：认不出来一律回落默认值。"""
+    """校验纸张、方向或页边距预设。无法识别时返回 fallback。"""
     text = str(value if value is not None else "").strip()
     if not text:
         return fallback
@@ -531,25 +461,23 @@ def _pdf_choice(value, fallback: str, normalizer_name: str) -> str:
         return fallback
     try:
         normalized = normalize(text)
-    except Exception:  # noqa: BLE001 —— 坏值回落默认，不许把异常抛给启动流程
+    except Exception:  # noqa: BLE001  单项校验失败不影响其他配置
         return fallback
     normalized_text = "" if normalized is None else str(normalized).strip()
-    # normalize_* 遇到不认识的值时可能静默给回默认值：那和"坏值"同解。
     if not normalized_text or normalized_text == fallback:
         return fallback
     return normalized_text
 
 
 def _pdf_margin_mm(value, fallback: str) -> str:
-    """自定义页边距（毫米）：存字符串；非法值回落（空串＝没设）。"""
+    """校验自定义页边距（毫米），保留有效的数值文本。"""
     text = str(value if value is not None else "").strip()
     if not text:
         return fallback
     try:
         from .pdf_opts import require_valid_pdf_options
 
-        # margin="" 是「这一项没填」的哨兵：pdf_opts 里显式传 "default"
-        # 会被当成「用户直接写了毫米数」而报错（pdf_opts.py:481-485）。
+        # 预设留空，单独校验毫米数。
         options = require_valid_pdf_options(margin="", margin_mm=text)
     except Exception:  # noqa: BLE001
         return fallback
@@ -559,7 +487,7 @@ def _pdf_margin_mm(value, fallback: str) -> str:
 
 
 def _pdf_scale(value, fallback: str) -> str:
-    """缩放：存字符串避免浮点误差；非数字或越界一律回落默认。"""
+    """校验 PDF 缩放比例并保留原始数值文本。"""
     text = str(value if value is not None else "").strip()
     if not text:
         return fallback
@@ -569,8 +497,7 @@ def _pdf_scale(value, fallback: str) -> str:
         number = float(text)
     except Exception:  # noqa: BLE001
         return fallback
-    # 先按写进来的原值判范围：normalize_scale 可能把越界值悄悄夹进区间，
-    # 那样坏值就会伪装成合法值被存下来。
+    # normalize_scale 会将越界值限制在边界上，需先检查原值。
     if not (SCALE_MIN <= number <= SCALE_MAX):
         return fallback
     normalize = _pdf_normalizer("normalize_scale")
@@ -584,19 +511,18 @@ def _pdf_scale(value, fallback: str) -> str:
 
 
 def _pdf_page_ranges(value, fallback: str) -> str:
-    """页码范围（例如 "1-3,5"）：通过校验就保留原文，坏值回落空串。"""
+    """返回规范化的页码范围。无效或未指定时返回 fallback。"""
     text = str(value if value is not None else "").strip()
     if not text:
         return fallback
     try:
         from .pdf_opts import require_valid_pdf_options
 
-        # 同上：margin="" 表示「边距这一项没填」。
         options = require_valid_pdf_options(margin="", page_ranges=text)
-    except Exception:  # noqa: BLE001 —— 页码写错不该让程序起不来
+    except Exception:  # noqa: BLE001  无效页码不影响其他配置
         return fallback
     normalized = getattr(options, "page_ranges", text)
     if isinstance(normalized, str) and normalized.strip():
         return normalized.strip()
-    # 归一化结果不是字符串（例如已解析成集合）时，校验通过就保留用户原文。
+    # 校验通过但未返回有效文本时，保留输入值。
     return text

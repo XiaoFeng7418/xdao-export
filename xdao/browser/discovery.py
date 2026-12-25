@@ -1,4 +1,4 @@
-"""浏览器候选路径和系统默认浏览器排序。"""
+"""查找可用浏览器，优先选择 Windows 默认浏览器。"""
 
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ from typing import Callable, Mapping
 
 @dataclass(frozen=True)
 class BrowserInfo:
-    """一个候选浏览器：名字只用于界面提示，路径才是真正要启动的东西。"""
+    """候选浏览器的显示名称和可执行文件路径。"""
 
     name: str
     path: str
 
 
-# 候选浏览器。顺序就是优先级：先 Edge（Windows 必装），再 Chrome、Chromium、Brave。
-# 每一项是（界面名, 环境变量, 相对路径）。
+# 按查找顺序列出显示名称、安装根目录的环境变量和相对路径。
 _CANDIDATES: tuple[tuple[str, str, str], ...] = (
     ("Edge", "PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
     ("Edge", "PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
@@ -34,11 +33,7 @@ _CANDIDATES: tuple[tuple[str, str, str], ...] = (
 
 
 def _env_lookup(env: Mapping[str, str] | None, key: str) -> str:
-    """取一个环境变量。
-
-    传进来的映射里**显式给了空串**就表示「当前环境没有它」，不再去看真实环境 ——
-    测试要能用空串把候选全关掉，确保测试结果不受实际安装的浏览器影响。
-    """
+    """优先读取传入的环境变量。显式空值会屏蔽同名系统变量。"""
     if env is not None:
         if key in env:
             return env[key]
@@ -49,7 +44,7 @@ def _env_lookup(env: Mapping[str, str] | None, key: str) -> str:
 
 
 def known_paths(env: Mapping[str, str] | None = None) -> list[BrowserInfo]:
-    """按固定顺序列出当前环境上真正存在的浏览器（Edge → Chrome → Chromium → Brave）。"""
+    """按候选表顺序返回存在的浏览器文件，按路径去重。"""
     found: list[BrowserInfo] = []
     seen: set[str] = set()
     for name, variable, relative in _CANDIDATES:
@@ -66,47 +61,34 @@ def known_paths(env: Mapping[str, str] | None = None) -> list[BrowserInfo]:
     return found
 
 
-# ---------------------------------------------------------------- 浏览器选谁
-#
-# 实际运行中量到的期望差：用户会把 Windows 默认浏览器改成 Chrome，可这里一直从 Edge
-# 开始尝试时可能与用户配置的 Chrome 不一致。因此先把
-# 「系统默认的那个」排到最前面，再按 Edge → Chrome → … 的顺序补全。
-#: Windows 注册表里记默认浏览器的位置（HKCU）。
+#: 当前用户的 HTTPS 默认应用注册表项（HKCU）。
 _DEFAULT_BROWSER_KEY = (
     r"SOFTWARE\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
 )
-#: 认默认浏览器**可执行文件**用的表：进程名（小写）→ 界面名。
+#: 浏览器可执行文件名（小写）及对应的显示名称。
 _EXE_NAMES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("msedge.exe", "msedge", "edge.exe"), "Edge"),
     (("chrome.exe", "chrome"), "Chrome"),
     (("brave.exe", "brave", "brave-browser.exe"), "Brave"),
     (("chromium.exe", "chromium"), "Chromium"),
 )
-#: 打开注册表用的模块（实际运行中是 ``winreg``）。
-#:
-#: 写成模块级变量是为了**让测试能钉住「读默认浏览器」这条逻辑**：CI 的 Linux
-#: 机器上没有 ``winreg``，用例若直接跳过，这段代码在那边就没人看着了。
-#: 测试把它换成假的注册表实现，本地与 CI 跑的是同一份断言。
+#: 非 Windows 环境可通过此入口注入模拟注册表，测试默认浏览器排序。
 _REGISTRY_OPENER: Callable[[], object] | None = None
 
 
 def _registry() -> object:
-    """打开注册表的模块；没有 ``winreg``（非 Windows）就抛 ``ImportError``。"""
+    """获取注册表接口。未注入替代实现且缺少 winreg 时抛出 ImportError。"""
     from .. import browser_login
 
     if browser_login._REGISTRY_OPENER is not None:
         return browser_login._REGISTRY_OPENER()
-    import winreg  # noqa: PLC0415 —— 只有 Windows 走这条路
+    import winreg  # noqa: PLC0415  仅 Windows 提供此模块
 
     return winreg
 
 
 def _name_of_executable(command: str) -> str:
-    """从一条命令行/路径里认出浏览器名字；认不出返回空串。
-
-    只按可执行文件名认（``--single-argument %1`` 这类尾巴要丢掉），这样
-    「默认浏览器是哪一行命令」这种问题不必去解析整条命令行。
-    """
+    """按命令行或路径中的可执行文件名识别浏览器，无法识别时返回空字符串。"""
     if not command:
         return ""
     token = command.strip().strip('"').split('"', 1)[0].strip()
@@ -123,11 +105,9 @@ def _name_of_executable(command: str) -> str:
 
 
 def _windows_default_exe() -> str:
-    """读 Windows 的默认浏览器设置，返回它的可执行文件路径；读不到返回空串。
+    """从 Windows 注册表读取默认 HTTPS 浏览器的可执行文件路径。
 
-    固定从 Edge 开始尝试会忽略 Windows 的默认浏览器设置。
-    此处只读注册表，不修改默认应用；读不出来（没有这个键、注册表
-    被锁、非 Windows）就当没有，按原来的固定顺序来。
+    非 Windows 环境、注册表项缺失或无法读取时返回空字符串，保留候选表顺序。
     """
     try:
         winreg = _registry()
@@ -140,8 +120,7 @@ def _windows_default_exe() -> str:
             return ""
         command = ""
         command_key = rf"SOFTWARE\Classes\{prog_id}\shell\open\command"
-        # ProgId 的命令行可能只写在机器级（HKLM）里：用户只是「用某个浏览器打开过一次」，
-        # HKCU 下就只多一个 UserChoice，什么都没有。两边都看一眼，谁有就用谁。
+        # 用户级注册表可能只记录 ProgId，启动命令则注册在机器级（HKLM）。
         for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):  # type: ignore[attr-defined]
             try:
                 with winreg.OpenKey(hive, command_key) as key:  # type: ignore[attr-defined]
@@ -158,21 +137,17 @@ def _windows_default_exe() -> str:
             if end > start:
                 return command[start + 1 : end]
         return command.split(" ", 1)[0].strip()
-    except Exception:  # noqa: BLE001 —— 读不到默认浏览器不该拦住登录
+    except Exception:  # noqa: BLE001  默认应用查询失败时仍可使用其他浏览器
         return ""
 
 
 def _default_browser_label() -> str:
-    """默认浏览器叫什么（"Edge" / "Chrome" / …）；认不出返回空串。"""
+    """返回系统默认浏览器的名称，无法识别时返回空字符串。"""
     return _name_of_executable(_windows_default_exe())
 
 
 def ordered_browsers(env: Mapping[str, str] | None = None) -> list[BrowserInfo]:
-    """可用的浏览器，**系统默认那个排最前**，其余按固定顺序跟在后面。
-
-    认不出默认浏览器（或者它不在候选表里，比如 Firefox 和一堆国产壳浏览器）
-    就按 :func:`known_paths` 的原顺序返回 —— 宁可用 Edge，也不能不登录。
-    """
+    """将匹配系统默认浏览器的候选项置顶，其余保持原顺序。"""
     from .. import browser_login
 
     installed = known_paths(env)
@@ -191,11 +166,7 @@ def ordered_browsers(env: Mapping[str, str] | None = None) -> list[BrowserInfo]:
 def find_browser(
     explicit: str | None = None, env: Mapping[str, str] | None = None
 ) -> BrowserInfo | None:
-    """挑一个浏览器：**系统默认的优先**，其次 Edge → Chrome → …。
-
-    用户手动指定的路径最优先（他可能装在非默认位置）；指定的路径不存在时
-   不报错，而是退回去自动找 —— 用户随手填个错路径不该让整条路走不下去。
-    """
+    """优先使用指定文件。路径无效时自动查找，无可用浏览器时返回 None。"""
     if explicit:
         candidate = Path(explicit)
         if candidate.is_file():
@@ -205,10 +176,8 @@ def find_browser(
 
 
 def _guess_name(path: Path) -> str:
-    """按可执行文件名猜浏览器名，只用于界面文案。"""
-    # 只用字节名，不依赖宿主平台的分隔符：Windows 上 ``Path("C:\\x\\msedge.exe").stem``
-    # 是 ``msedge``，Linux 上同一串会被当成**一个**文件名（反斜杠不是分隔符），
-    # ``stem`` 变成 ``C:\\x\\msedge``，界面文案就会带上整段路径。
+    """根据可执行文件路径推断浏览器的显示名称。"""
+    # POSIX 的 Path 会将 Windows 反斜杠视为文件名的一部分，先统一分隔符。
     stem = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
     if "msedge" in stem or stem == "edge":
         return "Edge"
@@ -224,12 +193,9 @@ def _guess_name(path: Path) -> str:
 def browser_candidates(
     info: BrowserInfo | None = None, env: Mapping[str, str] | None = None
 ) -> list[BrowserInfo]:
-    """按顺序列出「可以拿来试」的浏览器：``info`` 排最前，其余按默认优先级跟在后面。
+    """返回启动重试顺序。
 
-    :meth:`LoginBrowser.start` 用它做「一个浏览器起不来就换下一个」的兜底。
-    单独列一个函数是为了让测试能钉住这条顺序 —— 实际运行中它决定了用户看到的是哪个窗口。
-
-    ``info`` 为 None（或者仅检测到该浏览器）时就是 :func:`known_paths` 的结果。
+    指定 info 时先尝试该路径，随后按 ordered_browsers 的顺序尝试其余路径。
     """
     installed = ordered_browsers(env)
     if info is None:
