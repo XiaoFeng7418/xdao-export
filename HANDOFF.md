@@ -40,7 +40,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 3936 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 3975 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 8 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
 其中经典界面相关的 450 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py`）
@@ -97,8 +97,8 @@ xdao-export/
 ├─ tests/
 │  ├─ __init__.py          共享夹具：FakeClient、make_post、sample_thread
 │  ├─ conftest.py          测试夹具 + 两侧硬守卫：用户配置只读、白名单外跳过即失败
-│  ├─ test_bog_cache.py    B 岛分页归一化、尾页刷新、多图缓存与跨站点键隔离（7）
-│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（136）
+│  ├─ test_bog_cache.py    B 岛分页归一化、尾页刷新、多图缓存与跨站点键隔离（13）
+│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（140）
 │  ├─ test_cache_cleanup.py 经典版缓存识别、混合目录和监控记录保护（15）
 │  ├─ test_cdp.py          CDP 协议层：帧编解码、握手校验、调试接口重试、挑页面标签、命令配对与断线（111）
 │  ├─ test_client.py       客户端层：Cookie 管理、登录跳转页、userhash 解析、验证码体解包、deflate 解压、API 前缀缓存、并发节流与图片落盘（72）
@@ -111,8 +111,8 @@ xdao-export/
 │  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（8）
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
-│  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（50）
-│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（84）
+│  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（51）
+│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（85）
 │  ├─ test_desktop_tasks.py 临时登录复用、缺页与缺图、取消及导出汇总（23）
 │  ├─ test_docs_facts.py   测试统计及发布索引与实际文件一致（4）
 │  ├─ test_browser_check.py 「浏览器实际行不行」的探测（10）
@@ -131,14 +131,14 @@ xdao-export/
 │  ├─ test_pdf_diag.py     PDF 诊断：错误页不算成功、没生成 PDF 时退出码是 1（27）
 │  ├─ test_repo_info.py    仓库门面：写之前先验、写完再读回来核对（38）
 │  ├─ test_gui_probe.py    GUI 探针：看见主窗口才算起来，收尾要杀进程树（41）
-│  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（48）
+│  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（49）
 │  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆、监控停止状态、批量同名成品（219）
 │  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（90，需真 Tk）
 │  ├─ test_login_layout.py 登录窗口布局与键盘操作（16）
 │  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（57）
 │  ├─ test_offline_quotes.py X 岛离线楼层跳转、外链共存、筛选与重复合并隔离（20）
 │  ├─ test_exporters.py    HTML 行内样式与链接/TXT 外链与正文/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘/正文图片地址归一化/图片目录刷新/内嵌图片缓存/写盘中断保护/批内文件名冲突（287；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
-│  ├─ test_watcher.py      监控、抓页和保存时取消、缺页保护、成品比对与恢复、配置（123）
+│  ├─ test_watcher.py      监控、抓页和保存时取消、缺页保护、成品比对与恢复、配置（130）
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（47）
 │  ├─ test_epub.py         EPUB，含书名兜底、正文链接、图片识别与分批内嵌（50）
 │  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（9）
@@ -155,7 +155,7 @@ xdao-export/
 │  ├─ test_update_check.py 新版本检查：版本号比较、接口、缓存、代理（83）
 │  ├─ test_pdf_render.py   PDF 真机渲染 4 条（默认跳过，`XDAO_PDF_TEST=1`）
 │  ├─ test_updater.py      一键升级：下载、解压、候选版自检、计划、换目录、清理（60）
-│  ├─ test_settings.py     配置读写、成品已存在就跳过开关、合并导出开关、同时抓页数与老配置迁移、没有 tkinter 也能读配置（131）
+│  ├─ test_settings.py     配置读写、成品已存在就跳过开关、合并导出开关、同时抓页数与老配置迁移、没有 tkinter 也能读配置（150）
 │  ├─ test_settings_layout.py 设置窗口滚动与经典版启动偏好（11）
 │  ├─ test_live_notify.py  真机通知（1，默认跳过）
 │  ├─ test_theme.py        配色/字体/间距/ttk 样式、Card 拉伸（38，需真 Tk）
