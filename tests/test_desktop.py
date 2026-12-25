@@ -189,6 +189,15 @@ def test_preview_is_opaque_and_uses_text_nodes():
     assert '.innerHTML' not in doc and 'insertAdjacentHTML' not in doc
 
 
+def test_only_successful_preview_hides_the_live_status():
+    doc = launcher.document()
+    assert '<output aria-live="polite">' in doc
+    success = doc.partition('if (kind === "preview" && !state.failed && !state.cancelled) {')[2].partition('}')[0]
+    assert '$("#status").hidden = true' in success
+    assert 'revision === version' in success and 'showPreview(state.preview)' in success
+    assert 'if (state.failed) tab(true)' in doc
+
+
 def test_only_the_initial_packaged_navigation_is_accepted():
     html = launcher.document()
     guard = launcher.navigation_guard(html)

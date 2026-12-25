@@ -181,6 +181,31 @@ def test_preview_one_page_respects_scope_and_does_not_write(desktop, monkeypatch
     assert not list(desktop.directory.iterdir())
 
 
+def test_cancelled_preview_discards_late_results_and_allows_retry(desktop, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def delayed(settings, entry):
+        started.set()
+        assert release.wait(5)
+        return dict(id=entry)
+
+    monkeypatch.setattr(tasks, 'preview', delayed)
+    result(desktop, 'preview', text='1000', options={})
+    try:
+        assert started.wait(5)
+        result(desktop, 'cancel')
+    finally:
+        release.set()
+    state = join(desktop)
+    assert state['cancelled'] and not state.get('failed') and 'preview' not in state
+    assert state['message'] == '已取消' and state['events'][-1][2:] == ('warn', '已取消')
+
+    result(desktop, 'preview', text='1001', options={})
+    retry = join(desktop)
+    assert retry['preview']['id'] == '1001' and not retry.get('cancelled')
+    assert retry['message'] == '预览已就绪' and not retry['events']
+
+
 @pytest.mark.parametrize('cutoff,expected', [('1001', '1001'), ('https://www.nmbxd.com/t/1000', '1000')])
 def test_preview_applies_inclusive_cutoff_before_choosing_first_entry(desktop, monkeypatch, cutoff, expected):
     calls = []

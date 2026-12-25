@@ -179,8 +179,10 @@ async function start(kind) {
         $("#relogin").hidden = !(state.suggest_login && !state.cancelled && !state.failed);
         if (state.failed) $("output").dataset.level = "error";
         else if (state.incomplete || state.warning) $("output").dataset.level = "warn";
-        if (state.preview && !state.cancelled && revision === version) showPreview(state.preview);
-        if (kind === "preview" && !state.failed) $("#status").hidden = true;
+        if (kind === "preview" && !state.failed && !state.cancelled) {
+          if (state.preview && revision === version) showPreview(state.preview);
+          $("#status").hidden = true;
+        }
         if (state.failed) tab(true);
         break;
       }
