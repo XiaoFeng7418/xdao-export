@@ -40,10 +40,10 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4277 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 4360 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 8 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中经典界面相关的 477 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
+其中经典界面相关的 484 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
 在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。下面那张测试表的数字由 `tests/test_docs_facts.py`
 对着真实收集数把关：加删测试文件、用例数量变了，它就会红，照报红的位置改表即可。
 
@@ -98,7 +98,7 @@ xdao-export/
 │  ├─ __init__.py          共享夹具：FakeClient、make_post、sample_thread
 │  ├─ conftest.py          测试夹具 + 两侧硬守卫：用户配置只读、白名单外跳过即失败
 │  ├─ test_bog_cache.py    B 岛分页归一化、尾页刷新、多图缓存与跨站点键隔离（13）
-│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（160）
+│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（208）
 │  ├─ test_cache_cleanup.py 经典版缓存识别、混合目录和监控记录保护（15）
 │  ├─ test_cdp.py          CDP 协议层：帧编解码、握手校验、调试接口重试、挑页面标签、命令配对与断线（111）
 │  ├─ test_client.py       客户端层：Cookie 管理、登录跳转页、userhash 解析、验证码体解包、deflate 解压、API 前缀缓存、并发节流与图片落盘（72）
@@ -111,7 +111,7 @@ xdao-export/
 │  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（8）
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
-│  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（60）
+│  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（62）
 │  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（96）
 │  ├─ test_desktop_tasks.py 临时登录复用、缺页与缺图、取消及导出汇总（23）
 │  ├─ test_docs_facts.py   测试统计及发布索引与实际文件一致（4）
@@ -134,11 +134,11 @@ xdao-export/
 │  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（49）
 │  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆、监控停止状态、批量同名成品（240）
 │  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（90，需真 Tk）
-│  ├─ test_login_layout.py 登录窗口布局与键盘操作（20）
+│  ├─ test_login_layout.py 登录窗口布局与键盘操作（26）
 │  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（57）
 │  ├─ test_offline_quotes.py X 岛离线楼层跳转、外链共存、筛选与重复合并隔离（20）
 │  ├─ test_exporters.py    HTML 行内样式与链接/TXT 外链与正文/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘/正文图片地址归一化/图片目录刷新/内嵌图片缓存/写盘中断保护/批内文件名冲突（287；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
-│  ├─ test_watcher.py      监控、抓页和保存时取消、缺页保护、成品比对与恢复、配置（158）
+│  ├─ test_watcher.py      监控、抓页和保存时取消、缺页保护、成品比对与恢复、配置（184）
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（102）
 │  ├─ test_epub.py         EPUB，含书名兜底、正文链接、图片识别与分批内嵌（50）
 │  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（9）
@@ -162,7 +162,7 @@ xdao-export/
 │  ├─ test_widgets.py      自绘控件：圆角矩形、徽章、输入框、链接、进度条（61，需真 Tk）
 │  ├─ test_sites.py        站点 URL 识别与协议归一化（55）
 │  ├─ test_threadlist.py   清单文件：解析、去重、注释、认不出就报错（16）
-│  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变、单轮检查与监控收尾（246，需真 Tk）
+│  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变、单轮检查与监控收尾（247，需真 Tk）
 │  ├─ test_activity_layout.py 进度详情、日志筛选与错误定位（13）
 │  ├─ test_watch_layout.py 监控窗口布局、选择状态和规则保存（48）
 │  ├─ test_watch_dialog.py 监控规则展示、添加反馈和检查间隔（11）
@@ -270,21 +270,18 @@ xdao-export/
 
 ### 4. 缓存与断点续传（cache.py）
 
-- 状态文件 `.cache/threads/<串号>.json`：`reply_count`、`pages`、`last_page_hash`、
-  `fingerprints`（楼层 id → 内容指纹）、`last_fetch_at`。
-- 页面原始数据 `.cache/pages/<串号>/<页号>.json`。
-- 判定流程：先请求第 1 页 → 若 `reply_count` 与缓存一致且缓存页齐全，直接返回缓存
-  （`verify_cached=True` 时额外重抓最终页做指纹比对）；否则只下载缺失页。
-- **第 1 页必须写进缓存**，否则缓存永远"不完整"导致每次全量重抓（这个 bug 已修）。
-- 「新增楼层」与「被编辑楼层」的区分靠 `previous_post_ids`：
-  只有当前批次之前就见过、且指纹变化的才算被编辑。
+- `.cache/threads/<串号>.json` 记录连续页数、总回复数、末页指纹和楼层指纹。`.cache/pages/<串号>/<页号>.json` 保存各页响应，包括每轮都要更新的首页。
+- X 岛的 `page_replies` 按页记录上次成功读取时首次出现的回复编号。`indexed_reply_count` 对应读到该范围末页时的总回复数。仅刷新前几页时，首页的新计数不能替代这个值。删楼引起总数减少时作废原有分页。
+- 相邻页重叠导致单页楼层减少时，延后写入可疑页，并在原有范围内核对旧楼号。旧索引仍可从首页和指纹相符的末页恢复部分检查。`fingerprints` 保留历史记录，只用于区分新增与编辑。
+- X 岛跨页增长时，如原先所有回复都可见，合并新页后仍有缺口且旧末页较短，先补抓再更新旧末页。限页时保留之前的记录。原先可见数与总数一致，增长后才出现缺口时，`recheck_tail` 让后续请求继续核对末页，直至补齐。
+- 范围完整且总回复数未变时通常只请求首页。`verify_cached=True` 会额外核对末页，校验失败时保留可用的末页快照。
 
 ### 5. 监控（watcher.py）
 
 - `check_once` 一轮检查一个串；`watch_forever` 在后台线程里循环。
 - 每条规则将上次成功导出的记录保存在 `.cache/watch/<键>.json`，按站点、串号、页数上限、范围、格式、图片模式和饼干筛选区分。正整数页数上限在串号后加 `_pN`。旧版限页记录不能作为全串成品的覆盖依据。
 - 启用缓存且串内容未变时通常只请求首页。关闭缓存时每轮重抓所选范围，保留独立的监控记录。重新启用后先刷新分页，再恢复增量检查。
-- 监控以成功记录判断内容变化。抓取范围异常或末页回复与上次完整导出冲突时保留原文件，下次检查重试。
+- 监控以成功记录判断内容变化。未筛选的 X 岛任务还会核对可见楼层总数及末页楼号。已确认只剩主帖的记录对应零条回复，旧记录和筛选任务可能缺少这个数值。抓取范围异常时保留原文件，下次检查重试。
 
 ### 6. GUI 线程
 
