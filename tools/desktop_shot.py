@@ -63,6 +63,32 @@ def wait_for(window, expression: str) -> None:
     raise TimeoutError(f"{expression} {detail}")
 
 
+def exercise_active_options(window, out: Path) -> None:
+    read, run = window.evaluate_js, window.run_js
+    run('''populate("#export", {scope:"po", include_hashes:"Example", max_pages:100, until_thread_id:"1000",
+           skip_existing:true, merge_export:true, use_cache:false}); formatChanged();''')
+    assert read('$("#scope").hidden && !$("#editAuthors").hidden && !$("#advanced").open')
+    assert read('payload().options.scope === "po" && payload().options.include_hashes === "Example"')
+    assert read('''["最多 100 页","已设截止串号","跳过已有","合并导出","缓存已关"].every(
+        text => $("#activeOptions").textContent.includes(text))''')
+    assert read('!$("#activeOptions").textContent.includes("Example")')
+    assert read('$("#advanced").scrollWidth <= $("#advanced").clientWidth')
+    time.sleep(0.2)
+    capture(window, out / "active-options.png")
+    run('$("#editAuthors").click()')
+    assert read('$("#advanced").open && document.activeElement.name === "include_hashes"')
+    run('''for (const [name, value] of Object.entries({include_hashes:" , ", max_pages:0, until_thread_id:""})) {
+        const field = $("#export").elements[name];
+        field.value = value;
+        field.dispatchEvent(new Event("input", {bubbles:true}));
+    }
+    for (const name of ["skip_existing","merge_export","use_cache"]) $("#export").elements[name].click();''')
+    assert read('!$("#scope").hidden && $("#scope").value === "po" && $("#editAuthors").hidden')
+    assert read('!$("#activeOptions").textContent')
+    run('populate("#export", {scope:"all",include_hashes:""}); $("#advanced").open=false; $(".form-body").scrollTop=0')
+    print("PASS: restored filters, range summary, author edit and reset", flush=True)
+
+
 def inspect_window(window, out: Path) -> None:
     read, run = window.evaluate_js, window.run_js
     wait_for(window, '!document.querySelector("#theme").disabled')
@@ -77,6 +103,7 @@ def inspect_window(window, out: Path) -> None:
         assert actual[:2] == actual[2:4] and actual[4] <= actual[1] and actual[5] <= 1
         if width == 940:
             capture(window, out / "empty.png")
+            exercise_active_options(window, out)
             for name in ("watch", "settings"):
                 run(f'$("#{name}").click()')
                 assert read('$("dialog[open]").getBoundingClientRect().bottom <= innerHeight')
@@ -86,9 +113,10 @@ def inspect_window(window, out: Path) -> None:
             assert read('$("[name=max_pages]").offsetTop === $("[name=until_thread_id]").offsetTop')
             run('$("[name=merge_export]").click(); $("[value=epub]").click()')
             assert read('$("[name=merge_export]").disabled && !payload().options.merge_export && '
-                        '$("#mergeLabel").textContent.includes("逐串保存")')
+                        '$("#mergeLabel").textContent.includes("逐串保存") && !$("#activeOptions").textContent')
             run('$("[value=html]").click()')
             assert read('!$("[name=merge_export]").disabled && payload().options.merge_export')
+            assert read('$("#activeOptions").textContent.includes("合并导出")')
             run('$("[name=merge_export]").click(); $("#advanced").open = false')
             run('$("#expand").click()')
             assert read('document.body.classList.contains("focus")')

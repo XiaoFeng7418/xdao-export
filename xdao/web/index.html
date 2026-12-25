@@ -49,11 +49,15 @@
           </div>
         </fieldset>
         <div class="pair">
-          <label>导出范围<select name="scope"><option value="all">全部楼层</option><option value="po">只看 PO</option></select></label>
+          <div>
+            <label for="scope" id="scopeLabel">导出范围</label>
+            <select name="scope" id="scope"><option value="all">全部楼层</option><option value="po">只看 PO</option></select>
+            <button id="editAuthors" type="button" aria-controls="advanced" title="修改或清空作者筛选" hidden>按作者筛选<span data-icon="sliders"></span></button>
+          </div>
           <label>图片处理<select name="image_mode"><option value="embed">内嵌图片</option><option value="url">仅保留链接</option><option value="drop">丢弃图片</option><option value="folder">同名目录</option></select></label>
         </div>
         <details id="advanced">
-          <summary data-icon="sliders">高级选项<span class="spacer"></span><i data-icon="down"></i></summary>
+          <summary data-icon="sliders"><span>高级选项</span><span class="spacer" id="activeOptions"></span><i data-icon="down"></i></summary>
           <div class="stack">
             <div class="pair">
               <label>每串最多页数<input type="number" min="0" name="max_pages" value="0" placeholder="默认 {{max_pages}} 页"></label>

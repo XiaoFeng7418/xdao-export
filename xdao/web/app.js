@@ -114,6 +114,30 @@ function tab(logs) {
   $("#logTab").setAttribute("aria-pressed",String(logs));
   if (innerWidth <= 710) $("aside").scrollIntoView();
 }
+function showActiveOptions() {
+  const fields = $("#export").elements;
+  const filtered = /[^\s,]/.test(fields.include_hashes.value);
+  $("#scope").hidden = filtered;
+  $("#editAuthors").hidden = !filtered;
+  $("#scopeLabel").htmlFor = filtered ? "editAuthors" : "scope";
+  const labels = [];
+  const pages = fields.max_pages.valueAsNumber;
+  if (pages > 0) labels.push("最多 " + pages + " 页");
+  if (fields.until_thread_id.value.trim()) labels.push("已设截止串号");
+  if (fields.skip_existing.checked) labels.push("跳过已有");
+  if (!fields.use_cache.checked) labels.push("缓存已关");
+  if (fields.merge_export.checked) labels.push("合并导出");
+  $("#activeOptions").replaceChildren(...labels.map(label => {
+    const tag = document.createElement("span");
+    tag.textContent = label;
+    return tag;
+  }));
+}
+$("#editAuthors").onclick = () => {
+  $("#advanced").open = true;
+  $("[name=include_hashes]").focus();
+};
+$("#advanced").addEventListener("input", showActiveOptions, true);
 let mergePreference = false;
 function formatChanged() {
   const format = $("#export").elements.format_key.value;
@@ -127,6 +151,7 @@ function formatChanged() {
   merge.disabled = format === "epub";
   merge.checked = !merge.disabled && mergePreference;
   $("#mergeLabel").textContent = merge.disabled ? "EPUB 逐串保存" : "合并导出";
+  showActiveOptions();
 }
 $("#expand").onclick = () => focusReader(!document.body.classList.contains("focus"));
 $("#readTab").onclick = () => tab(false);
