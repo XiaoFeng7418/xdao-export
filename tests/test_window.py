@@ -3122,7 +3122,7 @@ def test_upgrade_worker_aborts_when_the_user_backs_out_at_the_last_step(app, mon
 
 
 def test_upgrade_worker_swaps_and_leaves_the_staging_for_the_helper(app, monkeypatch) -> None:
-    """更新助手需要读取新版文件，交接成功后保留暂存目录。"""
+    """更新助手启动后还要读取新版文件，因此保留暂存目录。"""
     from xdao import updater
 
     discarded: list[object] = []
