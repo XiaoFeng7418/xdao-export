@@ -1,4 +1,4 @@
-"""Time a fresh process through visible frame and rendered JS↔Python handshake on Windows."""
+"""测量 Windows 桌面版从启动到窗口可见、页面就绪的耗时。"""
 
 from __future__ import annotations
 
@@ -23,13 +23,34 @@ from xdao.desktop.launcher import PROBE_READY, WINDOW_TITLE  # noqa: E402
 
 
 def find_visible(title: str) -> int | None:
-    """A venv launcher can delegate to another PID. Match a unique, per-run caption."""
+    """虚拟环境可能转交其他进程启动，按本次探针的唯一标题定位窗口。"""
     user = ctypes.windll.user32
     user.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
     user.FindWindowW.restype = wintypes.HWND
     user.IsWindowVisible.argtypes = (wintypes.HWND,)
     hwnd = user.FindWindowW(None, title)
     return hwnd if hwnd and user.IsWindowVisible(hwnd) else None
+
+
+def _close(proc: subprocess.Popen, title: str, hwnd: int) -> None:
+    # 标题在 rendered 回调中更新。先让 WebView2 收完返回值，计时在此之前已经结束。
+    time.sleep(0.2)
+    if find_visible(title) != hwnd:
+        raise RuntimeError("就绪窗口已变化，未发送关闭请求。")
+    if not ctypes.windll.user32.PostMessageW(wintypes.HWND(hwnd), 0x0010, 0, 0):  # WM_CLOSE
+        raise RuntimeError("无法向就绪窗口发送关闭请求。")
+    try:
+        code = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if find_visible(title):
+            raise RuntimeError("已发送关闭请求，5 秒后窗口仍可见。") from None
+        # 窗口关闭后，渲染器退出与临时文件清理的重试合计可超过 13 秒。
+        try:
+            code = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("窗口已关闭，发送关闭请求 20 秒后进程仍未退出。") from None
+    if code:
+        raise RuntimeError(f"桌面进程退出码 {code}")
 
 
 def measure(command: list[str], timeout: float) -> tuple[float, float]:
@@ -55,9 +76,7 @@ def _measure(command: list[str], timeout: float, appdata: str) -> tuple[float, f
                 now = time.perf_counter() - start
                 if shown is None:
                     shown = now
-                ctypes.windll.user32.PostMessageW(wintypes.HWND(hwnd), 0x0010, 0, 0)  # WM_CLOSE
-                if proc.wait(timeout=12) != 0:
-                    raise RuntimeError(f"桌面进程退出码 {proc.returncode}")
+                _close(proc, title + PROBE_READY, hwnd)
                 return round(shown * 1000), round(now * 1000)
             time.sleep(0.01)
         raise RuntimeError(f"{timeout:g} 秒内没有完成 WebView2 握手，窗口已出现：{shown is not None}")

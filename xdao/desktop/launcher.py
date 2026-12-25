@@ -81,11 +81,16 @@ def _clear_runtime(root: Path, delays: tuple[float, ...]) -> bool:
         if delay:
             time.sleep(delay)
         try:
-            shutil.rmtree(root)
-            return True
+            # 跳过仍被占用的文件，先清理其余内容。目录存在时下一轮继续尝试。
+            shutil.rmtree(root, ignore_errors=True)
         except FileNotFoundError:
-            if not root.exists():
-                return True
+            pass
+        except OSError:
+            continue
+        try:
+            root.stat()
+        except FileNotFoundError:
+            return True
         except OSError:
             continue
     return False

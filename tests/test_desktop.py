@@ -212,7 +212,8 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, releas
     neighbor = artifacts_dir / 'other'
     neighbor.mkdir()
 
-    def remove(path):
+    def remove(path, *, ignore_errors):
+        assert ignore_errors
         calls.append(Path(path))
         if release_after is None or sum(waits) < release_after:
             raise PermissionError('busy')
@@ -253,7 +254,7 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, releas
 
 def test_runtime_cleanup_gives_up_on_persistent_lock(monkeypatch, artifacts_dir):
     waits = []
-    def busy(path):
+    def busy(path, **kwargs):
         raise PermissionError('busy')
 
     with monkeypatch.context() as patch:
@@ -261,6 +262,17 @@ def test_runtime_cleanup_gives_up_on_persistent_lock(monkeypatch, artifacts_dir)
         patch.setattr(launcher.time, 'sleep', waits.append)
         assert not launcher._clear_runtime(artifacts_dir / 'locked', (0.25, 0.5))
     assert waits == [0.25, 0.5]
+
+
+def test_runtime_cleanup_checks_root_when_a_child_disappears(monkeypatch, artifacts_dir):
+    root = artifacts_dir / 'still-present'
+    root.mkdir()
+    def vanished(path, **kwargs):
+        raise FileNotFoundError(path / 'child')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.shutil, 'rmtree', vanished)
+        assert not launcher._clear_runtime(root, (0,))
 
 
 def test_runtime_cleanup_already_removed(monkeypatch):
@@ -347,3 +359,67 @@ def test_probe_cleans_up_on_timeout(monkeypatch):
     with pytest.raises(RuntimeError, match='WebView2'):
         desktop_probe.measure(['fake'], 0)
     assert stopped == [proc]
+
+
+def test_runtime_cleanup_continues_past_a_locked_file(monkeypatch, artifacts_dir):
+    runtime = artifacts_dir / 'runtime'
+    runtime.mkdir()
+    for name in ('metrics', 'cache', 'history'):
+        (runtime / name).write_bytes(b'test')
+    original = os.unlink
+    attempts = []
+
+    def lock_first(name, *args, **kwargs):
+        attempts.append(Path(name).name)
+        if len(attempts) == 1:
+            raise PermissionError('busy')
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'unlink', lock_first)
+        assert not launcher._clear_runtime(runtime, (0,))
+    assert [p.name for p in runtime.iterdir()] == [attempts[0]]
+    assert launcher._clear_runtime(runtime, (0,))
+    assert not runtime.exists()
+
+
+@pytest.mark.parametrize(('outcome', 'message'), [
+    ('slow', ''), ('still_open', '窗口仍可见'), ('stuck', '进程仍未退出'),
+    ('send_error', '发送关闭请求'), ('changed', '窗口已变化'), ('failed', '退出码 3'),
+])
+def test_probe_distinguishes_window_close_from_cleanup(monkeypatch, outcome, message):
+    calls, waits = [], []
+
+    def visible(title):
+        assert title == 'unique ready'
+        if not waits:
+            return 43 if outcome == 'changed' else 42
+        return 42 if outcome == 'still_open' else None
+
+    def post(hwnd, msg, *args):
+        calls.append((hwnd.value, msg))
+        return outcome != 'send_error'
+
+    def wait(timeout):
+        waits.append(timeout)
+        if outcome == 'failed':
+            return 3
+        if len(waits) == 1 or outcome == 'stuck':
+            raise subprocess.TimeoutExpired('probe', timeout)
+        return 0
+
+    proc = SimpleNamespace(wait=wait)
+    user = SimpleNamespace(PostMessageW=post)
+    monkeypatch.setattr(desktop_probe.ctypes, 'windll', SimpleNamespace(user32=user), raising=False)
+    monkeypatch.setattr(desktop_probe.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(desktop_probe, 'find_visible', visible)
+    if message:
+        with pytest.raises(RuntimeError, match=message):
+            desktop_probe._close(proc, 'unique ready', 42)
+    else:
+        desktop_probe._close(proc, 'unique ready', 42)
+    assert calls == ([] if outcome == 'changed' else [(42, 0x0010)])
+    if outcome in ('slow', 'stuck'):
+        assert len(waits) == 2 and 14 < sum(waits) <= 25
+    elif outcome == 'still_open':
+        assert len(waits) == 1 and waits[0] <= 5
