@@ -76,31 +76,57 @@ def test_high_dpi_login_keeps_footer_visible_and_scrolls_to_focus(small_screen, 
     widgets = list(gui.Card._walk(dialog))
     cancel = next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "取消")
     remember = next(w for w in widgets if isinstance(w, ttk.Checkbutton))
-    footer = [dialog.paste_button, cancel]
+    footer = [remember, dialog.paste_button, cancel]
     positions = [w.winfo_rooty() for w in footer]
     for widget in footer:
         _visible(dialog, widget)
+    assert remember.winfo_rooty() + remember.winfo_height() <= min(positions[1:])
+    assert dialog.remember_var.get()
+    remember.invoke()
     assert remember.tk_focusNext() is dialog.paste_button
-    for target in (remember, dialog.browser_button):
+    dialog._result_queue.put(("form", SimpleNamespace(captcha_bytes=b"P6\n1 1\n255\nabc")))
+    dialog._poll_form()
+    dialog.update()
+    assert dialog.login_button.tk_focusNext() is remember
+    for target in (dialog.login_button, dialog.browser_button):
         target.event_generate("<FocusIn>")
         dialog.update()
         _visible(dialog, target)
         assert target.winfo_rooty() + target.winfo_height() <= min(positions)
         assert positions == [w.winfo_rooty() for w in footer]
+        assert not dialog.remember_var.get()
 
 
-def test_high_dpi_paste_actions_stay_reachable_after_shrinking(small_screen):
+@pytest.mark.parametrize("dpi", [1.5, 2.0])
+def test_high_dpi_paste_actions_stay_reachable_after_shrinking(small_screen, dpi):
+    small_screen.tk.call("tk", "scaling", dpi * 96 / 72)
+    theme.set_dpi_scale(dpi)
+    gui.apply_theme(small_screen, theme.PALETTE)
+    gui.refresh_fonts(small_screen)
     dialog = gui.PasteCookieDialog(small_screen)
     dialog.geometry("+3000+3000")
     dialog.update()
-    dialog.geometry("560x430")
+    why = next(w for w in gui.Card._walk(dialog) if isinstance(w, tk.Label) and "登录凭据" in w.cget("text"))
+    scroll = next(w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Scrollbar))
+    line_height = int(dialog.tk.call("font", "metrics", why.cget("font"), "-linespace"))
+    for height in (490, 430):
+        dialog.geometry(f"560x{height}")
+        dialog.update()
+        assert scroll.winfo_height() >= 2 * line_height
+        _visible(dialog, dialog.text)
+    assert why.cget("text").index("请勿分享") < why.cget("text").index("资料目录")
+    why.event_generate("<MouseWheel>", delta=-120)
     dialog.update()
-    _visible(dialog, dialog.text)
+    assert scroll.get()[0] > 0
     buttons = [w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Button)]
     for button in buttons:
         _visible(dialog, button)
     assert dialog.text.tk_focusNext() in buttons
     assert dialog.text.tk_focusPrev() in buttons
+    dialog.geometry("980x640")
+    dialog.update()
+    heading = next(w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Label) and "粘贴" in w.cget("text"))
+    _visible(dialog, heading)
 
 
 def test_narrow_login_wraps_browser_and_temporary_login_notices(small_screen, monkeypatch, tmp_path):
@@ -114,9 +140,15 @@ def test_narrow_login_wraps_browser_and_temporary_login_notices(small_screen, mo
     dialog.geometry("+3000+3000")
     dialog.update()
     assert dialog.winfo_width() <= 984
+    assert dialog.winfo_height() <= 640
+    remember = next(w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Checkbutton))
+    _visible(dialog, remember)
+    assert remember.instate(["disabled"]) and not dialog.remember_var.get()
     for widget in gui.Card._walk(dialog):
         if isinstance(widget, ttk.Label):
             assert widget.winfo_width() >= widget.winfo_reqwidth(), widget.cget("text")
+            if "读取失败" in widget.cget("text"):
+                _visible(dialog, widget)
 
 
 def test_login_renders_account_fields_and_distinct_actions(large_root, tmp_path):

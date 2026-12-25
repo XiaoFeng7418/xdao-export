@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
 
 PASTE_WHY = (
+    "饼干是登录凭据，请勿分享或截图。\n"
     "浏览器登录使用独立的资料目录，不会读取日常浏览器中的密码、插件或登录状态。"
-    "饼干是登录凭据，请勿分享或截图。"
 )
 PASTE_STEPS = (
     "① 在已登录 X 岛的网页按 F12 打开开发者工具。\n"
@@ -50,9 +50,8 @@ class PasteCookieDialog(tk.Toplevel):
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
 
-        ttk.Label(outer, text="粘贴登录饼干", style="Section.TLabel").pack(
-            anchor="w", pady=(0, theme.gap(2))
-        )
+        heading = ttk.Label(outer, text="粘贴登录饼干", style="Section.TLabel")
+        heading.pack(anchor="w", pady=(0, theme.gap(2)))
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
 
@@ -74,6 +73,9 @@ class PasteCookieDialog(tk.Toplevel):
         why = tk.Label(
             instructions,
             text=PASTE_WHY,
+            borderwidth=0,
+            padx=0,
+            pady=0,
             bg=gui._PAL.surface,
             fg=gui._PAL.muted,
             font=gui.SMALL_FONT,
@@ -82,11 +84,13 @@ class PasteCookieDialog(tk.Toplevel):
             wraplength=theme.gap(120),
         )
         why.pack(fill="x")
-        gui.wrap_to_width(why, minimum=240)
 
         steps = tk.Label(
             instructions,
             text=PASTE_STEPS,
+            borderwidth=0,
+            padx=0,
+            pady=0,
             bg=gui._PAL.surface,
             fg=gui._PAL.text,
             font=gui.SMALL_FONT,
@@ -95,12 +99,11 @@ class PasteCookieDialog(tk.Toplevel):
             wraplength=theme.gap(120),
         )
         steps.pack(fill="x", pady=(theme.gap(2), 0))
-        gui.wrap_to_width(steps, minimum=240)
 
         self.text = tk.Text(
             card.body,
             width=1,
-            height=3,
+            height=1,
             relief="flat",
             borderwidth=0,
             highlightthickness=1,
@@ -118,13 +121,30 @@ class PasteCookieDialog(tk.Toplevel):
         )
         self.text.pack(fill="both", expand=True, pady=(theme.gap(2), 0))
 
+        line_height = int(self.tk.call("font", "metrics", gui.SMALL_FONT, "-linespace"))
+
         def fit_instructions(_event: tk.Event) -> None:
             width = viewport.winfo_width()
             if width <= 1:
                 return
             viewport.itemconfigure(window, width=width)
+            why.configure(wraplength=width)
+            steps.configure(wraplength=width)
             content = instructions.winfo_reqheight()
             available = card.body.winfo_height() - 2 * theme.gap(3) - self.text.winfo_reqheight() - theme.gap(2)
+            # 窗口标题栏已说明用途，空间不足两行时先收起重复标题。
+            if heading.winfo_manager():
+                if available < 2 * line_height:
+                    heading.pack_forget()
+            elif available >= 2 * line_height + heading.winfo_reqheight() + theme.gap(2):
+                heading.pack(before=card, anchor="w", pady=(0, theme.gap(2)))
+            # 把不够显示一整行的空间留给输入框。
+            if available < content:
+                intro_height = why.winfo_reqheight()
+                if available < intro_height:
+                    available -= available % line_height
+                else:
+                    available = max(intro_height, available - (available - content) % line_height)
             viewport.configure(height=max(1, min(content, available)), scrollregion=(0, 0, width, content))
             if content > available:
                 if not scrollbar.winfo_manager():
@@ -315,23 +335,30 @@ class LoginDialog(tk.Toplevel):
         )
         self.login_button.pack(side="right")
 
+        # 所有登录方式共用保存选项，表单滚动时也要让用户看见它。
+        footer = ttk.Frame(frame)
+        footer.pack(side="bottom", fill="x")
         can_remember = not self.settings.load_failed
         self.remember_var = tk.BooleanVar(master=self, value=can_remember)
-        remember_row = ttk.Frame(outer)
+        remember_row = ttk.Frame(footer)
         remember_row.pack(fill="x", pady=(theme.gap(2), 0))
-        ttk.Checkbutton(
+        remember = ttk.Checkbutton(
             remember_row,
             text="记住登录状态（在本机保存饼干）" if can_remember else "记住登录状态",
             variable=self.remember_var,
             state="normal" if can_remember else "disabled",
-        ).pack(side="left")
+        )
+        remember.pack(side="left")
         if not can_remember:
-            notice = ttk.Label(remember_row, text="配置文件读取失败，登录仅本次有效。")
+            notice = ttk.Label(
+                remember_row, text="配置文件读取失败，登录仅本次有效。",
+                wraplength=max(200, max_width - remember.winfo_reqwidth() - theme.gap(3)),
+            )
             notice.pack(side="left", fill="x", expand=True, padx=(theme.gap(2), 0))
             gui.wrap_to_width(notice)
 
-        buttons = ttk.Frame(frame)
-        buttons.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
+        buttons = ttk.Frame(footer)
+        buttons.pack(fill="x", pady=(theme.gap(2), 0))
         holder.pack(fill="both", expand=True)
         self.paste_button = ttk.Button(
             buttons,
@@ -345,11 +372,11 @@ class LoginDialog(tk.Toplevel):
         )
 
         # 标题栏和任务栏预留 80 像素。验证码改变表单高度时也要重新判断是否需要滚动。
-        max_height = self.winfo_screenheight() - 80 - 2 * theme.gap(3) - theme.gap(2)
+        max_height = self.winfo_screenheight() - 80 - 2 * theme.gap(3)
 
         def fit_form(_event: tk.Event) -> None:
             height = outer.winfo_reqheight()
-            available = max(1, max_height - buttons.winfo_reqheight())
+            available = max(1, max_height - footer.winfo_reqheight())
             if height > available:
                 if not scrollbar.winfo_manager():
                     scrollbar.pack(side="right", fill="y", before=viewport)
@@ -361,6 +388,7 @@ class LoginDialog(tk.Toplevel):
             viewport.configure(width=width, height=min(height, available), scrollregion=(0, 0, width, height))
 
         outer.bind("<Configure>", fit_form)
+        footer.bind("<Configure>", fit_form)
         bind_scroll_area(viewport)
         self.browser_button.focus_set()
         self.bind("<Escape>", lambda _event: self.destroy())
