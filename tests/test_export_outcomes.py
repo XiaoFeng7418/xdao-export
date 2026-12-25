@@ -168,11 +168,13 @@ def test_classic_preserves_skip_counts_with_other_outcomes(partial_export, artif
 
 @pytest.mark.parametrize("merge", [False, True])
 @pytest.mark.parametrize("accept", [False, True])
+@pytest.mark.parametrize("skip", [False, True])
 def test_classic_offers_login_once_after_writing_a_partial_file(
-    partial_export, artifacts_dir, merge, accept
+    partial_export, artifacts_dir, merge, accept, skip
 ):
     app, result = partial_export
     app.settings.merge_export = merge
+    app.settings.skip_existing = skip
     gui.messagebox.askyesno.return_value = accept
 
     def check_idle():
@@ -191,7 +193,8 @@ def test_classic_offers_login_once_after_writing_a_partial_file(
     gui.messagebox.askyesno.assert_called_once()
     (_, message), options = gui.messagebox.askyesno.call_args
     assert result.retry_note in message and str(artifacts_dir) in message
-    assert "登录" in message and "开始导出" in message and "跳过已有的非空文件" in message
+    assert "登录" in message and "开始导出" in message
+    assert ("跳过已有的非空文件" in message) == skip
     assert options["default"] == gui.messagebox.NO and options["parent"] is app.root
     gui.messagebox.showwarning.assert_not_called()
     gui.messagebox.showinfo.assert_not_called()
@@ -275,8 +278,10 @@ def test_classic_only_treats_the_requested_page_range_as_complete(
         assert list(artifacts_dir.glob("导出报告-*.txt"))
 
 
-def test_classic_page_limit_keeps_the_missing_images_report(partial_export, artifacts_dir, monkeypatch):
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_page_limit_keeps_the_missing_images_report(partial_export, artifacts_dir, monkeypatch, skip):
     app, result = partial_export
+    app.settings.skip_existing = skip
     app.max_pages_limit = lambda: 100
     result.failed_pages = []
     exporter = Mock(last_skipped=False, missing_images=["missing.jpg"])
@@ -290,7 +295,8 @@ def test_classic_page_limit_keeps_the_missing_images_report(partial_export, arti
     gui.messagebox.showinfo.assert_not_called()
     gui.messagebox.showwarning.assert_called_once()
     title, body = gui.messagebox.showwarning.call_args.args
-    assert "缺图" in title and "缺页" not in body and "跳过已有的非空文件" in body
+    assert "缺图" in title and "缺页" not in body
+    assert ("跳过已有的非空文件" in body) == skip
     report, = artifacts_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
     assert "missing.jpg" in text and "缺页：" not in text
@@ -298,6 +304,26 @@ def test_classic_page_limit_keeps_the_missing_images_report(partial_export, arti
     assert app._activity_state[2:5] == ("warn", 0, 1)
     for value in [body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)]:
         assert "缺图 1 张" in value and "成功 1 / 1" not in value
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_retry_hint_uses_current_settings(partial_export, merge, skip):
+    app, partial = partial_export
+    app.settings.merge_export = merge
+    app.settings.skip_existing = not skip
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = [partial, OSError("抓取失败")]
+    gui.App.start(app, ["7001001", "7001002"])
+    app.settings.skip_existing = skip
+    gui.App._poll_export(app)
+
+    gui.messagebox.showwarning.assert_called_once()
+    _, body = gui.messagebox.showwarning.call_args.args
+    assert ("跳过已有的非空文件" in body) == skip
+    if skip:
+        assert "关闭「跳过已有的非空文件」" in body
+    assert ("重新导出原来的全部串" if merge else "重新导出对应的串") in body
+    assert "「重试失败项」仅重新导出失败的串" in body
 
 
 @pytest.mark.parametrize("merged", [False, True])

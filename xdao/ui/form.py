@@ -268,7 +268,7 @@ class ExportForm:
         gui.wrap_to_width(self.cache_label, minimum=80)
 
         def fit_input(_event: tk.Event) -> None:
-            # 卡片和内嵌画布依次更新尺寸，避免拿新输入框与旧表单的高度相减。
+            # 等输入框和表单的尺寸同步后再计算可用高度。
             if urls_field.winfo_height() != urls_field.winfo_reqheight():
                 return
             # 按收起筛选时的其余控件高度计算，展开仅增加滚动范围，不推移开关。
@@ -329,7 +329,7 @@ class ExportForm:
             height=theme.SETTINGS_VIEWPORT_HEIGHT,
         )
         scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
-        # 留出滚动条位置，避免显示滚动条时字段换行、输入框变矮又触发滚动条消失。
+        # 预留滚动条宽度，避免换行引起布局反复变化。
         holder.rowconfigure(0, weight=1)
         holder.columnconfigure(0, weight=1)
         holder.columnconfigure(1, minsize=scroll.winfo_reqwidth() + theme.gap(1))

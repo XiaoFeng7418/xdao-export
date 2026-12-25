@@ -147,7 +147,7 @@ class FileActions:
             if changed and entry is not None and entry.focus_get() is entry:
                 # 旧统计返回时若仍在输入路径，等回车或离焦后再扫完整的目录。
                 self._cache_info_location = None
-                self.cache_info_var.set("按回车或移出输入框以更新缓存统计。")
+                self.cache_info_var.set("按回车或点击输入框外的区域，刷新缓存统计。")
             elif self._cache_scan_again or changed:
                 self.refresh_cache_info()
             else:
@@ -178,9 +178,10 @@ class FileActions:
             return
         if not messagebox.askyesno(
             "清空缓存",
-            f"将清理以下目录中可识别的串信息、分页和这些页面引用的图片：\n{cache_dir}\n\n"
-            "保留导出文件、监控记录和其他文件。无法确认来源的缓存也会保留。\n"
-            "下次导出或监控检查时可能需要重新下载。确定继续吗？",
+            f"确定清理这个目录中的缓存吗？\n{cache_dir}\n\n"
+            "删除可识别的串信息、分页和这些页面引用的缓存图片。\n"
+            "保留导出文件、监控记录、来源不明的缓存和其他文件。\n"
+            "下次导出或监控检查时可能需要重新下载。",
         ) or getattr(self, "_closing", False) or self._refuse_when_busy("清空缓存"):
             return
 

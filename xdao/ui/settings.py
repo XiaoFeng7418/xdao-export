@@ -72,7 +72,7 @@ def _pdf_page_ranges_text(raw: str, fallback: str) -> str:
 
 
 def _max_pages_text(raw: str) -> int:
-    """返回正整数页数上限，其余输入按未设置处理。抓取仍受安全上限约束。"""
+    """保留正整数上限。其余输入返回 0，使用抓取器的默认安全上限。"""
     text = str(raw or "").strip()
     if not text:
         return 0
@@ -265,7 +265,7 @@ class SettingsDialog(tk.Toplevel):
         )
         self.browser_var = tk.StringVar(master=self, value=settings.pdf_browser)
         self._line(page, "PDF 浏览器", self.browser_var, self._choose_browser)
-        self._hint(page, "用于导出 PDF 和浏览器登录。留空时优先使用默认浏览器，其次尝试 Chrome 或 Edge。")
+        self._hint(page, "用于导出 PDF 和浏览器登录。留空时自动查找可用的浏览器。")
         font_row = ttk.Frame(page, style="Card.TFrame")
         font_row.pack(fill="x", pady=(theme.gap(2), 0))
         ttk.Label(font_row, text="正文字号", width=-11, style="CardHeading.TLabel").pack(side="left")

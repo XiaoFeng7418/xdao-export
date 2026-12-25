@@ -147,7 +147,7 @@ class ExportController:
         resolved = self.prepare_export_dir()
         if resolved is None:
             return
-        # 0 表示不限制每串页数，抓取器的安全上限仍然有效。
+        # 填 0 时使用抓取器默认的安全上限。
         max_pages = self.max_pages_limit()
         # 结束通知需要本次实际使用的目录。
         self._output_dir = resolved
@@ -540,9 +540,10 @@ class ExportController:
                 details = (f"未收录：{preview}\n" + details).rstrip()
             if images:
                 details += f"\n{images.report_hint}"
-            retry = "补抓时，请关闭「跳过已有的非空文件」，重新导出对应的串。"
+            skip_hint = "先在「设置 → 导出」中关闭「跳过已有的非空文件」，" if self.settings.skip_existing else ""
+            retry = f"请{skip_hint}重新导出对应的串。"
             if omitted:
-                retry = "如需完整合并文件，请关闭「跳过已有的非空文件」，重新导出原来的全部串。"
+                retry = f"如需完整合并文件，请{skip_hint}重新导出原来的全部串。"
             if failed:
                 retry += "\n「重试失败项」仅重新导出失败的串。"
             if getattr(self, "_closing", False):
@@ -551,7 +552,7 @@ class ExportController:
                 if messagebox.askyesno(
                     title,
                     f"{summary}。\n\n{details}\n\n部分内容已保存到：\n{output_dir}\n\n"
-                    "登录后，请关闭「跳过已有的非空文件」，再点「开始导出」。\n现在打开 X 岛登录窗口吗？",
+                    f"登录后，请{skip_hint}点击「开始导出」。\n现在打开 X 岛登录窗口吗？",
                     parent=self.root, icon=messagebox.WARNING, default=messagebox.NO,
                 ):
                     self.open_login()
