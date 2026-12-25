@@ -123,7 +123,7 @@ function showActiveOptions() {
   const labels = [];
   const pages = fields.max_pages.valueAsNumber;
   if (pages > 0) labels.push("最多 " + pages + " 页");
-  if (fields.until_thread_id.value.trim()) labels.push("已设截止串号");
+  if (/[^0０]/.test(fields.until_thread_id.value.trim())) labels.push("已设截止串号");
   if (fields.skip_existing.checked) labels.push("跳过已有");
   if (!fields.use_cache.checked) labels.push("缓存已关");
   if (fields.merge_export.checked) labels.push("合并导出");

@@ -6,7 +6,7 @@ import math
 from dataclasses import replace
 
 from .. import pdf_opts
-from ..cache import PAGE_WORKERS_MAX, parse_thread_id
+from ..cache import PAGE_WORKERS_MAX, until_thread_text
 from ..exporters import EXPORTERS
 from ..settings import EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings
 from ..threadlist import ThreadListError, parse_thread_list
@@ -93,8 +93,7 @@ def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppS
         clean[key] = value
     settings = replace(current, **clean)
     if fields == EXPORT:
-        if settings.until_thread_id and not parse_thread_id(settings.until_thread_id):
-            raise ValueError('截止串号无效。')
+        settings.until_thread_id = until_thread_text(settings.until_thread_id)
         if settings.image_mode == 'folder' and settings.format_key not in ('html', 'markdown'):
             raise ValueError('只有 HTML 和 Markdown 支持将图片保存到同名目录。')
     if fields == PREFERENCES:

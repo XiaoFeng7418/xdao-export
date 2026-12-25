@@ -1232,6 +1232,17 @@ def test_help_says_the_cutoff_thread_is_included(capsys):
     assert "含上限" in out
 
 
+@pytest.mark.parametrize("raw", ["7001.5", "7001页", "https://bog.ac/t/7001.5", "-1"])
+def test_invalid_cutoff_stops_before_export(out_dir, monkeypatch, capsys, raw):
+    exporters_module, cache_module = patch_offline(monkeypatch)
+    fetcher_class, calls = make_recording_fetcher()
+    monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
+    monkeypatch.setattr(exporters_module, "create_exporter", make_writing_exporter())
+    assert main(["7001", "7002", "--until", raw, "-o", str(out_dir)]) == 2
+    assert "--until" in capsys.readouterr().err
+    assert not calls and not list(out_dir.iterdir())
+
+
 def test_until_keeps_the_cutoff_thread_and_skips_the_rest(out_dir, monkeypatch, capsys):
     """保留等于截止值的串号，跳过更大的串号。"""
     exporters_module, cache_module = patch_offline(monkeypatch)

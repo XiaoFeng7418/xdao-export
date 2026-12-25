@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .. import cancel, pdf_opts, watch_list
 from ..appinfo import VERSION
+from ..cache import filter_until_thread_id, parse_thread_id
 from ..settings import AppSettings
 from ..threadlist import ThreadListError, read_thread_list
 from ..watcher import WatchTarget, target_key
@@ -137,14 +138,20 @@ class Service:
             del records[index]
         elif action == 'add':
             prefs = options.validated(self.settings, data.get('options'), options.EXPORT)
+            entries = options.parse_entries(data.get('text'))
+            entries, skipped = filter_until_thread_id(entries, parse_thread_id(prefs.until_thread_id))
+            if not entries:
+                raise ValueError('截止范围内没有可添加的串。请调大或清空「截止串号」后重试。')
             keys = {target_key(t) for t in self._targets()}
-            for value in options.parse_entries(data.get('text')):
+            for value in entries:
                 target = WatchTarget(value, prefs.scope, prefs.format_key, prefs.parse_hashes(),
                                      prefs.image_mode, prefs.max_pages)
                 if target_key(target) not in keys:
                     records.append(target.to_dict())
                     keys.add(target_key(target))
             note = f'新增 {len(records) - len(self.settings.watch_targets)} 条监控'
+            if skipped:
+                note += f'，按截止串号跳过 {len(skipped)} 个串。'
         else:
             path = self.choose(action)
             if not path:

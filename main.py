@@ -584,10 +584,10 @@ def _effective_max_pages(args: argparse.Namespace, settings) -> int:
 
 def _effective_until(args: argparse.Namespace, settings) -> int | None:
     """按界面使用的规则解析截止串号，命令行参数优先。"""
-    from xdao.cache import parse_thread_id
+    from xdao.cache import parse_thread_id, until_thread_text
 
     raw = args.until if args.until is not None else getattr(settings, "until_thread_id", "")
-    return parse_thread_id(raw)
+    return parse_thread_id(until_thread_text(raw))
 
 
 def _collect_hashes(raw: str | None) -> list[str]:
@@ -693,7 +693,11 @@ def run_cli(args: argparse.Namespace) -> int:
         print("可用选项见 --help。", file=sys.stderr)
         return 2
     max_pages = _effective_max_pages(args, settings)
-    until_thread_id = _effective_until(args, settings)
+    try:
+        until_thread_id = _effective_until(args, settings)
+    except ValueError as exc:
+        print(f"--until 参数有误。{exc}", file=sys.stderr)
+        return 2
     font_size = _effective_font_size(args, settings)
     page_workers = _effective_page_workers(args, settings)
     merge_export = bool(getattr(args, "merge", False))

@@ -14,6 +14,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .cancel import ExportCancelled, check as check_cancel
 from .client import Post, XdaoClient, XdaoError, reply_count
@@ -349,6 +350,28 @@ def parse_thread_id(value: str | int | None) -> int | None:
     return None
 
 
+def until_thread_text(raw: str | int | None) -> str:
+    """校验完整的截止串号或串网址，空值和零表示不限制串号。"""
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    try:
+        if text.isdecimal():
+            return text if int(text) else ""
+        url = urlsplit(text)
+        if url.scheme in ("http", "https") and url.hostname and not any(c.isspace() for c in text):
+            ref = resolve_thread_ref(text)
+            match = _THREAD_ID_RE.search(url.path)
+            if ref and ref.site == "bog" and not match:
+                # B 岛也接受一、两位的串号，parse_thread_id 只能从网址提取至少三位的数字。
+                return str(ref.thread_id)
+            if ref and match and re.fullmatch(r"(?:/(?:page/)?\d+)?(?:\.html)?/?", url.path[match.end():]):
+                return text
+    except ValueError:  # 网址格式错误或数字过长。
+        pass
+    raise ValueError("「截止串号」请填写串号或串网址，取消限制时留空或填 0。")
+
+
 def filter_until_thread_id(
     threads: list[str],
     until_thread_id: int | None,
@@ -362,7 +385,9 @@ def filter_until_thread_id(
     kept: list[str] = []
     skipped: list[str] = []
     for item in threads:
-        thread_id = parse_thread_id(item)
+        # 站点解析器还支持 B 岛的一、两位串号。其他输入保留旧版解析规则。
+        ref = resolve_thread_ref(item)
+        thread_id = ref.thread_id if ref else parse_thread_id(item)
         if thread_id is not None and thread_id > until_thread_id:
             skipped.append(item)
         else:

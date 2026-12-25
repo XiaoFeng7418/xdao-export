@@ -1531,6 +1531,12 @@ def test_zero_max_pages_means_no_limit(artifacts_dir):
 # ---------- 串号截止 ----------
 
 
+def test_until_thread_id_covers_short_bog_urls():
+    values = ["https://bog.ac/t/23/1", "10", "https://bog.ac/t/9"]
+    kept, skipped = filter_until_thread_id(values, 10)
+    assert kept == values[1:] and skipped == values[:1]
+
+
 def test_until_thread_id_keeps_the_cutoff_thread_itself():
     """截止是"含它"：等于截止值的那个串必须留下，它后面的才跳过。"""
     threads = [

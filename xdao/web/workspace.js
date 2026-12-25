@@ -218,7 +218,13 @@ async function connect() {
       invalidate();
     }
   });
-  bind("add",() => editList("add",payload()));
+  bind("add",() => {
+    // 输入尚未完成时，数字框可能返回空串，不能当作默认页数。
+    if (!$("#export").elements.max_pages.validity.valid) {
+      throw Error("请在主窗口「高级选项」中填写有效的每串最多页数，留空或填 0 使用默认上限。");
+    }
+    return editList("add",payload());
+  });
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
   bind("cancel",async () => {
