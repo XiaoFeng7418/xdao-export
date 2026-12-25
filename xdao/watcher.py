@@ -31,6 +31,15 @@ def _target_max_pages(value) -> int:
     return parse_max_pages(value) or 0
 
 
+def saved_image_mode(mode: str, format_key: str) -> str:
+    """未注明格式的旧配置中，只有 dir 表示使用图片目录。"""
+    if mode == "dir":
+        mode, format_key = "folder", format_key or "html"
+    if mode == "folder" and format_key in ("html", "markdown"):
+        return mode
+    return mode if mode in ("url", "drop") else "embed"
+
+
 @dataclass
 class WatchTarget:
     """一个被监控的串。"""
@@ -98,17 +107,14 @@ class WatchTarget:
 
     @classmethod
     def from_dict(cls, data: dict) -> "WatchTarget":
-        image_mode = str(data.get("image_mode") or "embed")
-        # 旧版未注明格式的目录图片仍按内嵌处理。
-        if image_mode == "folder" and data.get("format_key") not in ("html", "markdown"):
-            image_mode = "embed"
+        image_mode = saved_image_mode(str(data.get("image_mode") or ""), str(data.get("format_key") or ""))
         raw_hashes = data.get("hashes", data.get("include_hashes"))
         return cls(
             url_or_id=str(data.get("url_or_id") or ""),
             scope=str(data.get("scope") or "all"),
             format_key=str(data.get("format_key") or "html"),
             include_hashes=[str(h) for h in (raw_hashes or [])],
-            image_mode=image_mode if image_mode in ("embed", "url", "drop", "dir", "folder") else "embed",
+            image_mode=image_mode,
             max_pages=_target_max_pages(data.get("max_pages")),
             site=str(data.get("site") or "auto"),
         )

@@ -14,7 +14,7 @@ from pathlib import Path
 from .exporters import EXPORTERS
 from .settings import parse_max_pages, write_atomic_text
 from .sites import get_site_adapter, resolve_thread_ref
-from .watcher import WatchTarget, target_key
+from .watcher import WatchTarget, saved_image_mode, target_key
 
 # 未声明 schema 的旧列表仍可导入。
 SCHEMA_VERSION = 1
@@ -141,8 +141,7 @@ def target_from_entry(entry: dict) -> WatchTarget:
             f"图片处理方式无效：{image_mode}（只能是 {'、'.join(_IMAGE_MODES)}）"
         )
     # 去重和重启后都按实际生效的图片模式识别同一条规则。
-    if image_mode == "folder" and format_key not in ("html", "markdown"):
-        image_mode = "embed"
+    image_mode = saved_image_mode(image_mode, format_key)
 
     hashes = _clean_hashes(entry.get("hashes", entry.get("include_hashes")))
     if hashes is None:
@@ -172,14 +171,9 @@ def saved_target(entry: object) -> WatchTarget:
         raise WatchListError("已保存的监控规则应为 JSON 对象。")
 
     try:
-        mode = _normalize_text(entry.get("image_mode")).lower()
-        if mode == "dir":
-            mode = "folder"
-        elif mode == "folder" and not _normalize_text(entry.get("format_key")):
-            # 未注明格式的旧配置中，只有 dir 表示使用图片目录。
-            mode = "embed"
-        elif mode not in _IMAGE_MODES:
-            mode = "embed"
+        mode = saved_image_mode(
+            _normalize_text(entry.get("image_mode")).lower(), _normalize_text(entry.get("format_key")).lower(),
+        )
         return target_from_entry({
             **entry,
             "image_mode": mode,

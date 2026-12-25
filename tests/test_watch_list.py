@@ -479,6 +479,7 @@ def test_saved_dir_alias_keeps_the_same_rule_after_save(format_key, expected):
     entry = {"url_or_id": "7001234", "format_key": format_key, "image_mode": "dir"}
     rule = watch_list.saved_target(entry)
     assert rule.image_mode == expected
+    assert WatchTarget.from_dict(entry) == rule
     assert watch_list.saved_target(rule.to_dict()) == rule
     assert entry["image_mode"] == "dir"
 
