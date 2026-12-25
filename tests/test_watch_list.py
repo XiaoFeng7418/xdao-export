@@ -456,6 +456,33 @@ def test_watch_entry_accepts_the_folder_image_mode() -> None:
     assert got.image_mode == "folder"
 
 
+@pytest.mark.parametrize("format_key", ["txt", "pdf", "epub"])
+def test_import_uses_the_effective_image_mode_before_deduplication(list_file, format_key):
+    entry = {"url_or_id": "7001234", "hashes": ["SAMPLE1", "DEMO2"], "format_key": format_key}
+    write_payload(list_file, {"targets": [{**entry, "image_mode": "folder"}, entry]})
+    original = list_file.read_bytes()
+
+    result = watch_list.import_targets([], list_file)
+    assert [t.image_mode for t in result.added] == ["embed"]
+    assert len(result.skipped) == 1
+    restored = watch_list.saved_target(result.added[0].to_dict())
+    assert target_key(restored) == target_key(result.added[0])
+    repeated = watch_list.import_targets([restored], list_file)
+    assert repeated.added == [] and repeated.duplicates == [restored]
+    assert list_file.read_bytes() == original
+
+
+@pytest.mark.parametrize("format_key, expected", [
+    ("html", "folder"), ("markdown", "folder"), ("txt", "embed"), ("pdf", "embed"), ("epub", "embed"),
+])
+def test_saved_dir_alias_keeps_the_same_rule_after_save(format_key, expected):
+    entry = {"url_or_id": "7001234", "format_key": format_key, "image_mode": "dir"}
+    rule = watch_list.saved_target(entry)
+    assert rule.image_mode == expected
+    assert watch_list.saved_target(rule.to_dict()) == rule
+    assert entry["image_mode"] == "dir"
+
+
 def test_saved_targets_keep_positions_duplicates_and_original_records():
     legacy = {"thread_id": "12", "site": " BOG ", "include_hashes": " AA，BB, ", "extra": 5}
     records = [None, legacy, {"url_or_id": "7001", "hashes": 123}, {"url_or_id": 12}, legacy]

@@ -140,6 +140,9 @@ def target_from_entry(entry: dict) -> WatchTarget:
         raise WatchListError(
             f"图片处理方式无效：{image_mode}（只能是 {'、'.join(_IMAGE_MODES)}）"
         )
+    # 去重和重启后都按实际生效的图片模式识别同一条规则。
+    if image_mode == "folder" and format_key not in ("html", "markdown"):
+        image_mode = "embed"
 
     hashes = _clean_hashes(entry.get("hashes", entry.get("include_hashes")))
     if hashes is None:
@@ -172,7 +175,8 @@ def saved_target(entry: object) -> WatchTarget:
         mode = _normalize_text(entry.get("image_mode")).lower()
         if mode == "dir":
             mode = "folder"
-        elif mode == "folder" and _normalize_text(entry.get("format_key")).lower() not in ("html", "markdown"):
+        elif mode == "folder" and not _normalize_text(entry.get("format_key")):
+            # 未注明格式的旧配置中，只有 dir 表示使用图片目录。
             mode = "embed"
         elif mode not in _IMAGE_MODES:
             mode = "embed"
