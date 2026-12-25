@@ -428,12 +428,7 @@ def _same_file_bytes(path: Path, data: bytes) -> bool:
 
 
 class ImageFolderWriter:
-    """把图片写进成品旁边的同名目录（「存到同名目录」模式）。
-
-    HTML 与 Markdown 共用这一份：文件名规则、重名处理、相对路径转义都相同，
-    分成两份实现迟早走样。写盘失败不抛异常（导出不能因为一张图中断），
-    只记进 :attr:`missing`，调用方收尾时汇总一句。
-    """
+    """为 HTML 和 Markdown 写入同名图片目录，失败时保留外链并记录地址。"""
 
     #: 日志里逐张列出失败图片的上限，超过就只报总数。
     MAX_MISSING_LOGS = 10
@@ -451,6 +446,8 @@ class ImageFolderWriter:
         self._paths: dict[str, str] = {}
         #: 没写成功的图片地址（下载失败或写盘失败），按出现顺序。
         self.missing: list[str] = []
+        # 保留本次引用的文件名和大小，供监控核对配图是否齐全。
+        self.saved_files: dict[str, int] = {}
 
     def prepare(self, path: Path) -> None:
         """按成品路径定下图片目录：``成品.md`` → ``成品.files/``。"""
@@ -463,6 +460,7 @@ class ImageFolderWriter:
         self._data.clear()
         self._paths.clear()
         self.missing.clear()
+        self.saved_files.clear()
         try:
             for item in folder.iterdir():
                 self._names.add(item.name.casefold())
@@ -475,7 +473,7 @@ class ImageFolderWriter:
         except FileNotFoundError:
             pass
         except OSError:
-            # exclusive create in write() remains the final guard if listing fails.
+            # 目录读取失败时仍以独占创建防止覆盖。
             pass
 
     def finish(self) -> None:
@@ -496,12 +494,7 @@ class ImageFolderWriter:
         check_cancel=None,
         workers: int = 6,
     ) -> None:
-        """按有界批次并发下载并落盘，带进度与取消检查。
-
-        HTML 与 EPUB 早就这么下了；Markdown 的「存到同名目录」原先在渲染正文时
-        一张一张串行下，图多的串看起来像卡住，中途点取消也要等当前那张下完。
-        每批下载完成后按正文顺序落盘并释放字节，限制峰值内存且保持文件名顺序。
-        """
+        """按批次并发下载，按正文顺序写入并释放图片数据。"""
         wanted: list[str] = []
         seen: set[str] = set()
         for url in urls:
@@ -567,8 +560,7 @@ class ImageFolderWriter:
         """下载并写盘，返回正文里该用的相对路径；失败返回空串。"""
         if not url or self.directory is None:
             return ""
-        # 同一张图在多个楼层出现时只写一个文件、返回同一个相对路径：
-        # HTML 的图片缓存本来就是这么做的，Markdown 以前会写出「同名-1.jpg」这种副本。
+        # 同一地址在多个楼层出现时复用相对路径。
         if url in self._paths:
             return self._paths[url]
         data = self.fetch(client, url)
@@ -588,6 +580,7 @@ class ImageFolderWriter:
             self._data.pop(url, None)
         # 相对地址一律用正斜杠；空格/中文按 URL 规则转义（Markdown 与浏览器都认）。
         value = urllib.parse.quote(f"{self.relative}/{target.name}", safe="/")
+        self.saved_files[target.name] = len(data)
         self._paths[url] = value
         return value
 
@@ -621,7 +614,7 @@ class ImageFolderWriter:
             return target
 
     def fetch(self, client: XdaoClient, url: str) -> bytes | None:
-        """取图片字节：预取过的直接用缓存，没预取过的现下（失败也记下来不重试）。"""
+        """同一文档内复用下载结果，包括失败记录。"""
         if url in self._data:
             return self._data[url]
         data = fetch_image(client, url)

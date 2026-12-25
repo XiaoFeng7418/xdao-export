@@ -1,4 +1,4 @@
-"""HTML 导出器：把串渲染成单文件、可离线打开与打印的网页。"""
+"""将单串或多个串导出为可阅读、打印的 HTML 文档。"""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ from ._shared import (
 )
 from .base import Exporter, staged_output
 
-#: 正文默认字号（px）。老配置没有 ``font_size`` 时继续使用 14px；阅读器布局可独立演进。
+#: 旧配置未指定字号时沿用 14px。
 DEFAULT_FONT_SIZE = 14
 
 
 def _font_size(value, fallback: int = DEFAULT_FONT_SIZE) -> int:
-    """认一下传进来的字号；非数字、0、负数一律回落默认。"""
+    """将字号转换为正整数，无效时使用备用值。"""
     try:
         size = int(value)
     except (TypeError, ValueError):
@@ -36,20 +36,15 @@ def _font_size(value, fallback: int = DEFAULT_FONT_SIZE) -> int:
 
 
 def _font_px(font_size: int, base: int) -> int:
-    """按正文默认字号比例缩放标题、元信息和打印样式。
-
-    分母固定为 14，因此默认字号下保留各自的当前设计值；正文则直接使用用户字号。
-    """
+    """以默认正文字号为基准，等比缩放标题、元信息和打印字号。"""
     return max(1, int(round(font_size * base / DEFAULT_FONT_SIZE)))
 
 
-#: 正文里图片的处理方式：内嵌 / 只留链接 / 丢掉 / 存到成品旁边的同名目录。
-#: ``folder`` 是 HTML 独有的：图片写成 ``<成品名>.files/`` 下的文件，正文用相对路径引用。
 IMAGE_MODES = ("embed", "url", "drop", "folder")
 
 
 def _image_mode(value, fallback: str = "embed") -> str:
-    """认一下图片处理方式；认不出就回落默认（内嵌）。"""
+    """校验图片模式，兼容旧配置中表示目录模式的 dir。"""
     mode = str(value or "").strip().lower()
     if mode == "dir":
         mode = "folder"
@@ -57,7 +52,7 @@ def _image_mode(value, fallback: str = "embed") -> str:
 
 
 def _style_block(body_px: int) -> str:
-    """阅读器样式：舒适行宽、清晰楼层层级、自动/手动主题与打印排版。"""
+    """生成阅读器的主题和打印样式。"""
     h1_px = _font_px(body_px, 22)
     sub_px = _font_px(body_px, 13)
     meta_px = _font_px(body_px, 11)
@@ -271,24 +266,19 @@ _READER_TAIL = """<dialog class="lightbox" id="image-lightbox" aria-label="图�
 
 
 class HtmlBuilder(Exporter):
-    """生成单文件 HTML（图片怎么处理由 image_mode 决定）。
+    """生成 HTML 文档，合并导出时每串一节。
 
-    - 图片默认以 data URI 内嵌，导出的文件可以单独转发、离线打开、直接打印成 PDF。
-    - ``image_mode="url"`` 只留外链、``"drop"`` 直接丢掉，大图串的体积能降一个量级。
-    - ``image_mode="folder"`` 把图片写成成品旁边的 ``.files`` 目录（单文件不再单文件，
-      但体积小、打开快，图片还能单独取用）；PDF 在内存里渲染，没有同名成品，退回内嵌。
-    - 单张图片失败时退回原始链接，不让整个串导出失败。
-    - 同一张图片在多个楼层出现只下载一次。
+    图片默认内嵌为 data URI。url 保留外链，drop 省略图片，folder 将图片
+    保存到文档旁的同名 .files 目录并使用相对路径。下载失败时保留原链接。
     """
 
     key = "html"
-    #: 合并导出：多个串写进同一份 HTML，每串一节。
     supports_merge = True
     display = "HTML（单文件）"
     suffix = ".html"
     save_message = "正在整理并保存 HTML 文件…"
 
-    # 内嵌图片的内存缓存上限，超过就丢弃，避免超长串把内存吃满。
+    # 图片缓存达到上限后不再添加新条目。
     MAX_CACHE_ENTRIES = 2000
 
     def __init__(
@@ -300,23 +290,19 @@ class HtmlBuilder(Exporter):
     ) -> None:
         super().__init__(client, progress, filename_template, **options)
         self._image_cache: dict[str, str] = {}
-        # 图片怎么处理：embed＝内嵌（默认）、url＝只留外链、drop＝丢掉、folder＝存到同名目录。
         self.image_mode = _image_mode(options.get("image_mode"))
         self._images = ImageFolderWriter(self._notify)
-        # 正文字号（px）：用户设的那个值；旧配置未设置时保持 14px。
+        self.saved_images = self._images.saved_files
         self.font_size = _font_size(options.get("font_size"))
-        # 没下到的图片地址（按出现顺序）：单张失败只在日志里提一次，
-        # 截到 MAX_MISSING_LOGS 条为止，剩下留到 build 结束时汇总成一句。
+        # 目录模式由图片写入器记录失败地址。
         if self.image_mode == "folder":
             self.missing_images = self._images.missing
 
-    #: 日志里逐张列出失败图片的上限，超过就只报总数（图多的串不至于刷屏）。
+    #: 逐条提示图片下载失败的数量上限。
     MAX_MISSING_LOGS = 10
 
-    # ---------- 图片 ----------
-
     def prepare_output(self, path: Path) -> None:
-        """记下成品的落盘位置（基类的 ``save()`` 在建 build 之前调）。"""
+        """在写入文档前根据输出路径初始化图片目录。"""
         if self.image_mode != "folder":
             return
         self._images.prepare(path)
@@ -326,12 +312,12 @@ class HtmlBuilder(Exporter):
         return resolve_image_url(self._client, src)
 
     def embed_image(self, url: str) -> str:
-        """按 image_mode 给出正文里这张图的 src；返回空串表示丢掉。"""
+        """返回图片的 src，空字符串表示省略该图片。"""
         if not url or self.image_mode == "drop":
             return ""
         if self.image_mode == "url" or is_data_uri(url):
             return url
-        # 「存到同名目录」得先有落盘位置；没有（PDF 内存渲染）就退回内嵌。
+        # PDF 等未初始化图片目录的输出改用内嵌图片。
         folder_mode = self.image_mode == "folder" and self._images.enabled
         cached = self._image_cache.get(url)
         if cached is not None:
@@ -370,7 +356,7 @@ class HtmlBuilder(Exporter):
             self._image_cache.clear()
 
     def _report_missing_images(self) -> None:
-        """把没下到的图片汇总成一句（失败很多时日志不再逐条刷）。"""
+        """下载失败的图片超过逐条提示上限时，报告总数和前三个地址。"""
         count = len(self.missing_images)
         if count <= self.MAX_MISSING_LOGS:
             return
@@ -379,8 +365,6 @@ class HtmlBuilder(Exporter):
             f"一共 {count} 张图片没下到，已保留原链接（逐条日志只列了前 {self.MAX_MISSING_LOGS} 张）；"
             f"前三张是：{urls}"
         )
-
-    # ---------- 正文 ----------
 
     def render_content(
         self, content: str, po_hash: str, reference_link=None, *, external_links: bool = True,
@@ -420,7 +404,7 @@ class HtmlBuilder(Exporter):
         reference_targets: set[int] | None = None,
         anchor_prefix: str = "",
     ) -> str:
-        """一楼成品 HTML（单串、合并、流式三条路径共用同一份，输出才对得上）。"""
+        """单串和合并导出共用的楼层 HTML。"""
         is_po = thread.is_po_post(post)
         prefix = anchor_prefix or "p"
         anchor_name = f"{prefix}{post.id}"
@@ -561,6 +545,7 @@ class HtmlBuilder(Exporter):
         with staged_output(path, self.stop) as part:
             with part.open("w", encoding="utf-8", newline="\n") as handle:
                 self._render_document(handle, [thread], scope, include_hashes, merged=False)
+            self._check_images()
         return path
 
     def write_merged(
@@ -584,7 +569,7 @@ class HtmlBuilder(Exporter):
     ) -> None:
         if not threads:
             raise ValueError("合并导出至少要有一个串")
-        # 显式预取允许给本次 build 提供种子；文档内部下载的图片不能传给下一份。
+        # 在预取缓存的副本上渲染，避免新下载的图片留到下一份文档。
         seed = self._image_cache
         self._image_cache = seed.copy()
         self.missing_images.clear()
@@ -598,7 +583,6 @@ class HtmlBuilder(Exporter):
                 handle.write(self._single_head(
                     threads[0], len(sections[0]), self._heading_of(threads[0]), label
                 ))
-            # PDF 无图片目录时，即使用户选择了 folder，也需按内嵌方式渲染。
             embed = self.image_mode == "embed" or (self.image_mode == "folder" and not self._images.enabled)
             images = self._embedded_images() if embed else None
             rows = [images.scan(posts) for posts in sections] if images else []
@@ -679,10 +663,8 @@ class HtmlBuilder(Exporter):
         finally:
             self._finish_folder_output()
 
-    # ---------- 图片预取 ----------
-
     def _preload_images(self, thread: ThreadData, posts: list[Post]) -> None:
-        """并发预取图片，让后续渲染阶段不必串行等待。"""
+        """并发预取目录图片或缓存容量内的内嵌图片。"""
         if self.image_mode == "folder" and self._images.enabled:
             urls = [
                 url
@@ -692,7 +674,6 @@ class HtmlBuilder(Exporter):
             self._images.prefetch(self._client, urls, check_cancel=self.check_cancel)
             return
         if self.image_mode != "embed":
-            # 只留外链 / 丢掉图片时根本不用下载，省掉整趟网络。
             return
         # 按出现顺序去重。超出缓存容量的图片留到流式写出时处理，避免预取后立即丢弃。
         capacity = self.MAX_CACHE_ENTRIES - len(self._image_cache)

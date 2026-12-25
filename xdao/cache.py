@@ -64,7 +64,7 @@ def post_fingerprint(post: Post) -> str:
             str(post.admin),
         ]
     )
-    # Empty new fields retain the exact legacy X island fingerprint.
+    # 新字段为空时保留旧版 X 岛楼层指纹。
     if post.images or post.emoji:
         raw += "|" + json.dumps(
             {"images": [(image.url, image.ext) for image in post.images], "emoji": post.emoji},
@@ -85,6 +85,15 @@ class ThreadMeta:
     # fetch_meta 返回首页声明的总页数。fetch 返回本次保留的最大页号，缺页记录在 failed_pages 中。
     pages: int = 1
     site: str = "xdao"
+
+
+@dataclass(frozen=True)
+class PreviousExport:
+    """监控上次成功导出的范围。仅在未筛选的完整串中记录末页回复编号。"""
+
+    pages: int
+    replies: int
+    tail: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -394,6 +403,7 @@ class CachedThreadFetcher:
         self._reply_pages: dict[tuple[int, ...], int] = {}
         self._reply_sources: dict[int, int] = {}
         self._previous_tail_ids: set[int] = set()
+        self._previous_export: PreviousExport | None = None
         self._repeated_pages: dict[int, int] = {}
         self.retry_attempts = (
             self.RETRY_ATTEMPTS if retry_attempts is None else max(0, int(retry_attempts))
@@ -454,6 +464,17 @@ class CachedThreadFetcher:
         """只比较末页独有的回复，避免混入前几页的旧 ID 后误判为增长。"""
         return {i for i in self._reply_ids(payload) if self._reply_sources.get(i, number) == number}
 
+    def _incomplete_tail(self, number: int, payload: dict, first: dict) -> bool:
+        """分页缓存关闭、被清理或共用时，仍可核对上次完整导出的末页。"""
+        previous = self._previous_export
+        if not previous or not previous.tail or number != previous.pages or number != self._adapter.page_count(first):
+            return False
+        replies = self._adapter.reply_count(first)
+        if replies < previous.replies:
+            return False
+        ids = self._tail_ids(number, payload)
+        return ids < previous.tail or (ids == previous.tail and replies > previous.replies)
+
     def _record_replies(self, number: int, payload: dict) -> int | None:
         """X 岛可能乱序返回旧回复或只返回其中一部分。有新 ID 就允许局部重叠。"""
         ids = self._reply_ids(payload)
@@ -506,6 +527,8 @@ class CachedThreadFetcher:
                     ):
                         cache.pages = number - 1
                         break
+                    if self._incomplete_tail(number, payload, first):
+                        break
                     old_replies = self._adapter.reply_count(payload)
                     if old_pages != pages or old_replies != replies:
                         # 更新失败时保留上一次完整的末页快照。
@@ -528,12 +551,15 @@ class CachedThreadFetcher:
         *,
         max_pages: int = SAFETY_MAX_PAGES,
         verify_cached: bool = False,
+        refresh_pages: bool = False,
+        previous_export: PreviousExport | None = None,
         site: str | None = None,
     ) -> CachedThread:
         """抓取所选页并复用有效缓存。页数上限包含首页，0 表示使用安全上限。
 
         回复数不变且缓存完整时通常只请求首页。开启 verify_cached 且请求范围
-        包含末页时，还会重新抓取末页并比对指纹。
+        包含末页时，还会重新抓取末页并比对指纹。refresh_pages 强制刷新所选范围。
+        关闭分页缓存后仍可通过 previous_export 核对页数和末页。
         """
         self._retried_ok = 0
         self._last_page_error = ""
@@ -546,6 +572,7 @@ class CachedThreadFetcher:
         if thread_id is None:
             raise XdaoError(f"无法识别串号：{url_or_id}")
         self._adapter = get_site_adapter(ref.site)
+        self._previous_export = previous_export if ref.site == "xdao" else None
         check_cancel(self.stop)
 
         # 启用缓存时先检查目录，避免抓取结束后才发现无法续传。
@@ -568,18 +595,19 @@ class CachedThreadFetcher:
 
         reply_count = parse_reply_count(first)
         page_count = self._adapter.page_count(first)
-        if (
-            self._adapter.name == "xdao" and page_count == _XDAO_PAGE_BOUNDARY
-            and cache.pages and reply_count >= cache.reply_count > 0
-        ):
-            # 若首页总页数临时缩至 100 而回复数未减少，保留原快照。主动限页时仍可读取指定范围。
-            previous = cache.load_page(1) or {}
-            known_pages = max(cache.pages, self._adapter.page_count(previous))
+        if self._adapter.name == "xdao" and page_count == _XDAO_PAGE_BOUNDARY:
+            # 只比较回复数未减少的记录，避免删帖导致的正常缩页触发保护。
+            known_pages = 0
+            if cache.pages and reply_count >= cache.reply_count > 0:
+                previous = cache.load_page(1) or {}
+                known_pages = max(cache.pages, self._adapter.page_count(previous))
+            if previous_export and reply_count >= previous_export.replies > 0:
+                known_pages = max(known_pages, previous_export.pages)
             if known_pages > page_count:
                 if not 0 < max_pages <= page_count:
                     raise XdaoError(
                         f"此串之前有 {known_pages} 页，回复数未减少，但首页只显示 {page_count} 页。"
-                        "已保留原缓存，请稍后重试。"
+                        "请稍后重试。"
                     )
                 page_count = known_pages
         self._record_replies(1, first)
@@ -588,6 +616,9 @@ class CachedThreadFetcher:
 
         # 先确定请求范围，防止读取或下载超出上限的页面。
         requested_pages = min(page_count, max_pages if max_pages > 0 else SAFETY_MAX_PAGES)
+        if refresh_pages:
+            # 关闭缓存时可能已导出新内容。核对总页数后再重建所选范围。
+            cache.pages = 0
         cached_pages = self._read_cached_pages(cache, first, page_count, requested_pages) if self.use_cache else {}
         if cached_pages and len(cached_pages) == requested_pages and cache.reply_count == reply_count:
             # 空末页可能尚未同步。存在隐藏回复时，可见楼层数允许小于首页计数。
@@ -871,6 +902,10 @@ class CachedThreadFetcher:
         except XdaoError as exc:
             failed.add(page)
             self._last_page_error = str(exc)
+            return "fail"
+        if self._incomplete_tail(page, raw, payloads[1]):
+            failed.add(page)
+            self._last_page_error = "末页回复与上次完整导出不符"
             return "fail"
         if page > 1 and len(parsed["posts"]) <= 1:
             # 新末页可能只有主帖。提前返回的空页或变空的旧末页不能覆盖缓存。

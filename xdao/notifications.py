@@ -217,11 +217,13 @@ def _encode_command(script: str) -> str:
 
 
 def message_for(thread_label: str, new_posts: int, total: int, exported: Path | None) -> str:
-    """给监控结果生成一句人能读的通知正文。"""
+    """生成监控通知，兼容只传入串号的调用方。"""
+    if not thread_label.startswith(("No.", "B岛 ")):
+        thread_label = f"No.{thread_label}"
     if new_posts > 0:
-        head = f"No.{thread_label} 新增 {new_posts} 楼（共 {total} 楼）"
+        head = f"{thread_label} 新增 {new_posts} 楼（共 {total} 楼）"
     else:
-        head = f"No.{thread_label} 有更新（共 {total} 楼）"
+        head = f"{thread_label} 有更新（共 {total} 楼）"
     if exported is not None:
         return f"{head}\n已保存：{Path(exported).name}"
     return head

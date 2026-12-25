@@ -1,17 +1,5 @@
 # -*- coding: utf-8 -*-
-"""旧配置与旧文件名模板在新版本里的行为（向后兼容的守卫）。
-
-该功能单独一份：``tests/test_settings.py`` 管的是「每个键怎么读、怎么存」，
-这一份只管**跨版本**的那几件事——老配置文件里多出来的键、写错的枚举值、
-老用户手写的文件名模板、以及监控条目存盘时的字段改名。它们是升级时最容易
-悄悄坏掉、又最难被用户说清的地方。
-
-这份测试只锁定**当前行为**，不改产品行为：写"应该怎样"之前，先确认现在
-实际怎样，免得把既有行为当成 bug 改掉。已知的几处「宽松」也照实钉住，
-将来真要收紧时，改这里的同时就能看到影响面。
-
-所有读写都落在 ``tmp_path``，绝不碰 ``%APPDATA%`` 里那份真配置。
-"""
+"""旧版配置、监控规则和文件名模板的兼容性测试。"""
 
 from __future__ import annotations
 
@@ -30,7 +18,7 @@ from xdao.watcher import WatchTarget
 
 
 def settings_type(path: Path) -> type[AppSettings]:
-    """造一个把 ``_path`` 指向临时文件的配置类。"""
+    """创建一个将 ``_path`` 指向临时文件的配置类。"""
 
     @dataclass
     class Scoped(AppSettings):
@@ -229,10 +217,17 @@ def test_watch_target_always_writes_the_new_hashes_key_name() -> None:
     assert "include_hashes" not in saved
 
 
-def test_watch_target_rejects_the_folder_image_mode() -> None:
-    """监控不支持「存到同名目录」，老配置里存了也会被打回内嵌。"""
+def test_watch_target_falls_back_to_embed_for_legacy_records_without_a_format() -> None:
+    """未指定格式的旧规则沿用内嵌图片。"""
     target = WatchTarget.from_dict({"url_or_id": "50000001", "image_mode": "folder"})
     assert target.image_mode == "embed"
+
+
+@pytest.mark.parametrize("format_key", ["html", "markdown"])
+def test_watch_restores_folder_mode_with_explicit_format(format_key) -> None:
+    original = WatchTarget("50000001", format_key=format_key, image_mode="folder")
+    restored = WatchTarget.from_dict(json.loads(json.dumps(original.to_dict())))
+    assert restored.image_mode == "folder" and restored.to_dict() == original.to_dict()
 
 
 def test_watch_target_survives_a_round_trip_through_json() -> None:

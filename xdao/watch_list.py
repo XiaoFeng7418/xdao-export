@@ -15,43 +15,42 @@ from .exporters import EXPORTERS
 from .sites import get_site_adapter, resolve_thread_ref
 from .watcher import WatchTarget, target_key
 
-#: 仅导入版本匹配的列表。
+#: 兼容未声明 schema 的列表。显式声明时版本必须匹配。
 SCHEMA_VERSION = 1
 
 #: 文件后缀（界面文件对话框与命令行提示共用）。
 FILE_SUFFIX = ".json"
 
-#: 一份列表最多多大。防的是「选错文件」——用户把几百兆的东西选进来时，
-#: 先看大小拒绝，比读进内存再报 MemoryError 友好。
+#: 读取前检查文件大小，限制一次性加载 JSON 的内存开销。
 MAX_FILE_BYTES = 10 * 1024 * 1024
+
+#: 替换列表时仅保留与现有配置匹配的首条规则。
+EXISTING_RULE = "已存在相同的监控规则"
 
 _SCOPES = ("all", "po")
 _IMAGE_MODES = ("embed", "url", "drop", "folder")
 
 
 class WatchListError(Exception):
-    """导入 / 导出失败，消息是给用户看的中文。"""
+    """监控列表读写或校验失败，异常消息可直接显示给用户。"""
 
 
 @dataclass
 class ImportResult:
-    """一次导入的结果：加进来的、跳过的、以及各项的跳过原因。
+    """监控列表的导入结果。
 
-    ``skipped`` 里是 ``(原因, 指认这一条的说法)``。整份文件坏掉的情况直接抛
-    :class:`WatchListError`，所以能拿到这个对象就说明「文件是好的，只是有些条目不能用」。
+    skipped 记录跳过原因和条目标识。文件无法读取或格式无效时抛出 WatchListError。
     """
 
     added: list[WatchTarget] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
     total: int = 0
-    #: 文件里的条目**已经在当前列表里**（同一个串、同样的设置）的那些。
-    #: 合并时它们什么都不用做；但「用文件替换现有列表」时它们是**要留下来的** ——
-    #: 少了这一份，「替换」就会把它们当垃圾丢掉（列表被清空）。
+    #: 替换列表时需保留文件中与现有配置相同的条目。
     duplicates: list[WatchTarget] = field(default_factory=list)
 
     @property
     def summary(self) -> str:
-        """一句话说清这次导入干了什么。"""
+        """汇总新增、重复和跳过的条目数。"""
         parts = [f"新增 {len(self.added)} 条"]
         if self.duplicates:
             parts.append(f"原本就有 {len(self.duplicates)} 条")
@@ -67,9 +66,8 @@ def suggested_filename(stamp: float | None = None) -> str:
 
 
 def _describe_target(target: WatchTarget) -> str:
-    """给跳过原因配一个人能认出来的说法。"""
-    label = target.label or target.url_or_id or "(空的网址)"
-    return f"No.{label}"
+    """生成跳过记录中的条目标识。"""
+    return target.rule_label or "(空的网址)"
 
 
 def _normalize_text(value: object) -> str:
@@ -92,8 +90,7 @@ def _clean_hashes(raw: object) -> list[str] | None:
     if raw is None:
         return []
     if isinstance(raw, str):
-        # 手写文件时容易写成一个字符串。逗号分隔还认，整段当一块饼干不认——
-        # 那多半是写错了，而且写错之后会一直「筛选范围内没有楼层」。
+        # 兼容使用中英文逗号分隔的字符串。
         pieces = [p.strip() for p in raw.replace("，", ",").split(",")]
         return [p for p in pieces if p]
     if isinstance(raw, (list, tuple)):
@@ -113,11 +110,9 @@ def _clean_max_pages(raw: object) -> int | None:
 
 
 def target_from_entry(entry: dict) -> WatchTarget:
-    """把文件里的一条记录变成 :class:`WatchTarget`，坏的就抛 :class:`WatchListError`。
+    """校验单条配置并构造 WatchTarget，校验失败时抛出 WatchListError。
 
-    ``thread_id`` 一律**重新算**，不信文件里写的那个：监控键（``target_key``）是
-    按串号拼的，串号被人改过之后，一份「指向 7001 的缓存状态」会挂到 8002 上，
-    表现是明明有新回复却一直报「无更新」。这类错误只看文件是看不出来的。
+    优先从 url_or_id 解析串号，解析失败时才使用 thread_id，避免监控状态关联到其他串。
     """
     if not isinstance(entry, dict):
         raise WatchListError("这一条不是一段配置（应该是一个 {} 包起来的小节）")
@@ -171,15 +166,10 @@ def target_from_entry(entry: dict) -> WatchTarget:
 
 
 def _target_record(target: WatchTarget) -> dict:
-    """导出时一条记录的形态 —— 只有「怎么监控」，不带跑出来的状态。
+    """按 WatchTarget.to_dict 的配置格式导出，并附上串号。
 
-    ``state`` / ``last_check`` / ``last_error`` / ``exports`` / ``last_export_path``
-    这类字段是**跑出来的临时状态**，跟着缓存目录走。导出它们会让导入方以为
-    「这个串已经检查过了、文件也导出过了」，于是第一轮该导出的不导出；
-    而缓存目录在另一台机器上根本没有。所以只搬配置，导入后第一轮会正常导出一份。
-
-    配置那几项与配置文件里的形态**同一个来源**（``WatchTarget.to_dict``，v0.13.49
-    起统一写 ``hashes``），这里只多补一个 ``thread_id`` 方便人读写。
+    运行状态和导出路径仅在原缓存目录有效，迁移后需重新检查。
+    自 v0.13.49 起写入 hashes，导入时仍兼容 include_hashes。
     """
     record = target.to_dict()
     record["thread_id"] = target.thread_id
@@ -192,11 +182,7 @@ def export_targets(
     *,
     stamp: float | None = None,
 ) -> Path:
-    """把监控列表写成 JSON 文件，返回真正写入的路径。
-
-    列表为空时也照写（一份空列表是合法的、能覆盖用），但这是界面该拦的事，
-    不在这里替用户做主。
-    """
+    """将监控列表写入 JSON 文件并返回路径。允许导出空列表。"""
     target_path = Path(path)
     payload = {
         "app": "xdao-export",
@@ -209,7 +195,6 @@ def export_targets(
     }
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        # 手写一点缩进，用户改起来才看得下去；ensure_ascii=False 让中文网址可读。
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         target_path.write_text(text, encoding="utf-8")
     except OSError as exc:
@@ -218,11 +203,7 @@ def export_targets(
 
 
 def read_targets(path: str | Path) -> list[WatchTarget]:
-    """读一份列表文件并逐条转成 :class:`WatchTarget`（跳过坏条目）。
-
-    文件本身的问题（不存在、太大、不是 JSON、不是这份工具的列表）抛
-    :class:`WatchListError`；单条的问题只记录在返回值的 ``skipped`` 里。
-    """
+    """返回文件中的有效条目。需要跳过原因时使用 import_targets。"""
     return _read_targets(path)[0]
 
 
@@ -272,7 +253,7 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
 
 
 def _describe_target_entry(entry: object) -> str:
-    """坏条目也要能指出来是哪一条，所以从原始记录里抠一个说法。"""
+    """从未通过校验的原始条目中提取网址或串号。"""
     if isinstance(entry, dict):
         for key in ("url_or_id", "thread_id"):
             value = _normalize_text(entry.get(key))
@@ -285,24 +266,24 @@ def import_targets(
     existing: list[WatchTarget],
     path: str | Path,
 ) -> ImportResult:
-    """把文件里的监控条目并进 ``existing``（**合并**，不覆盖已有的）。
+    """按 target_key 与现有列表比对，返回合并结果，保持 existing 不变。
 
-    重复的判据是 :func:`~xdao.watcher.target_key` —— 同一个串按不同格式/范围
-    各监控一份是允许的，所以「去重」必须按监控键比，不能只看串号。
+    同一串可按不同的导出格式和筛选条件分别监控。
     """
     parsed, bad, total = _read_targets(path)
     result = ImportResult(total=total)
-    seen = {target_key(t) for t in existing}
+    existing_keys = {target_key(t) for t in existing}
+    seen_in_file: set[str] = set()
     for target in parsed:
         key = target_key(target)
-        if key in seen:
-            # 「已经有了」分两种：既有列表里的（和文件里这条完全一样）和文件内部重复的。
-            # 前者在「替换」时必须留下，所以单独记一份；这里不细分，replace 模式下
-            # 万一多留一条，也比把用户的列表清空强。
-            result.duplicates.append(target)
-            result.skipped.append(("这份列表里已经有了（同一个串、同样的设置）", _describe_target(target)))
+        if key in seen_in_file:
+            result.skipped.append(("文件中重复的监控规则", _describe_target(target)))
             continue
-        seen.add(key)
+        seen_in_file.add(key)
+        if key in existing_keys:
+            result.duplicates.append(target)
+            result.skipped.append((EXISTING_RULE, _describe_target(target)))
+            continue
         result.added.append(target)
     result.skipped.extend(bad)
     return result

@@ -91,6 +91,8 @@ def test_describe_targets():
     assert "2 个串" in text
     assert "No.7001.html" in text
     assert "No.7002.epub" in text
+    assert WatchTarget("7001", max_pages=1).rule_label == "No.7001（最多 1 页）"
+    assert WatchTarget("https://bog.ac/t/7001").rule_label == "B岛 7001"
 
 
 # ---------- check_once ----------
@@ -126,6 +128,93 @@ def test_second_check_costs_one_request_and_writes_nothing():
     assert result.exported is None
     assert api.requests == [(7001, 1)]  # 没有新回复时只花一次请求
     assert "无更新" in target.state
+
+
+@pytest.mark.parametrize("fail_refresh", [False, True])
+def test_watch_rebuilds_stale_pages_after_reenabling_cache(artifacts_dir, monkeypatch, fail_refresh):
+    from tests.test_cache import FlakyApi
+    from xdao.cache import CachedThreadFetcher, ThreadCache
+    from xdao.watcher import load_export_state
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt")
+    first = check_once(api, target, out, cache)
+    assert first.ok and first.first_run
+    original = {p: p.read_bytes() for folder in ("pages", "threads") for p in (cache / folder).rglob("*.json")}
+    assert len(original) == 4
+
+    # 回复数和末页不变，只有中间页的正文被编辑。
+    api.pages[2]["Replies"][0]["content"] = "第二页已修订"
+    api.requests.clear()
+    open_file = Path.open
+
+    def guard_pages(path, *args, **kwargs):
+        if cache / "pages" in path.parents or cache / "threads" in path.parents:
+            pytest.fail(f"关闭分页缓存后仍访问了 {path}")
+        return open_file(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", guard_pages)
+        edited = check_once(api, target, out, cache, use_cache=False)
+    assert edited.ok and edited.changed and edited.exported == first.exported
+    assert edited.edited_posts == 1 and edited.new_posts == 0 and not edited.first_run
+    assert sorted(api.requests) == [(7001, 1), (7001, 2), (7001, 3)]
+    assert all(p.read_bytes() == data for p, data in original.items())
+    assert "第二页已修订" in edited.exported.read_text(encoding="utf-8")
+    saved = edited.exported.read_bytes(), edited.exported.stat().st_mtime_ns
+    assert load_export_state(cache, target)["exports"] == 2
+
+    if fail_refresh:
+        broken = FlakyApi(api.pages, {2: 99})
+        restarted = WatchTarget.from_dict(target.to_dict())
+        failed = check_once(broken, restarted, out, cache, use_cache=True)
+        assert not failed.ok and not failed.changed and failed.exported is None
+        assert "第 2 页" in failed.error and broken.failures[2] > 1
+        assert load_export_state(cache, restarted)["exports"] == 2
+        assert (edited.exported.read_bytes(), edited.exported.stat().st_mtime_ns) == saved
+
+    # 重新启动后应先刷新旧分页，再恢复仅请求首页的增量检查。
+    for rebuild in (True, False):
+        api.requests.clear()
+        restarted = WatchTarget.from_dict(target.to_dict())
+        result = check_once(api, restarted, out, cache)
+        assert result.ok and not result.changed and result.exported is None
+        assert not result.new_posts and not result.edited_posts and restarted.exports == 2
+        assert (edited.exported.read_bytes(), edited.exported.stat().st_mtime_ns) == saved
+        if rebuild:
+            assert (7001, 2) in api.requests
+            page = ThreadCache.load(cache, 7001).load_page(2)
+            assert page["posts"][1]["content"] == "第二页已修订"
+        else:
+            assert api.requests == [(7001, 1)]
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_watch_rechecks_a_shorter_page_count_without_stale_page_files(artifacts_dir, use_cache):
+    from tests.test_cache import FakeApi, long_thread_pages
+    from xdao.watcher import load_export_state
+
+    api = FakeApi(long_thread_pages())
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    first = check_once(api, target, artifacts_dir, cache, use_cache=False)
+    assert first.ok and first.total_posts == 1970
+    content = first.exported.read_bytes()
+    record = load_export_state(cache, target)
+    # 首页与第 100 页都只报 100 页，但上次读到了第 104 页，且回复数未减少。
+    for page in api.pages.values():
+        page["PageCount"] = 100
+    api.requests.clear()
+    target = WatchTarget.from_dict(target.to_dict())
+    failed = check_once(api, target, artifacts_dir, cache, use_cache=use_cache)
+    assert not failed.ok and "104" in failed.error and "100" in failed.error
+    assert api.requests == [(7001, 1)]
+    assert first.exported.read_bytes() == content and load_export_state(cache, target) == record
+    target.max_pages = 100
+    limited = check_once(api, target, artifacts_dir, cache, use_cache=use_cache)
+    assert limited.ok and limited.total_posts == 1901
 
 
 def test_watch_restores_a_receipt_without_private_paths_or_post_bodies(artifacts_dir):
@@ -466,6 +555,43 @@ def test_watch_preserves_the_last_export_while_tail_data_lags(artifacts_dir, mon
     assert "回复 107" in path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("use_cache", [False, True])
+@pytest.mark.parametrize("tail, reported", [([], 6), ([105], 6), ([105, 106], 7)])
+def test_watch_rejects_a_stale_tail_without_page_files(artifacts_dir, monkeypatch, use_cache, tail, reported):
+    from xdao.cache import CachedThreadFetcher
+    from xdao.watcher import load_export_state
+
+    monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
+    api = build_three_page_api()
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    path = check_once(api, target, out, cache, use_cache=False).exported
+    saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
+    api.pages[1]["ReplyCount"] = api.pages[3]["ReplyCount"] = reported
+    api.pages[3]["Replies"] = [make_reply(pid) for pid in tail]
+    target = WatchTarget.from_dict(target.to_dict())
+    incomplete = check_once(api, target, out, cache, use_cache=use_cache)
+    assert not incomplete.ok and not incomplete.changed and "第 3 页" in incomplete.error
+    assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
+    api.pages[1]["ReplyCount"] = api.pages[3]["ReplyCount"] = 7
+    api.pages[3]["Replies"] = [make_reply(pid) for pid in (105, 106, 107)]
+    recovered = check_once(api, target, out, cache, use_cache=use_cache)
+    assert recovered.ok and recovered.exported == path and recovered.new_posts == 1
+    assert "回复 107" in path.read_text(encoding="utf-8") and target.exports == 2
+
+
+def test_watch_accepts_a_shorter_tail_after_a_deletion_without_page_files(artifacts_dir):
+    api = build_three_page_api()
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    path = check_once(api, target, out, cache, use_cache=False).exported
+    api.pages[1]["ReplyCount"] = api.pages[3]["ReplyCount"] = 5
+    api.pages[3]["Replies"].pop()
+    updated = check_once(api, target, out, cache, use_cache=False)
+    assert updated.ok and updated.exported == path and updated.total_posts == 6
+    assert "回复 106" not in path.read_text(encoding="utf-8")
+
+
 def test_first_incomplete_watch_does_not_publish_a_partial_file(artifacts_dir, monkeypatch):
     from tests.test_cache import FlakyApi
     from xdao.cache import CachedThreadFetcher
@@ -653,6 +779,38 @@ def test_watch_forever_calls_back_per_target():
 
     assert len(results) == 2
     assert {r.exported.suffix for r in results if r.exported} == {".html", ".txt"}
+
+
+@pytest.mark.parametrize("options", [{}, {"use_cache": False}])
+def test_watch_forever_preserves_receipts_with_or_without_page_cache(artifacts_dir, options):
+    from xdao.watcher import load_export_state
+
+    api = build_three_page_api()
+    out, cache = artifacts_dir / "out", artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key="txt")
+    results = []
+    stop = threading.Event()
+
+    def finish(result):
+        results.append(result)
+        stop.set()
+
+    for _ in range(2):
+        stop.clear()
+        api.requests.clear()
+        target = WatchTarget.from_dict(target.to_dict())
+        watch_forever(api, [target], out, interval=15, stop_event=stop, cache_dir=cache,
+                      on_result=finish, **options)
+        assert results[-1].ok and load_export_state(cache, target)["exports"] == 1
+    first, second = results
+    assert first.first_run and first.changed and first.exported.is_file()
+    assert not second.first_run and not second.changed and second.exported is None
+    if options.get("use_cache", True):
+        assert api.requests == [(7001, 1)]
+    else:
+        assert sorted(api.requests) == [(7001, 1), (7001, 2), (7001, 3)]
+        assert not list((cache / "pages").rglob("*.json"))
+        assert not list((cache / "threads").glob("*.json"))
 
 
 def test_watch_forever_survives_callback_exception():
@@ -1037,3 +1195,189 @@ def test_check_once_preserves_bog_site_into_fetching_and_exporting(monkeypatch, 
     assert result.ok, result.error
     assert calls[0][1]["site"] == "bog"
     assert seen[0].site == "bog"
+
+
+def test_watch_page_limits_keep_separate_files_after_restart(artifacts_dir):
+    from xdao.watcher import load_export_state, target_key
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    full = WatchTarget("7001", format_key="txt")
+    short = WatchTarget("https://www.nmbxd1.com/t/7001", format_key="txt", max_pages=1)
+    first = check_once(api, full, artifacts_dir, cache)
+    limited = check_once(api, short, artifacts_dir, cache)
+    assert first.ok and limited.ok and first.total_posts == 7 and limited.total_posts == 3
+    assert first.exported != limited.exported and limited.first_run
+    assert target_key(full) == "7001-all-txt-embed--"
+    assert len({target_key(WatchTarget("7001", max_pages=n)) for n in (0, 1, 2)}) == 3
+
+    files = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (first.exported, limited.exported)}
+    for use_cache in (False, True):
+        for rule in (short, full):
+            restarted = WatchTarget.from_dict(rule.to_dict())
+            result = check_once(api, restarted, artifacts_dir, cache, use_cache=use_cache)
+            assert result.ok and not result.changed
+            assert load_export_state(cache, restarted)["exports"] == 1
+    for path, saved in files.items():
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == saved
+
+
+def test_full_watch_leaves_legacy_limited_export_intact(artifacts_dir):
+    from xdao.watcher import load_export_state, target_key
+
+    api = build_three_page_api()
+    cache = artifacts_dir / "cache"
+    full = WatchTarget("7001", format_key="txt")
+    short = WatchTarget("7001", format_key="txt", max_pages=1)
+    limited = check_once(api, short, artifacts_dir, cache)
+    assert limited.ok and limited.total_posts == 3
+    original = limited.exported.read_bytes()
+    # 旧版把限页记录保存在全串规则使用的文件名下。
+    old_path = cache / "watch" / f"{target_key(full)}.json"
+    new_path = cache / "watch" / f"{target_key(short)}.json"
+    new_path.replace(old_path)
+    assert load_export_state(cache, full) == {}
+    result = check_once(api, full, artifacts_dir, cache)
+    assert result.ok and result.first_run and result.total_posts == 7
+    assert result.exported != limited.exported and limited.exported.read_bytes() == original
+
+
+def test_watch_import_distinguishes_page_limits_from_author_filters(artifacts_dir):
+    from xdao.watch_list import export_targets, import_targets
+
+    full = WatchTarget("7001", include_hashes=["abc"])
+    limited = WatchTarget("7001", include_hashes=["abc"], max_pages=2)
+    author = WatchTarget("7001", include_hashes=["abc_p2"])
+    alias = WatchTarget("https://www.nmbxd1.com/t/7001", include_hashes=["abc"], max_pages=2)
+    path = export_targets([limited, author, alias], artifacts_dir / "rules.json")
+    result = import_targets([full], path)
+    assert result.added == [limited, author]
+    assert result.duplicates == []
+    assert result.skipped == [("文件中重复的监控规则", "No.7001（最多 2 页）")]
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown"])
+@pytest.mark.parametrize("damage", ["move", "missing", "short", "unrelated"])
+def test_watch_rechecks_local_images_without_claiming_new_posts(artifacts_dir, fmt, damage):
+    from tests import SAMPLE_JPEG
+    from tests.test_exporters import _folder_images
+    from xdao.watcher import load_export_state, notify_result
+
+    api = build_three_page_api()
+    api.pages[1]["Replies"][0].update(img="sample-photo", ext=".jpg")
+    api.download_image = lambda url: SAMPLE_JPEG
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key=fmt, image_mode="folder")
+    first = check_once(api, target, artifacts_dir, cache)
+    image, = _folder_images(first.exported)
+    assert "sample-photo" not in str(load_export_state(cache, target))
+    if damage == "move":
+        image.parent.rename(artifacts_dir / "保留原图")
+    elif damage == "missing":
+        image.unlink()
+    elif damage == "short":
+        image.write_bytes(b"keep")
+    else:
+        (image.parent / "笔记.txt").write_text("保留", encoding="utf-8")
+
+    again = check_once(api, WatchTarget.from_dict(target.to_dict()), artifacts_dir, cache)
+    assert again.ok and not again.new_posts and not notify_result(object(), again)
+    assert again.changed == (damage != "unrelated")
+    if again.changed:
+        assert again.exported == first.exported
+        repaired, = _folder_images(again.exported)
+        assert repaired.read_bytes() == SAMPLE_JPEG
+    if damage == "short":
+        assert image.read_bytes() == b"keep"
+    assert not check_once(api, target, artifacts_dir, cache).changed
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown"])
+def test_watch_image_retry_is_reported_and_throttled(artifacts_dir, fmt, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests import SAMPLE_JPEG
+    from tests.test_exporters import _folder_images
+    from xdao import watcher
+
+    api = build_three_page_api()
+    api.pages[1]["Replies"][0].update(img="sample-photo", ext=".jpg")
+    downloads = []
+    api.download_image = lambda url: downloads.append(url)
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key=fmt, image_mode="folder")
+    clock = SimpleNamespace(time=lambda: 100, strftime=watcher.time.strftime)
+    monkeypatch.setattr(watcher, "time", clock)
+    first = check_once(api, target, artifacts_dir, cache)
+    assert first.exported and "缺图 1 张" in target.state
+    stamp = first.exported.stat().st_mtime_ns
+    retry = check_once(api, target, artifacts_dir, cache)
+    assert not retry.ok and "保留原文档" in retry.error
+    assert first.exported.stat().st_mtime_ns == stamp and target.exports == 1
+    assert len(downloads) == 2
+    assert not check_once(api, target, artifacts_dir, cache).changed
+    assert len(downloads) == 2 and "缺图 1 张" in target.state
+    api.download_image = lambda url: SAMPLE_JPEG
+    clock.time = lambda: 2000
+    repaired = check_once(api, target, artifacts_dir, cache)
+    assert repaired.exported == first.exported and not repaired.new_posts
+    assert "缺图" not in target.state
+    image, = _folder_images(repaired.exported)
+    assert image.read_bytes() == SAMPLE_JPEG
+    assert not check_once(api, target, artifacts_dir, cache).changed
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_watch_image_folder_shared_by_html_and_markdown(artifacts_dir, occupied):
+    from tests import SAMPLE_JPEG
+    from tests.test_exporters import _folder_images
+
+    api = build_three_page_api()
+    api.pages[1]["Replies"][0].update(img="pic", ext=".jpg")
+    api.download_image = lambda url: SAMPLE_JPEG
+    cache = artifacts_dir / "cache"
+    folder = artifacts_dir / "测试串标题.files"
+    if occupied:
+        existing = folder
+    else:
+        folder.mkdir()
+        existing = folder / "pic.jpg"
+    existing.write_bytes(b"keep")
+
+    paths = []
+    for key in ("html", "markdown"):
+        target = WatchTarget("7001", format_key=key, image_mode="folder")
+        result = check_once(api, target, artifacts_dir, cache)
+        assert result.ok and result.first_run
+        assert result.exported.stem == ("No.7001 (1) 测试串标题" if occupied else "测试串标题")
+        image, = _folder_images(result.exported)
+        assert image.parent == result.exported.with_suffix(".files")
+        assert image.read_bytes() == SAMPLE_JPEG
+        paths.append(image)
+        again = check_once(api, WatchTarget.from_dict(target.to_dict()), artifacts_dir, cache)
+        assert again.ok and not again.changed and again.target.last_export_path == str(result.exported)
+    assert paths[0] == paths[1] and existing.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("junction", [False, True])
+def test_watch_image_folder_skips_links(artifacts_dir, monkeypatch, junction):
+    import stat
+    from types import SimpleNamespace
+
+    from tests import sample_thread
+    from xdao.watch_output import choose_output
+
+    # Windows 普通账户可能无法创建链接，模拟 lstat 返回的链接和目录联接属性。
+    thread = sample_thread("图册")
+    folder = artifacts_dir / "图册.files"
+    lstat = Path.lstat
+
+    def inspect(path):
+        if path == folder:
+            return SimpleNamespace(st_mode=stat.S_IFDIR if junction else stat.S_IFLNK,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT if junction else 0)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    assert choose_output(thread, artifacts_dir, "html", {}, image_mode="folder")[2] == 1
+    assert choose_output(thread, artifacts_dir, "html", {})[2] == 0

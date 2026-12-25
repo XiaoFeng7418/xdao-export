@@ -1,13 +1,7 @@
-"""串监控：定时检查指定串是否有新回复，有更新就自动导出。
+"""按监控规则检查更新并导出。
 
-监控刻意做成「与界面无关」的一层：
-
-- :class:`WatchTarget` 描述一个被监控的串（导出范围、格式、饼干筛选）；
-- :func:`check_once` 检查一轮并返回每个串的变化情况，便于单独调用和测试；
-- :func:`watch_forever` 在后台线程里循环调用 :func:`check_once`。
-
-检测「有没有更新」依赖 :class:`~xdao.cache.CachedThreadFetcher`：
-当接口报出的回复数与缓存一致时无需翻页，因此每轮轮询只花一次请求。
+分页缓存减少请求次数，独立的监控记录用于比较上次成功导出的内容。
+关闭分页缓存后仍保留监控记录，避免重复写文件和发送通知。
 """
 
 from __future__ import annotations
@@ -19,12 +13,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import cancel, watch_output
-from .cache import CachedThreadFetcher, default_cache_dir, parse_thread_id  # noqa: F401
+from .cache import CachedThreadFetcher, PreviousExport, default_cache_dir, parse_thread_id  # noqa: F401
 from .client import XdaoClient, XdaoError
 from .exporters import EXPORTERS, ThreadData, create_exporter
-from .exporters.base import staged_output
+from .exporters.base import ImageRepairFailed, staged_output
 from .notifications import Notifier, message_for
 from .sites import resolve_thread_ref
+
+# 首次缺图在下一轮补抓，连续失败时降低重试频率。
+_IMAGE_RETRY_SECONDS = 30 * 60
 
 
 def _target_max_pages(value) -> int:
@@ -53,10 +50,10 @@ class WatchTarget:
     last_export_path: str = ""
     exports: int = 0
     thread_id: int | None = None
-    #: Optional site override; append it to retain all legacy positional arguments.
+    #: 站点放在最后，兼容旧的位置参数。
     site: str = "auto"
 
-    # 记录文件暂时写不进去时，连续监控在本进程内仍能复用成功结果。
+    # 记录写入失败时，当前进程仍可复用上次导出结果。
     _unsaved: tuple[Path, dict] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -75,16 +72,17 @@ class WatchTarget:
         return ref.site if ref is not None else (self.site if self.site != "auto" else "xdao")
 
     @property
+    def rule_label(self) -> str:
+        label = f"No.{self.label}" if self.label.isdecimal() else self.label
+        return f"{label}（最多 {self.max_pages} 页）" if self.max_pages else label
+
+    @property
     def label(self) -> str:
         label = str(self.thread_id or self.url_or_id)
         return f"B岛 {label}" if self.resolved_site == "bog" else label
 
     def to_dict(self) -> dict:
-        """存进配置文件的形态。饼干筛选一律写成 ``hashes``（v0.13.49 起统一）。
-
-        历史上这里写的是 ``include_hashes``，与监控列表导入导出文件里的 ``hashes``
-        两个名字并存过一阵；``from_dict`` 两个都认，写只写一个。
-        """
+        """保存时统一使用 hashes，读取时兼容旧的 include_hashes。"""
         record = {
             "url_or_id": self.url_or_id,
             "scope": self.scope,
@@ -103,14 +101,16 @@ class WatchTarget:
     @classmethod
     def from_dict(cls, data: dict) -> "WatchTarget":
         image_mode = str(data.get("image_mode") or "embed")
+        # 旧版未注明格式的目录图片仍按内嵌处理。
+        if image_mode == "folder" and data.get("format_key") not in ("html", "markdown"):
+            image_mode = "embed"
         raw_hashes = data.get("hashes", data.get("include_hashes"))
         return cls(
             url_or_id=str(data.get("url_or_id") or ""),
             scope=str(data.get("scope") or "all"),
             format_key=str(data.get("format_key") or "html"),
             include_hashes=[str(h) for h in (raw_hashes or [])],
-            # 监控历史格式不支持目录图片；保留旧的降级行为。
-            image_mode=image_mode if image_mode in ("embed", "url", "drop", "dir") else "embed",
+            image_mode=image_mode if image_mode in ("embed", "url", "drop", "dir", "folder") else "embed",
             max_pages=_target_max_pages(data.get("max_pages")),
             site=str(data.get("site") or "auto"),
         )
@@ -129,6 +129,7 @@ class WatchResult:
     first_run: bool = False
     reason: str = ""
     error: str = ""
+    image_note: str = ""
 
     @property
     def update_label(self) -> str:
@@ -146,15 +147,15 @@ class WatchResult:
 
 
 def target_key(target: WatchTarget) -> str:
-    """监控条目的唯一键。
-
-    同一个串可以按不同格式/范围各监控一份，因此键里必须带上这些设置，
-    否则第二种格式会因为"缓存里已是最新"而被永久跳过。
-    """
+    """同一串按站点、页数上限、筛选条件、格式和图片模式分别记录导出结果。"""
     hashes = "-".join(sorted(target.include_hashes)) or "-"
     thread_key = str(target.thread_id)
     if target.resolved_site != "xdao":
         thread_key = f"{target.resolved_site}_{thread_key}"
+    # 页数跟在串号后面，避免与末尾的饼干筛选值重名。不限页时沿用原键。
+    limit = _target_max_pages(target.max_pages)
+    if limit:
+        thread_key = f"{thread_key}_p{limit}"
     return f"{thread_key}-{target.scope}-{target.format_key}-{target.image_mode}-{hashes}"
 
 
@@ -169,7 +170,10 @@ def load_export_state(cache_dir: Path, target: WatchTarget) -> dict:
         return target._unsaved[1]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        # 旧版限页记录可能仍占用全串规则的文件名，不能据此覆盖旧成品。
+        if not isinstance(data, dict) or data.get("max_pages", 0) != _target_max_pages(target.max_pages):
+            return {}
+        return data
     except (OSError, ValueError, RecursionError):
         return {}
 
@@ -177,12 +181,16 @@ def load_export_state(cache_dir: Path, target: WatchTarget) -> dict:
 def save_export_state(
     cache_dir: Path, target: WatchTarget, posts: int, exports: int, *, receipt: dict | None = None,
 ) -> None:
-    path = _export_state_path(cache_dir, target)
     record = target.to_dict()
     record.update(thread_id=target.thread_id, posts=posts, exports=exports,
                   exported_at=time.strftime("%Y-%m-%d %H:%M:%S"))
     if receipt is not None:
         record["receipt"] = receipt
+    _write_export_state(cache_dir, target, record)
+
+
+def _write_export_state(cache_dir: Path, target: WatchTarget, record: dict) -> None:
+    path = _export_state_path(cache_dir, target)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with staged_output(path) as part:
@@ -204,10 +212,13 @@ def check_once(
     font_size: int | None = None,
     page_workers: int | None = None,
     stop_event: threading.Event | None = None,
+    *,
+    use_cache: bool = True,
 ) -> WatchResult:
     """检查一个串并按需导出（有更新才写文件）。
 
     复用完整缓存且导出范围包含末页时，verify_cached 会额外检查末页是否有编辑。
+    关闭缓存后每次重新请求所选范围，重新启用时先刷新分页。
     target.max_pages 为 0 时使用默认安全上限。抓页并发数和排版选项沿用导出设置。
     取消操作抛出 ExportCancelled，不计入监控错误。
     """
@@ -215,14 +226,28 @@ def check_once(
     result = WatchResult(target=target)
     cache_dir = Path(cache_dir) if cache_dir else default_cache_dir()
     try:
+        state = load_export_state(cache_dir, target)
+        previous = state.get("receipt")
+        if not isinstance(previous, dict):
+            previous = {}
+        refresh = bool(previous.get("refresh_pages"))
         fetcher = CachedThreadFetcher(
             client,
+            use_cache=use_cache,
             cache_dir=cache_dir,
             progress=progress,
             page_workers=page_workers,
             stop=stop_event,
         )
         fetch_options = {"max_pages": target.max_pages, "verify_cached": verify_cached}
+        pages, replies = previous.get("pages"), previous.get("replies")
+        if type(pages) is int and pages > 0 and type(replies) is int and replies > 0:
+            tail = previous.get("tail")
+            if not isinstance(tail, list) or not all(type(pid) is int and pid > 0 for pid in tail):
+                tail = []
+            fetch_options["previous_export"] = PreviousExport(pages, replies, frozenset(tail))
+        if use_cache and refresh:
+            fetch_options["refresh_pages"] = True
         if target.site != "auto":
             fetch_options["site"] = target.site
         fetched = fetcher.fetch(target.url_or_id, **fetch_options)
@@ -258,23 +283,38 @@ def check_once(
             target.state = "无内容"
             return result
 
-        state = load_export_state(cache_dir, target)
         exports = state.get("exports")
         if type(exports) is int and exports >= 0:
             target.exports = exports
-        previous = state.get("receipt")
-        if not isinstance(previous, dict):
-            previous = {}
         receipt = watch_output.snapshot(thread, scope_posts, target.format_key, font_size, pdf_options, stop_event)
+        refresh_next = not use_cache or bool(getattr(fetched, "cache_warning", ""))
+        if refresh_next:
+            receipt["refresh_pages"] = True
         updated, result.new_posts, result.edited_posts = watch_output.changes(previous, receipt)
         expected, template, slot, owned = watch_output.choose_output(
-            thread, Path(output_dir), target.format_key, previous,
+            thread, Path(output_dir), target.format_key, previous, image_mode=target.image_mode,
         )
-        if not updated and owned:
+        folder = target.image_mode == "folder" and target.format_key in ("html", "markdown")
+        repair = False
+        if folder and not updated and owned:
+            missing_count = previous.get("missing_images")
+            retry_after = previous.get("image_retry_after")
+            if type(missing_count) is int and missing_count > 0:
+                now = time.time()
+                repair = not (type(retry_after) in (int, float) and now < retry_after <= now + _IMAGE_RETRY_SECONDS)
+                if not repair:
+                    result.image_note = f"，缺图 {missing_count} 张，等待重试"
+            else:
+                repair = not watch_output.folder_intact(expected, previous, stop_event)
+        if not updated and owned and not repair:
+            # 重建分页不算导出，保留原文件的时间和导出次数。
+            if refresh != refresh_next:
+                previous["refresh_pages"] = refresh_next
+                _write_export_state(cache_dir, target, state)
             target.last_export_path = str(expected)
             target.last_check = time.time()
             target.last_error = ""
-            target.state = f"无更新（{result.total_posts} 楼）"
+            target.state = f"无更新（{result.total_posts} 楼）{result.image_note}"
             result.reason = target.state
             return result
 
@@ -296,15 +336,33 @@ def check_once(
             font_size=font_size,
             **options,
         )
-        path = exporter.save(
-            thread,
-            target.scope,
-            Path(output_dir),
-            include_hashes=target.include_hashes,
-        )
+        if repair:
+            exporter.require_complete_images = True
+        try:
+            path = exporter.save(
+                thread, target.scope, Path(output_dir), include_hashes=target.include_hashes,
+            )
+        except ImageRepairFailed:
+            cancel.check(stop_event)
+            missing_count = len(exporter.missing_images)
+            previous.update(missing_images=missing_count, image_retry_after=time.time() + _IMAGE_RETRY_SECONDS,
+                            refresh_pages=refresh_next)
+            _write_export_state(cache_dir, target, state)
+            raise XdaoError(f"缺图 {missing_count} 张，已保留原文档。30 分钟后再试。") from None
+        if folder:
+            if exporter.saved_images:
+                receipt["images"] = [watch_output.image_stamp(name, size) for name, size in exporter.saved_images.items()]
+            if exporter.missing_images:
+                receipt["missing_images"] = len(exporter.missing_images)
+                result.image_note = f"，缺图 {len(exporter.missing_images)} 张，下次检查时重试"
         if target.format_key == "pdf" and path.suffix.lower() != ".pdf":
             raise XdaoError(f"PDF 渲染失败，已改存 {path.name}。下次检查将重试 PDF。")
-        receipt.update(slot=slot, file=watch_output.file_stamp(path))
+        pages = getattr(fetched.meta, "pages", 0)
+        receipt.update(slot=slot, file=watch_output.file_stamp(path),
+                       pages=pages, replies=getattr(fetched.meta, "reply_count", None))
+        if (thread.site == "xdao" and pages > 1 and not getattr(fetched, "truncated", False)
+                and target.scope == "all" and not target.include_hashes):
+            receipt["tail"] = [p.id for p in scope_posts if p.page == pages]
         result.exported = path
         result.changed = True
         result.first_run = not previous and not state.get("posts")
@@ -313,7 +371,7 @@ def check_once(
         save_export_state(cache_dir, target, len(thread.posts), target.exports, receipt=receipt)
         target.last_check = time.time()
         target.last_error = ""
-        target.state = f"已导出 {len(scope_posts)} 楼"
+        target.state = f"已导出 {len(scope_posts)} 楼{result.image_note}"
         if not result.first_run:
             target.state = f"{result.update_label}，{target.state}"
         return result
@@ -345,6 +403,7 @@ def watch_forever(
     page_workers: int | None = None,
     *,
     wait_first: bool = False,
+    use_cache: bool = True,
 ) -> None:
     """后台循环：每 interval 秒检查一轮，直到 stop_event 被设置。
 
@@ -369,7 +428,7 @@ def watch_forever(
                 result = check_once(
                     client, target, output_dir, cache_dir=cache_dir, verify_cached=verify_cached,
                     browser_path=browser_path, pdf_options=pdf_options, font_size=font_size,
-                    page_workers=page_workers, stop_event=stop_event,
+                    page_workers=page_workers, stop_event=stop_event, use_cache=use_cache,
                 )
             except cancel.ExportCancelled:
                 return
@@ -382,17 +441,13 @@ def watch_forever(
 
 
 def notify_result(notifier: "Notifier | None", result: WatchResult) -> bool:
-    """有更新时为一次监控结果发通知；返回值只用于测试与日志。
-
-    「首次导出」不提醒：那是用户自己刚加的监控，把 10 个串一次性导出时
-    弹 10 条通知只会烦人。只有**确实出现了新楼层**才值得打断用户。
-    """
+    """仅在首次导出后新增楼层且写入成功时发送通知。"""
     if notifier is None or not result.ok or not result.changed:
         return False
     if result.first_run or result.new_posts <= 0:
         return False
     title = "串有更新，已自动导出" if result.exported else "串有更新"
-    body = message_for(result.target.label, result.new_posts, result.total_posts, result.exported)
+    body = message_for(result.target.rule_label, result.new_posts, result.total_posts, result.exported)
     return bool(notifier.notify(title, body, key=target_key(result.target)))
 
 
@@ -403,5 +458,5 @@ def describe_targets(targets: list[WatchTarget]) -> str:
     parts = []
     for target in targets:
         _, ext, _ = EXPORTERS.get(target.format_key, EXPORTERS["html"])
-        parts.append(f"No.{target.label}{ext}")
+        parts.append(f"{target.rule_label}{ext}")
     return f"监控 {len(targets)} 个串：" + "、".join(parts)

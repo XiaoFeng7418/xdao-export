@@ -1,8 +1,4 @@
-"""监控列表导入 / 导出的用例。
-
-一份能搬移的列表文件，两条硬需求：**导出的东西能原样读回来**、
-**坏文件、坏条目都不许把程序带崩**（这是用户手改得动的文件）。
-"""
+"""监控列表的导入导出、格式兼容和错误处理测试。"""
 
 from __future__ import annotations
 
@@ -35,7 +31,7 @@ def write_payload(path: Path, payload) -> Path:
 
 
 def test_export_then_read_gives_back_the_same_settings(tmp_path, list_file):
-    """导出一份读回来，每条监控的设置必须一字不差。"""
+    """导出后重新读取应保留各条目的监控配置。"""
     targets = [
         target(),
         target(url_or_id="7009999", scope="po", format_key="txt", image_mode="url"),
@@ -56,10 +52,10 @@ def test_export_then_read_gives_back_the_same_settings(tmp_path, list_file):
 
 
 def test_export_then_read_keeps_max_pages(list_file):
-    """「最多页数」是 v0.16.0 新加进条目的设置：导出再导入必须原样保留。"""
+    """保留显式设置的页数上限和默认值 0。"""
     targets = [
         target(url_or_id="7001234", max_pages=2),
-        target(url_or_id="7002000", max_pages=0),  # 0＝不限，也是有意义的值
+        target(url_or_id="7002000", max_pages=0),  # 使用默认安全上限。
     ]
     watch_list.export_targets(targets, list_file)
     back = watch_list.read_targets(list_file)
@@ -67,11 +63,7 @@ def test_export_then_read_keeps_max_pages(list_file):
 
 
 def test_export_does_not_carry_runtime_state(list_file):
-    """跑出来的状态不跟着走。
-
-    ``last_export_path`` 要是搬过去，导入方第一轮会跳过「该导出但还没导出过」
-    的那次导出 —— 而缓存目录在另一台机器上根本不存在。
-    """
+    """导入后应重新检查，避免沿用原目录的导出状态和路径。"""
     src = target()
     src.state = "无更新（12 楼）"
     src.last_check = 1234567890.0
@@ -116,18 +108,18 @@ def test_export_empty_list_is_still_a_valid_file(list_file):
 
 
 def test_export_keeps_chinese_readable(list_file):
-    """中文网址按原样写，不转成 \\uXXXX —— 用户要能直接改这份文件。"""
+    """JSON 中的网址保留中文原文。"""
     watch_list.export_targets([target(url_or_id="https://www.nmbxd1.com/t/7001?名字=测试")], list_file)
     assert "名字=测试" in list_file.read_text(encoding="utf-8")
 
 
 def test_suggested_filename_has_a_date_and_the_right_suffix():
-    name = watch_list.suggested_filename(stamp=1759267200.0)  # 2025-10-01 本地时间
+    name = watch_list.suggested_filename(stamp=1759267200.0)  # 固定时间，避免依赖当前日期。
     assert name.endswith(watch_list.FILE_SUFFIX)
     assert "2025" in name
 
 
-# ---------- 导入：文件层面的坏情况 ----------
+# ---------- 文件校验 ----------
 
 
 def test_missing_file_says_so_in_chinese(tmp_path):
@@ -165,7 +157,7 @@ def test_newer_schema_is_refused_instead_of_guessed(list_file):
 
 
 def test_schema_may_be_absent_for_handmade_files(list_file):
-    """手写的文件常常没有 schema 这一段，能读的就读，不必非要它。"""
+    """允许导入未声明 schema 的列表。"""
     write_payload(list_file, {"targets": [{"url_or_id": "7001234"}]})
     assert watch_list.read_targets(list_file)[0].thread_id == 7001234
 
@@ -181,14 +173,14 @@ def test_oversized_file_is_refused_before_reading(tmp_path, monkeypatch):
 
 def test_non_utf8_file_is_reported(tmp_path):
     broken = tmp_path / "gbk.json"
-    # GBK 里的「列」是 0xC1 0xD0 —— 在 UTF-8 里这是非法的首字节组合。
+    # “列”的 GBK 编码 0xC1 0xD0 无法按 UTF-8 解码。
     broken.write_bytes('{"targets": [], "备注": "列表"}'.encode("gbk"))
     with pytest.raises(watch_list.WatchListError) as excinfo:
         watch_list.read_targets(broken)
     assert "UTF-8" in str(excinfo.value)
 
 
-# ---------- 导入：条目层面的坏情况 ----------
+# ---------- 条目校验 ----------
 
 
 def test_bad_entries_are_skipped_and_good_ones_kept(list_file):
@@ -227,11 +219,7 @@ def test_skipped_entries_say_which_one_it_was(list_file):
 
 
 def test_thread_id_is_recomputed_not_trusted(list_file):
-    """文件里的 thread_id 与网址不一致时，以网址为准。
-
-    监控键是按串号拼的，信了被改过的串号，一份状态就会挂到另一个串上，
-    表现是「明明有新回复却一直报无更新」—— 只看文件看不出来。
-    """
+    """网址与 thread_id 冲突时，按网址确定监控的串号。"""
     write_payload(
         list_file,
         {"targets": [{"url_or_id": "https://www.nmbxd1.com/t/7001234", "thread_id": 8000000}]},
@@ -241,7 +229,7 @@ def test_thread_id_is_recomputed_not_trusted(list_file):
 
 
 def test_entry_without_url_uses_the_thread_id_alone(list_file):
-    """只写了串号也要能读 —— 手写文件时最常见的就是只写一个号。"""
+    """兼容仅提供 thread_id 的条目。"""
     write_payload(list_file, {"targets": [{"thread_id": 7001234}]})
     result = watch_list.import_targets([], list_file)
     assert result.added[0].thread_id == 7001234
@@ -249,13 +237,13 @@ def test_entry_without_url_uses_the_thread_id_alone(list_file):
 
 
 def test_missing_max_pages_means_unlimited(list_file):
-    """老版本导出的文件没有 max_pages —— 读回来按「不限」处理，不能当成坏条目。"""
+    """旧版条目缺少 max_pages 时默认为 0，使用安全上限。"""
     write_payload(list_file, {"targets": [{"url_or_id": "7001234"}]})
     assert watch_list.import_targets([], list_file).added[0].max_pages == 0
 
 
 def test_max_pages_accepts_digits_as_text(list_file):
-    """手改文件时页数常被写成字符串；能认的就认。"""
+    """页数上限可用数字字符串表示，允许首尾空格。"""
     write_payload(
         list_file,
         {
@@ -283,14 +271,14 @@ def test_bare_number_as_url_is_kept_as_is(list_file):
 
 
 def test_url_that_cannot_be_parsed_but_has_a_thread_id(list_file):
-    """网址写得不成样子但串号还在：补一个站点标准网址，别丢这条。"""
+    """网址无效且串号可用时，按串号重建站点网址。"""
     write_payload(list_file, {"targets": [{"url_or_id": "随便写的", "thread_id": 7001234}]})
     result = watch_list.import_targets([], list_file)
     assert result.added[0].url_or_id == "https://www.nmbxd1.com/t/7001234"
 
 
 def test_hashes_accept_a_comma_separated_string(list_file):
-    """手写时常常写成一个字符串；逗号分隔认，整段当一块饼干不认。"""
+    """饼干筛选字符串兼容中英文逗号混用。"""
     write_payload(list_file, {"targets": [{"url_or_id": "7001234", "hashes": "AAA, BBB，CCC"}]})
     result = watch_list.import_targets([], list_file)
     assert result.added[0].include_hashes == ["AAA", "BBB", "CCC"]
@@ -316,11 +304,11 @@ def test_format_and_scope_are_case_insensitive(list_file):
     assert (got.format_key, got.scope) == ("pdf", "po")
 
 
-# ---------- 导入：合并语义 ----------
+# ---------- 合并与去重 ----------
 
 
 def test_import_merges_instead_of_replacing(list_file):
-    """手上那份列表是用户自己攒的，导入只做「并进来」。"""
+    """合并时仅将新增条目列入 added。"""
     existing = [target(url_or_id="7001111")]
     write_payload(list_file, {"targets": [{"url_or_id": "7002222"}]})
     result = watch_list.import_targets(existing, list_file)
@@ -328,7 +316,7 @@ def test_import_merges_instead_of_replacing(list_file):
 
 
 def test_same_thread_with_another_format_is_a_new_entry(list_file):
-    """同一个串按不同格式各监控一份是允许的，去重不能只看串号。"""
+    """同一串采用不同导出格式时应分别监控。"""
     existing = [target(url_or_id="7001234", format_key="html")]
     write_payload(list_file, {"targets": [{"url_or_id": "7001234", "format_key": "txt"}]})
     result = watch_list.import_targets(existing, list_file)
@@ -341,17 +329,11 @@ def test_exact_duplicate_is_skipped_with_a_reason(list_file):
     write_payload(list_file, {"targets": [{"url_or_id": "7001234", "format_key": "html"}]})
     result = watch_list.import_targets(existing, list_file)
     assert result.added == []
-    assert len(result.skipped) == 1
-    assert "已经有了" in result.skipped[0][0]
+    assert result.skipped == [("已存在相同的监控规则", "No.7001234")]
 
 
 def test_entries_that_match_the_existing_list_are_reported_as_duplicates(list_file):
-    """「已经有了」的条目要单独留一份出来。
-
-    「用文件替换现有列表」时，这些条目是**要留下来的**：调用方只拿 ``added``
-    去替换的话，它们会因为不属于 ``added`` 而被丢掉，列表直接被清空
-    （实际运行中遇到过：文件里那条现在就在监控，替换之后一条不剩）。
-    """
+    """与现有配置相同的条目应列入 duplicates，供替换列表时保留。"""
     existing = [target(url_or_id="7001234", format_key="html", scope="all")]
     write_payload(list_file, {"targets": [{"url_or_id": "7001234", "format_key": "html"}]})
     result = watch_list.import_targets(existing, list_file)
@@ -373,7 +355,28 @@ def test_duplicates_inside_one_file_are_collapsed(list_file):
     )
     result = watch_list.import_targets([], list_file)
     assert len(result.added) == 1
-    assert len(result.skipped) == 1
+    assert result.duplicates == []
+    assert result.skipped == [("文件中重复的监控规则", "No.7001234")]
+
+
+def test_replace_keeps_one_copy_of_each_existing_and_new_rule(list_file):
+    """替换清单时，已有规则和新增规则都只保留文件中的第一条。"""
+    existing = [target(url_or_id="7001234"), target(url_or_id="7009999")]
+    url = "https://www.nmbxd1.com/t/7001234"
+    entries = [
+        {"url_or_id": url},
+        {"url_or_id": "7001234", "format_key": "txt"},
+        {"url_or_id": "7001234"},
+        {"url_or_id": url, "format_key": "txt"},
+        {"url_or_id": url},
+    ]
+    write_payload(list_file, {"targets": entries})
+    result = watch_list.import_targets(existing, list_file)
+    assert result.total == len(entries)
+    assert [(t.url_or_id, t.format_key) for t in result.duplicates] == [(url, "html")]
+    assert [(t.url_or_id, t.format_key) for t in result.added] == [("7001234", "txt")]
+    assert result.skipped[0] == (watch_list.EXISTING_RULE, "No.7001234")
+    assert result.skipped[1:] == [("文件中重复的监控规则", "No.7001234")] * 3
 
 
 def test_empty_file_imports_nothing_and_says_zero(list_file):
@@ -389,14 +392,14 @@ def test_summary_mentions_skips(list_file):
     assert result.summary == "新增 1 条，跳过 1 条"
 
 def test_watch_entry_accepts_the_folder_image_mode() -> None:
-    """监控条目也认第四种图片模式（HTML 目标才用得上，但值本身是合法的）。"""
+    """监控配置支持将图片保存到单独目录。"""
     from xdao.watch_list import target_from_entry
 
     got = target_from_entry({"url_or_id": "7001234", "image_mode": "folder"})
     assert got.image_mode == "folder"
 
 
-# ---------- Site-aware optional fields keep schema 1 compatible ----------
+# ---------- 可选站点字段与旧版列表兼容性 ----------
 
 
 def test_watch_list_roundtrips_bog_urls_and_explicit_numeric_ids(list_file) -> None:
@@ -419,7 +422,8 @@ def test_watch_list_merges_same_number_from_different_sites(list_file) -> None:
     ]})
     result = watch_list.import_targets([], list_file)
     assert len(result.added) == 2
-    assert len(result.duplicates) == 1
+    assert result.duplicates == []
+    assert result.skipped == [("文件中重复的监控规则", "B岛 12345678")]
     assert {item.resolved_site for item in result.added} == {"xdao", "bog"}
 
 
