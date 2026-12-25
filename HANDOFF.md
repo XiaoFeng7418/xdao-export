@@ -40,10 +40,10 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 3783 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 3796 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 8 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中经典界面相关的 412 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py`）
+其中经典界面相关的 416 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py`）
 在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。下面那张测试表的数字由 `tests/test_docs_facts.py`
 对着真实收集数把关：加删测试文件、用例数量变了，它就会红，照报红的位置改表即可。
 
@@ -98,7 +98,7 @@ xdao-export/
 │  ├─ __init__.py          共享夹具：FakeClient、make_post、sample_thread
 │  ├─ conftest.py          测试夹具 + 两侧硬守卫：用户配置只读、白名单外跳过即失败
 │  ├─ test_bog_cache.py    B 岛分页归一化、尾页刷新、多图缓存与跨站点键隔离（7）
-│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（129）
+│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（135）
 │  ├─ test_cache_cleanup.py 经典版缓存识别、混合目录和监控记录保护（15）
 │  ├─ test_cdp.py          CDP 协议层：帧编解码、握手校验、调试接口重试、挑页面标签、命令配对与断线（111）
 │  ├─ test_client.py       客户端层：Cookie 管理、登录跳转页、userhash 解析、验证码体解包、deflate 解压、API 前缀缓存、并发节流与图片落盘（72）
@@ -142,7 +142,7 @@ xdao-export/
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（46）
 │  ├─ test_epub.py         EPUB，含书名兜底、正文链接、图片识别与分批内嵌（50）
 │  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（9）
-│  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（39）
+│  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（42）
 │  ├─ test_partial_files.py 部分文件命名、合并保存、图片目录和已有文件保护（36）
 │  ├─ test_human.py        时长文案：秒 / 分 / 小时，坏值与负数当 0（18）
 │  ├─ test_dpi.py          高分屏：探测与夹取、间距与左栏随 DPI 变大、字号不随 DPI（10）
@@ -156,7 +156,7 @@ xdao-export/
 │  ├─ test_pdf_render.py   PDF 真机渲染 4 条（默认跳过，`XDAO_PDF_TEST=1`）
 │  ├─ test_updater.py      一键升级：下载、解压、候选版自检、计划、换目录、清理（60）
 │  ├─ test_settings.py     配置读写、成品已存在就跳过开关、合并导出开关、同时抓页数与老配置迁移、没有 tkinter 也能读配置（131）
-│  ├─ test_settings_layout.py 设置窗口滚动与经典版启动偏好（7）
+│  ├─ test_settings_layout.py 设置窗口滚动与经典版启动偏好（11）
 │  ├─ test_live_notify.py  真机通知（1，默认跳过）
 │  ├─ test_theme.py        配色/字体/间距/ttk 样式、Card 拉伸（38，需真 Tk）
 │  ├─ test_widgets.py      自绘控件：圆角矩形、徽章、输入框、链接、进度条（61，需真 Tk）
