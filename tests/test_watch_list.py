@@ -135,6 +135,16 @@ def test_not_json_is_reported_with_the_line_number(list_file):
     assert "不是有效的 JSON" in str(excinfo.value)
 
 
+def test_json_integer_limit_reports_a_file_error(list_file, monkeypatch):
+    def reject_integer(text):
+        raise ValueError("Exceeds the limit for integer string conversion")
+
+    write_payload(list_file, {"targets": [{"thread_id": 123}]})
+    monkeypatch.setattr(watch_list.json, "loads", reject_integer)
+    with pytest.raises(watch_list.WatchListError, match="整数"):
+        watch_list.read_targets(list_file)
+
+
 def test_json_but_not_an_object(list_file):
     write_payload(list_file, [1, 2, 3])
     with pytest.raises(watch_list.WatchListError) as excinfo:
@@ -243,21 +253,25 @@ def test_missing_max_pages_means_unlimited(list_file):
 
 
 def test_max_pages_accepts_digits_as_text(list_file):
-    """页数上限可用数字字符串表示，允许首尾空格。"""
+    """页数支持全角数字，空值沿用默认上限。"""
     write_payload(
         list_file,
         {
             "targets": [
                 {"url_or_id": "7001234", "max_pages": "3"},
                 {"url_or_id": "7002000", "max_pages": " 0 "},
+                {"url_or_id": "7002001", "max_pages": "０"},
+                {"url_or_id": "7002002", "max_pages": " １２ "},
+                {"url_or_id": "7002003", "max_pages": " "},
+                {"url_or_id": "7002004", "max_pages": None},
             ]
         },
     )
     result = watch_list.import_targets([], list_file)
-    assert [t.max_pages for t in result.added] == [3, 0]
+    assert [t.max_pages for t in result.added] == [3, 0, 0, 12, 0, 0]
 
 
-@pytest.mark.parametrize("bad", ["很多", -1, 2.5, True, [2]])
+@pytest.mark.parametrize("bad", ["很多", -1, 2.5, True, [2], "1_2", "+2", "-0", "2.0", 2.0, False])
 def test_bad_max_pages_is_skipped_with_a_reason(list_file, bad):
     write_payload(list_file, {"targets": [{"url_or_id": "7001234", "max_pages": bad}]})
     result = watch_list.import_targets([], list_file)
@@ -391,6 +405,7 @@ def test_summary_mentions_skips(list_file):
     result = watch_list.import_targets([], list_file)
     assert result.summary == "新增 1 条，跳过 1 条"
 
+
 def test_watch_entry_accepts_the_folder_image_mode() -> None:
     """监控配置支持将图片保存到单独目录。"""
     from xdao.watch_list import target_from_entry
@@ -412,6 +427,62 @@ def test_watch_list_roundtrips_bog_urls_and_explicit_numeric_ids(list_file) -> N
     assert [item.resolved_site for item in back] == ["bog", "bog"]
     assert [item.thread_id for item in back] == [12345678, 7001235]
     assert json.loads(list_file.read_text(encoding="utf-8"))["schema"] == 1
+
+
+def test_short_bog_urls_keep_the_site_and_page_when_imported(list_file):
+    url = "https://bog.ac/t/12/3?tag=test"
+    write_payload(list_file, {"targets": [
+        {"url_or_id": url, "thread_id": 345},
+        {"url_or_id": "12"},
+        {"url_or_id": "https://bog.ac/t/12"},
+    ]})
+    result = watch_list.import_targets([], list_file)
+    assert [(t.url_or_id, t.resolved_site, t.thread_id) for t in result.added] == [
+        (url, "bog", 12), ("12", "xdao", 12),
+    ]
+    assert result.skipped == [("文件中重复的监控规则", "B岛 12")]
+    watch_list.export_targets(result.added, list_file)
+    assert [target_key(t) for t in watch_list.read_targets(list_file)] == [target_key(t) for t in result.added]
+
+
+@pytest.mark.parametrize("url,site,expected", [
+    ("broken", "auto", "https://www.nmbxd1.com/t/456"),
+    ("https://bog.ac/t/789/0", "bog", "https://bog.ac/t/456"),
+])
+def test_bad_url_is_rebuilt_from_the_legacy_number_and_site(url, site, expected):
+    entry = {"url_or_id": url, "site": site, "thread_id": "456"}
+    item = watch_list.target_from_entry(entry)
+    assert item.url_or_id == expected and item.thread_id == 456 and item.site == site
+    del entry["thread_id"]
+    with pytest.raises(watch_list.WatchListError, match="串号"):
+        watch_list.target_from_entry(entry)
+
+
+@pytest.mark.parametrize("url,site", [
+    ("https://bog.ac/t/789", "xdao"),
+    ("https://www.nmbxd1.com/t/789", "bog"),
+    ("https://bog.ac/t/789/0", "auto"),
+    ("other.example/t/789", "auto"),
+])
+def test_watch_import_never_reassigns_a_conflicting_url_to_another_site(list_file, url, site):
+    write_payload(list_file, {"targets": [
+        {"url_or_id": url, "site": site, "thread_id": 789},
+        {"url_or_id": "123"},
+    ]})
+    result = watch_list.import_targets([], list_file)
+    assert [t.thread_id for t in result.added] == [123]
+    assert len(result.skipped) == 1 and "站点" in result.skipped[0][0]
+
+
+def test_invalid_legacy_ids_do_not_block_the_remaining_entries(list_file):
+    bad = [True, 0, -1, 123.5, "123.5", "https://other.example/t/123", [123], {"id": 123}]
+    entries = [{"thread_id": value} for value in bad]
+    entries.append({"url_or_id": "²"})
+    entries.extend([{"thread_id": "12", "site": "bog"}, {"url_or_id": "broken", "thread_id": 12}])
+    write_payload(list_file, {"targets": entries})
+    result = watch_list.import_targets([], list_file)
+    assert len(result.skipped) == len(entries) - 2
+    assert [(t.resolved_site, t.thread_id) for t in result.added] == [("bog", 12), ("xdao", 12)]
 
 
 def test_watch_list_merges_same_number_from_different_sites(list_file) -> None:

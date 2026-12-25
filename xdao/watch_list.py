@@ -10,21 +10,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .cache import parse_thread_id
 from .exporters import EXPORTERS
+from .settings import parse_max_pages
 from .sites import get_site_adapter, resolve_thread_ref
 from .watcher import WatchTarget, target_key
 
-#: 兼容未声明 schema 的列表。显式声明时版本必须匹配。
+# 未声明 schema 的旧列表仍可导入。
 SCHEMA_VERSION = 1
-
-#: 文件后缀（界面文件对话框与命令行提示共用）。
 FILE_SUFFIX = ".json"
-
-#: 读取前检查文件大小，限制一次性加载 JSON 的内存开销。
 MAX_FILE_BYTES = 10 * 1024 * 1024
-
-#: 替换列表时仅保留与现有配置匹配的首条规则。
 EXISTING_RULE = "已存在相同的监控规则"
 
 _SCOPES = ("all", "po")
@@ -74,15 +68,26 @@ def _normalize_text(value: object) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _clean_url(raw: object, thread_id: int, site: str = "auto") -> str:
-    """保留可解析的网址。缺省时显示串号，网址损坏时按站点和串号重建。"""
+def _clean_url(raw: str | int | None, thread_id: object, site: str = "auto") -> str:
+    """优先保留有效网址或串号。旧列表可用独立的 thread_id 恢复地址。"""
     text = _normalize_text(raw)
-    if not text:
-        return str(thread_id)
-    if parse_thread_id(text) is not None:
+    if resolve_thread_ref(raw, site=site) is not None:
         return text
-    ref = resolve_thread_ref(thread_id, site=site)
-    return get_site_adapter(ref.site).thread_url(thread_id)
+
+    if site != "auto" and resolve_thread_ref(raw) is not None:
+        raise WatchListError(f"串网址与指定站点 {site} 不符。")
+    if site == "auto" and "/" in text:
+        raise WatchListError("无法从网址确认站点，请检查串号和链接。")
+    number = _normalize_text(thread_id)
+    ref = resolve_thread_ref(number, site=site) if number.isdecimal() else None
+    if ref is None:
+        raise WatchListError(f"无法解析串号：{text or number or '(空)'}")
+    if text:
+        url = get_site_adapter(ref.site).thread_url(ref.thread_id)
+        # 部分短串号只支持数字形式。
+        if resolve_thread_ref(url, site=site) == ref:
+            return url
+    return str(ref.thread_id)
 
 
 def _clean_hashes(raw: object) -> list[str] | None:
@@ -102,31 +107,19 @@ def _clean_max_pages(raw: object) -> int | None:
     """缺省为 0，使用默认安全上限。无效值返回 None。"""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return 0
-    try:
-        pages = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return None
-    return pages if pages >= 0 else None
+    return parse_max_pages(raw)
 
 
 def target_from_entry(entry: dict) -> WatchTarget:
-    """校验单条配置并构造 WatchTarget，校验失败时抛出 WatchListError。
-
-    优先从 url_or_id 解析串号，解析失败时才使用 thread_id，避免监控状态关联到其他串。
-    """
+    """校验并还原一条监控规则。"""
     if not isinstance(entry, dict):
-        raise WatchListError("这一条不是一段配置（应该是一个 {} 包起来的小节）")
+        raise WatchListError("每条监控规则应为一个 JSON 对象。")
 
     site = _normalize_text(entry.get("site")).lower() or "auto"
     if site not in ("auto", "xdao", "bog"):
         raise WatchListError(f"站点无效：{site}（只能是 auto、xdao 或 bog）")
 
-    ref = resolve_thread_ref(entry.get("url_or_id"), site=site)
-    thread_id = ref.thread_id if ref is not None else None
-    if thread_id is None:
-        thread_id = parse_thread_id(entry.get("thread_id"))
-    if thread_id is None:
-        raise WatchListError(f"无法解析串号：{_normalize_text(entry.get('url_or_id')) or '(空)'}")
+    url_or_id = _clean_url(entry.get("url_or_id"), entry.get("thread_id"), site)
 
     scope = _normalize_text(entry.get("scope")).lower() or "all"
     if scope not in _SCOPES:
@@ -145,7 +138,7 @@ def target_from_entry(entry: dict) -> WatchTarget:
 
     hashes = _clean_hashes(entry.get("hashes", entry.get("include_hashes")))
     if hashes is None:
-        raise WatchListError("饼干筛选（hashes）应该是一个列表")
+        raise WatchListError("饼干筛选（hashes）应为列表或逗号分隔的字符串。")
 
     max_pages = _clean_max_pages(entry.get("max_pages"))
     if max_pages is None:
@@ -155,7 +148,7 @@ def target_from_entry(entry: dict) -> WatchTarget:
         )
 
     return WatchTarget(
-        url_or_id=_clean_url(entry.get("url_or_id"), thread_id, site),
+        url_or_id=url_or_id,
         scope=scope,
         format_key=format_key,
         include_hashes=hashes,
@@ -166,11 +159,7 @@ def target_from_entry(entry: dict) -> WatchTarget:
 
 
 def _target_record(target: WatchTarget) -> dict:
-    """按 WatchTarget.to_dict 的配置格式导出，并附上串号。
-
-    运行状态和导出路径仅在原缓存目录有效，迁移后需重新检查。
-    自 v0.13.49 起写入 hashes，导入时仍兼容 include_hashes。
-    """
+    """只导出监控规则和串号，运行状态和本地路径留在原目录。"""
     record = target.to_dict()
     record["thread_id"] = target.thread_id
     return record
@@ -198,7 +187,7 @@ def export_targets(
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         target_path.write_text(text, encoding="utf-8")
     except OSError as exc:
-        raise WatchListError(f"写不进去：{exc}") from exc
+        raise WatchListError(f"无法写入监控列表：{exc}") from exc
     return target_path
 
 
@@ -212,32 +201,33 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
     try:
         if source.stat().st_size > MAX_FILE_BYTES:
             raise WatchListError(
-                f"文件太大了（超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB），"
-                "多半不是监控列表 —— 请确认选对了文件。"
+                f"监控列表文件太大了，请选择不超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB 的文件。"
             )
         text = source.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise WatchListError(f"找不到这个文件：{source}") from exc
     except OSError as exc:
-        raise WatchListError(f"读不了这个文件：{exc}") from exc
+        raise WatchListError(f"无法读取监控列表：{exc}") from exc
     except UnicodeDecodeError as exc:
         raise WatchListError("无法读取监控列表。请使用 UTF-8 编码保存文件。") from exc
 
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise WatchListError(f"这个文件不是有效的 JSON（第 {exc.lineno} 行）：{exc.msg}") from exc
+        raise WatchListError(f"监控列表不是有效的 JSON（第 {exc.lineno} 行）：{exc.msg}") from exc
+    except ValueError as exc:
+        raise WatchListError("监控列表中的整数超出位数限制，请检查串号和页数上限。") from exc
 
     if not isinstance(payload, dict):
-        raise WatchListError("这个文件的顶层应该是一个 JSON 对象，不是列表或其它东西。")
+        raise WatchListError("监控列表的顶层应该是一个 JSON 对象。")
     raw_targets = payload.get("targets")
     if not isinstance(raw_targets, list):
-        raise WatchListError("这个文件里没有 targets 这一段，不像是本工具导出的监控列表。")
+        raise WatchListError("监控列表中没有 targets 数组。")
     schema = payload.get("schema")
     if schema is not None and schema != SCHEMA_VERSION:
         raise WatchListError(
             f"监控列表的格式版本为 {schema}，当前仅支持版本 {SCHEMA_VERSION}。"
-            "请用导出它的那个版本导入，或升级到更新的版本。"
+            "请使用与该文件格式兼容的版本导入。"
         )
 
     good: list[WatchTarget] = []

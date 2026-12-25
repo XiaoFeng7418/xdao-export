@@ -1207,11 +1207,13 @@ def test_parser_max_pages_accepts_zero_and_rejects_junk():
     """``--max-pages`` 认非负整数；0 表示默认安全上限，无效值报错。"""
     assert build_parser().parse_args(["50000001", "--max-pages", "0"]).max_pages == 0
     assert build_parser().parse_args(["50000001", "--max-pages", "3"]).max_pages == 3
-    assert build_parser().parse_args(["50000001"]).max_pages is None  # 没给就用配置
+    assert build_parser().parse_args(["50000001", "--max-pages", " ０３ "]).max_pages == 3
+    assert build_parser().parse_args(["50000001"]).max_pages is None
 
-    for bad in ("-1", "abc", "2.5", ""):
-        with pytest.raises(SystemExit):
+    for bad in ("-1", "abc", "2.5", "", "+2", "-0", "1_2", "²"):
+        with pytest.raises(SystemExit) as exc:
             build_parser().parse_args(["50000001", "--max-pages", bad])
+        assert exc.value.code == 2
 
 
 def test_parser_until_keeps_the_raw_value():
@@ -1647,7 +1649,7 @@ def test_exporter_gets_a_progress_printer(out_dir, monkeypatch, capsys):
     assert "    正在下载 6 张图片…" in capsys.readouterr().out
 
 
-# ---------- --input：从文件读串号清单（v0.20.0） ----------
+# --input 清单导入
 
 
 def test_parser_knows_the_input_option() -> None:
@@ -1700,6 +1702,43 @@ def test_input_file_deduplicates_against_the_command_line(out_dir, tmp_path, mon
 
     assert code == 0
     assert [call[0] for call in calls] == ["50000001", "7001006"]
+
+
+def test_input_file_merges_by_site_and_thread_id_in_auto_mode(artifacts_dir) -> None:
+    from main import _merge_thread_sources
+
+    listing = artifacts_dir / "清单.txt"
+    bog = "https://bog.ac/t/7001/2"
+    listing.write_text(f"{bog}\nhttps://www.nmbxd1.com/t/7001\n7002\n", encoding="utf-8")
+    args = build_parser().parse_args(["7001", "--input", str(listing)])
+
+    assert _merge_thread_sources(args) == (["7001", bog, "7002"], [])
+
+
+@pytest.mark.parametrize(
+    "site, url",
+    [("bog", "https://www.nmbxd1.com/t/7001"), ("xdao", "https://bog.ac/t/7001/2")],
+)
+@pytest.mark.parametrize("watch", [False, True])
+def test_input_file_site_conflict_stops_before_export_or_watch(
+    artifacts_dir, monkeypatch, capsys, site, url, watch
+):
+    def unexpected_client(*args, **kwargs):
+        pytest.fail("清单有误时不应创建网络客户端")
+
+    monkeypatch.setattr("xdao.client.XdaoClient", unexpected_client)
+    listing = artifacts_dir / "清单.txt"
+    listing.write_text(f"7001\n{url}\n", encoding="utf-8")
+    output = artifacts_dir / "导出"
+    args = ["7002", "--input", str(listing), "--site", site, "-o", str(output)]
+    if watch:
+        args.append("--watch")
+
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert "清单文件有误" in err and "第 2 行" in err
+    assert url in err and f"--site {site}" in err
+    assert not output.exists()
 
 
 def test_bad_input_file_stops_before_any_network(out_dir, tmp_path, monkeypatch, capsys) -> None:

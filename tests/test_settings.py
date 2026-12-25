@@ -402,6 +402,13 @@ def test_max_pages_accepts_integers_and_decimal_text(config_path: Path, value: o
     assert load_config(config_path).max_pages == 12
 
 
+def test_oversized_max_pages_are_rejected():
+    from xdao.settings import parse_max_pages
+
+    assert parse_max_pages("9" * 5000) is None
+    assert parse_max_pages(10**5000) is None
+
+
 @pytest.mark.parametrize(
     "bad",
     (

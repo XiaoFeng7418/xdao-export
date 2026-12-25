@@ -18,6 +18,7 @@ from .client import XdaoClient, XdaoError
 from .exporters import EXPORTERS, ThreadData, create_exporter
 from .exporters.base import ImageRepairFailed, staged_output
 from .notifications import Notifier, message_for
+from .settings import parse_max_pages
 from .sites import resolve_thread_ref
 
 # 首次缺图在下次检查时补抓，连续失败后再延长重试间隔。
@@ -26,11 +27,7 @@ _IMAGE_RETRY_SECONDS = 30 * 60
 
 def _target_max_pages(value) -> int:
     """无效的页数上限回退到 0，使用默认安全上限。"""
-    try:
-        pages = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return pages if pages > 0 else 0
+    return parse_max_pages(value) or 0
 
 
 @dataclass

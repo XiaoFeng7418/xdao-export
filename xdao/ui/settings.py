@@ -10,7 +10,7 @@ from .. import pdf_opts, theme
 from ..cache import PAGE_WORKERS_MAX
 from ..cache import until_thread_text as _until_thread_text  # noqa: F401 兼容原有导入路径
 from ..settings import (
-    DEFAULT_EXPORT_FONT_SIZE, DEFAULT_PAGE_WORKERS, EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings,
+    DEFAULT_EXPORT_FONT_SIZE, DEFAULT_PAGE_WORKERS, EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings, parse_max_pages,
 )
 from .scrolling import bind_scroll_area
 
@@ -77,11 +77,9 @@ def _max_pages_text(raw: str) -> int:
     text = str(raw or "").strip()
     if not text:
         return 0
-    if text.isdecimal():
-        try:
-            return int(text)
-        except ValueError:  # 超过 Python 的整数转换长度限制。
-            pass
+    pages = parse_max_pages(text)
+    if pages is not None:
+        return pages
     raise ValueError("「最多页数」请填写正整数，使用默认上限时留空或填 0。")
 
 

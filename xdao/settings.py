@@ -255,7 +255,7 @@ class AppSettings:
             image_mode if image_mode in ("embed", "url", "drop", "folder") else "embed"
         )
         self.pdf_browser = str(data.get("pdf_browser") or "")
-        self.max_pages = _max_pages(data.get("max_pages"), DEFAULT_MAX_PAGES)
+        self.max_pages = parse_max_pages(data.get("max_pages")) or DEFAULT_MAX_PAGES
         self.until_thread_id = _until_thread_id(
             data.get("until_thread_id"), DEFAULT_UNTIL_THREAD_ID
         )
@@ -388,12 +388,16 @@ def _as_int(value, fallback: int) -> int:
     return result if result >= 0 else fallback
 
 
-def _max_pages(value, fallback: int) -> int:
-    """只接受非负整数及十进制数字文本，避免把布尔值或小数转换成页数。"""
-    if type(value) is int:
-        return value if value >= 0 else fallback
-    text = value.strip() if isinstance(value, str) else ""
-    return _as_int(text, fallback) if text.isdecimal() else fallback
+def parse_max_pages(value: object) -> int | None:
+    """只接受非负整数或十进制数字文本。0 表示默认上限，无效值返回 None。"""
+    if type(value) is not int and not isinstance(value, str):
+        return None
+    from .sites import parse_thread_number
+
+    try:
+        return parse_thread_number(str(value).strip())
+    except ValueError:
+        return None
 
 
 def _until_thread_id(value, fallback: str) -> str:

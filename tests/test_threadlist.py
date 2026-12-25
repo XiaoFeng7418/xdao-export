@@ -1,4 +1,4 @@
-"""清单文件解析（v0.20.0）：命令行 --input 与界面「从文件…」共用这一套规则。"""
+"""命令行与图形界面共用的串号清单解析测试。"""
 
 from __future__ import annotations
 
@@ -47,6 +47,20 @@ def test_number_and_its_url_count_as_the_same_thread() -> None:
 def test_same_number_on_bog_and_xdao_remains_two_targets() -> None:
     bog_url = "https://bog.ac/t/12345678"
     assert parse_thread_list(f"12345678\n{bog_url}\n") == ["12345678", bog_url]
+
+
+def test_explicit_bog_deduplicates_numbers_and_links_in_input_order() -> None:
+    url = "https://bog.ac/t/7001/3"
+    assert parse_thread_list(f"{url}\n7002\n7001", site="bog") == [url, "7002"]
+    assert parse_thread_list(f"7001\n7002\n{url}", site="bog") == ["7001", "7002"]
+
+
+@pytest.mark.parametrize("url", ["nmbxd.com/t/7001.html", "/thread/7001"])
+def test_explicit_bog_rejects_xdao_paths_before_converting_to_numbers(url: str) -> None:
+    with pytest.raises(ThreadListError) as caught:
+        parse_thread_list(f"{url}\n7001", site="bog")
+    message = str(caught.value)
+    assert "第 1 行" in message and url in message and "--site bog" in message
 
 
 def test_unknown_lines_name_the_line_number() -> None:
@@ -98,7 +112,7 @@ def test_directory_instead_of_file_says_so(tmp_path: Path) -> None:
 
 def test_non_utf8_file_gets_actionable_advice(tmp_path: Path) -> None:
     target = tmp_path / "gbk.txt"
-    # 纯数字转成 GBK 字节和 UTF-8 一模一样，要用中文才真能触发解码失败。
+    # 纯数字在 GBK 和 UTF-8 中的编码相同，用中文注释触发解码错误。
     target.write_bytes("# 第一行是注释\n50000001\n".encode("gbk"))
 
     with pytest.raises(ThreadListError) as caught:

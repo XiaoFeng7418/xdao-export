@@ -1181,6 +1181,14 @@ def test_watch_target_max_pages_roundtrips_through_dict():
     assert again.max_pages == 3
 
 
+@pytest.mark.parametrize(("raw", "expected"), [
+    (" ０２ ", 2), (True, 0), (2.5, 0), ("1_2", 0), ("+3", 0), (float("inf"), 0),
+])
+def test_watch_target_uses_saved_page_limit_rules(raw, expected):
+    target = WatchTarget.from_dict({"url_or_id": "7001", "max_pages": raw})
+    assert target.max_pages == expected
+
+
 def test_watch_forever_passes_pdf_options_into_every_check(monkeypatch):
     """监控循环应向单次检查传递 PDF 选项和浏览器路径。"""
     import xdao.watcher as watcher_module

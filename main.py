@@ -496,14 +496,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _page_limit(raw: str) -> int:
     """校验页数上限。拒绝无效输入，避免意外按默认范围抓取。"""
-    try:
-        value = int(str(raw).strip())
-    except (TypeError, ValueError):
+    from xdao.settings import parse_max_pages
+
+    value = parse_max_pages(raw)
+    if value is None:
         raise argparse.ArgumentTypeError(
             f"页数上限必须是非负整数，收到 {raw!r}。0 表示使用默认安全上限。"
-        ) from None
-    if value < 0:
-        raise argparse.ArgumentTypeError("页数上限不能为负数。0 表示使用默认安全上限。")
+        )
     return value
 
 
@@ -573,13 +572,11 @@ def _effective_font_size(args: argparse.Namespace, settings) -> int:
 
 def _effective_max_pages(args: argparse.Namespace, settings) -> int:
     """读取命令行或配置中的页数上限。0 表示由抓取器应用安全上限。"""
+    from xdao.settings import parse_max_pages
+
     if args.max_pages is not None:
-        return int(args.max_pages)
-    try:
-        value = int(getattr(settings, "max_pages", 0) or 0)
-    except (TypeError, ValueError):
-        return 0
-    return value if value > 0 else 0
+        return args.max_pages
+    return parse_max_pages(getattr(settings, "max_pages", 0)) or 0
 
 
 def _effective_until(args: argparse.Namespace, settings) -> int | None:
@@ -648,16 +645,16 @@ def _merge_thread_sources(args: argparse.Namespace) -> tuple[list[str], list[str
     from xdao.sites import resolve_thread_ref
     from xdao.threadlist import ThreadListError, read_thread_list
 
+    site = str(getattr(args, "site", "auto") or "auto").lower()
     items = list(args.threads)
     source = getattr(args, "input", None)
     if source:
         try:
-            items.extend(read_thread_list(source))
+            items.extend(read_thread_list(source, site=site))
         except ThreadListError as exc:
             return str(exc)
     merged: list[str] = []
     dropped: list[str] = []
-    site = str(getattr(args, "site", "auto") or "auto").lower()
     seen: set[tuple[str, int]] = set()
     for item in items:
         ref = resolve_thread_ref(item, site=site)
