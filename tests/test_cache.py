@@ -449,6 +449,25 @@ def test_watch_repairs_a_shared_cache_that_lost_a_previous_reply(artifacts_dir):
     assert len(shared.fetch(7001).posts) == 70 and api.requests == [(7001, 1)]
 
 
+@pytest.mark.parametrize("returned", [13, 18])
+def test_former_tail_with_an_existing_hidden_reply(artifacts_dir, returned):
+    api = FakeApi(long_thread_pages(3))
+    api.pages[1]["Replies"].pop(3)
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    assert len(fetcher.fetch(7001).posts) == 50
+    api.pages = long_thread_pages(4)
+    api.pages[1]["Replies"].pop(3)
+    replies = api.pages[3]["Replies"]
+    api.pages[3]["Replies"] = replies[:returned]
+    partial = fetcher.fetch(7001)
+    assert partial.failed_pages == [3] and partial.truncated
+    api.pages[3]["Replies"] = replies
+    api.requests.clear()
+    assert len(fetcher.fetch(7001).posts) == 69 and [p for _, p in api.requests] == [1, 3, 4]
+    api.requests.clear()
+    assert len(fetcher.fetch(7001).posts) == 69 and api.requests == [(7001, 1)]
+
+
 def test_former_last_page_catches_up_during_retry(artifacts_dir):
     class DelayedApi(FakeApi):
         def fetch_thread_page(self, thread_id, page=1):
@@ -1318,13 +1337,16 @@ def test_matching_100_page_count_allows_hidden_replies(artifacts_dir):
     assert not result.truncated and result.meta.pages == 100
 
 
+@pytest.mark.parametrize("hidden", [0, 1])
 @pytest.mark.parametrize("expand", [False, True])
-def test_tail_rechecked_after_growth_until_new_replies_become_visible(artifacts_dir, expand):
+def test_tail_rechecked_after_growth_until_new_replies_become_visible(artifacts_dir, expand, hidden):
     api = FakeApi(long_thread_pages(3))
+    del api.pages[1]["Replies"][:hidden]
     fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
     fetcher.fetch(7001)
     if expand:
         api.pages = long_thread_pages(4)
+        del api.pages[1]["Replies"][:hidden]
     else:
         for page in api.pages.values():
             page["ReplyCount"] += 2
@@ -1332,7 +1354,7 @@ def test_tail_rechecked_after_growth_until_new_replies_become_visible(artifacts_
     last = len(api.pages)
     delayed = api.pages[last]["Replies"].pop()
     partial = fetcher.fetch(7001)
-    assert not partial.truncated and len(partial.posts) == partial.meta.reply_count
+    assert not partial.truncated and len(partial.posts) == partial.meta.reply_count - hidden
     api.requests.clear()
     same = fetcher.fetch(7001)
     assert not same.changed and [p for _, p in api.requests] == [1, last]
@@ -1348,7 +1370,7 @@ def test_tail_rechecked_after_growth_until_new_replies_become_visible(artifacts_
     full = make_fetcher(api, artifacts_dir).fetch(7001)
     assert [p for _, p in api.requests] == [1, last]
     assert full.new_posts == full.pages_fetched == 1 and full.posts[-1].id == delayed["id"]
-    assert len(full.posts) == full.meta.reply_count + 1
+    assert len(full.posts) == full.meta.reply_count + 1 - hidden
     api.requests.clear()
     assert not fetcher.fetch(7001).changed and api.requests == [(7001, 1)]
 

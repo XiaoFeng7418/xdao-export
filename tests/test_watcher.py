@@ -785,33 +785,49 @@ def test_watch_rejects_a_stale_tail_without_page_files(artifacts_dir, monkeypatc
     assert all(f"回复 {pid}" in text for pid in complete) and target.exports == 2
 
 
+def _watch_long_pages(total, hidden):
+    from tests.test_cache import long_thread_pages
+
+    pages = long_thread_pages(total)
+    if hidden:
+        # 两次检查都看不到 8003，站点仍将它计入回复总数。
+        replies = pages[1]["Replies"]
+        pages[1]["Replies"] = [reply for reply in replies if reply["id"] != 8003]
+    return pages
+
+
+@pytest.mark.parametrize("hidden", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("use_cache", [True, False])
-def test_watch_waits_for_growth_on_the_former_last_page(artifacts_dir, monkeypatch, use_cache, legacy):
-    from tests.test_cache import FakeApi, long_thread_pages
+def test_watch_waits_for_growth_on_the_former_last_page(artifacts_dir, monkeypatch, use_cache, legacy, hidden):
+    from tests.test_cache import FakeApi
     from xdao.cache import CachedThreadFetcher
     from xdao.watcher import load_export_state, save_export_state
 
     monkeypatch.setattr(CachedThreadFetcher, "RETRY_DELAY", 0)
-    api = FakeApi(long_thread_pages(3))
+    api = FakeApi(_watch_long_pages(3, hidden))
     out, cache = artifacts_dir / "out", artifacts_dir / "cache"
     target = WatchTarget("7001", format_key="txt")
-    path = check_once(api, target, out, cache, use_cache=use_cache).exported
+    first = check_once(api, target, out, cache, use_cache=use_cache)
+    assert first.ok and first.total_posts == (50 if hidden else 51)
+    path = first.exported
     if legacy:
         record = load_export_state(cache, target)
         record["receipt"].pop("tail")
         save_export_state(cache, target, record["posts"], record["exports"], receipt=record["receipt"])
     saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
-    api.pages = long_thread_pages(4)
+    api.pages = _watch_long_pages(4, hidden)
     replies = api.pages[3]["Replies"]
-    api.pages[3]["Replies"] = replies[:12 if legacy else 13]
+    api.pages[3]["Replies"] = replies[:12 if legacy and not hidden else 13]
     for _ in range(2):
+        target = WatchTarget.from_dict(target.to_dict())
         result = check_once(api, target, out, cache, use_cache=use_cache)
         assert not result.ok and "第 3 页" in result.error
         assert (path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)) == saved
     api.pages[3]["Replies"] = replies
     full = check_once(api, target, out, cache, use_cache=use_cache)
-    assert full.ok and full.exported == path and full.total_posts == 70 and full.new_posts == 19
+    assert full.ok and full.exported == path and full.new_posts == 19
+    assert full.total_posts == (69 if hidden else 70)
 
 
 @pytest.mark.parametrize("partial_tail", [(105, 108), (108,), (105, 106, 108)])
@@ -902,27 +918,28 @@ def test_watch_rejects_a_shorter_middle_page_even_with_new_replies(artifacts_dir
     assert load_export_state(cache, target)["receipt"]["tail"] == [107, 108, 109]
 
 
+@pytest.mark.parametrize("hidden", [False, True])
 @pytest.mark.parametrize("mode,missing", [("legacy", 1), ("reenable", 18), ("off", 18)])
-def test_watch_keeps_old_floors_when_new_replies_mask_a_gap(artifacts_dir, mode, missing):
-    from tests.test_cache import FakeApi, long_thread_pages
+def test_watch_keeps_old_floors_when_new_replies_mask_a_gap(artifacts_dir, mode, missing, hidden):
+    from tests.test_cache import FakeApi
     from xdao.cache import ThreadCache
     from xdao.watcher import load_export_state
 
     out, cache = artifacts_dir / "out", artifacts_dir / "cache"
     target = WatchTarget("7001", format_key="txt")
-    first = check_once(FakeApi(long_thread_pages(3)), target, out, cache, use_cache=mode == "legacy")
-    assert first.ok and first.total_posts == 51
+    first = check_once(FakeApi(_watch_long_pages(3, hidden)), target, out, cache, use_cache=mode == "legacy")
+    assert first.ok and first.total_posts == (50 if hidden else 51)
     path = first.exported
     saved = path.read_bytes(), path.stat().st_mtime_ns, load_export_state(cache, target)
     if mode == "legacy":
         index = ThreadCache.load(cache, 7001).path
         data = json.loads(index.read_text(encoding="utf-8"))
-        for key in ("page_replies", "indexed_reply_count", "recheck_tail"):
+        for key in ("page_replies", "indexed_reply_count", "recheck_tail", "recheck_gap"):
             data.pop(key, None)
         index.write_text(json.dumps(data), encoding="utf-8")
 
     # 新增 19 楼，即使中间页漏返 18 楼，可见总数仍比上次多。
-    api = FakeApi(long_thread_pages(4))
+    api = FakeApi(_watch_long_pages(4, hidden))
     replies = api.pages[2]["Replies"]
     api.pages[2]["Replies"] = replies[:-missing]
     for _ in range(2):
@@ -935,7 +952,7 @@ def test_watch_keeps_old_floors_when_new_replies_mask_a_gap(artifacts_dir, mode,
     api.requests.clear()
     target = WatchTarget.from_dict(target.to_dict())
     recovered = check_once(api, target, out, cache, use_cache=mode != "off")
-    assert recovered.ok and recovered.exported == path and recovered.total_posts == 70
+    assert recovered.ok and recovered.exported == path and recovered.total_posts == (69 if hidden else 70)
     assert recovered.new_posts == 19 and target.exports == 2 and (7001, 2) in api.requests
     assert "回复 8037" in path.read_text(encoding="utf-8")
     if mode != "off":

@@ -10,6 +10,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import math
 import re
 import time
 from collections.abc import Collection
@@ -100,11 +101,11 @@ class PreviousExport:
     floor_ids: frozenset[str] = frozenset()
 
     def missing_floors(self, replies: int, floor_ids: Collection[str]) -> bool:
-        """仅在此前全部可见、当前总数未减却没读全时核对旧楼。两组楼号均含主帖。"""
-        return (
-            self.visible_replies == self.replies and replies >= self.replies
-            and len(floor_ids) - 1 < replies and not self.floor_ids.issubset(floor_ids)
-        )
+        """总数未减但不可见的回复变多时核对旧楼。两组楼号均含主帖。"""
+        if self.visible_replies is None or self.visible_replies > self.replies or replies < self.replies:
+            return False
+        old_gap = self.replies - self.visible_replies
+        return replies - (len(floor_ids) - 1) > old_gap and not self.floor_ids.issubset(floor_ids)
 
 
 @dataclass
@@ -157,8 +158,8 @@ class ThreadCache:
     page_replies: list[list[int]] = field(default_factory=list)
     # 限页或补抓失败时，首页的回复数可能已经超过上次完整读取末页时的值。
     indexed_reply_count: int = 0
-    # 原本全部可见，增长后出现缺口。总数不变时也复核末页，直到回复补齐。
-    recheck_tail: bool = False
+    # 增长后复核末页，直到不可见的回复不再多于增长前。None 表示无须复核。
+    recheck_gap: int | None = None
 
     @property
     def cache_key(self) -> str:
@@ -242,7 +243,10 @@ class ThreadCache:
             cache.last_fetch_at = float(data.get("last_fetch_at") or 0.0)
         except (TypeError, ValueError, OverflowError):
             cache.last_fetch_at = 0.0
-        cache.recheck_tail = data.get("recheck_tail") is True
+        if data.get("recheck_tail") is True:
+            gap = data.get("recheck_gap", 0)
+            if type(gap) is int and 0 <= gap < cache.reply_count:
+                cache.recheck_gap = gap
         pages = data.get("page_replies")
         if (isinstance(pages, list) and len(pages) <= cache.declared_pages
                 and all(isinstance(ids, list) for ids in pages)):
@@ -270,7 +274,8 @@ class ThreadCache:
                 "conflicting_pages": self.conflicting_pages,
                 "page_replies": self.page_replies,
                 "indexed_reply_count": self.indexed_reply_count,
-                "recheck_tail": self.recheck_tail,
+                "recheck_tail": self.recheck_gap is not None,
+                "recheck_gap": self.recheck_gap,
                 "last_page_hash": self.last_page_hash,
                 "last_page_count": self.last_page_count,
                 "last_fetch_at": self.last_fetch_at,
@@ -301,6 +306,7 @@ class ThreadCache:
         self.fingerprints.clear()
         self.page_replies.clear()
         self.indexed_reply_count = 0
+        self.recheck_gap = None
         self.last_page_hash = ""
 
     def describe(self) -> str:
@@ -456,6 +462,7 @@ class CachedThreadFetcher:
         self._previous_tail_ids: set[int] = set()
         self._previous_export: PreviousExport | None = None
         self._growth_page = 0
+        self._growth_gap: int | None = None
         self._repeated_pages: dict[int, int] = {}
         self.retry_attempts = (
             self.RETRY_ATTEMPTS if retry_attempts is None else max(0, int(retry_attempts))
@@ -551,26 +558,30 @@ class CachedThreadFetcher:
             return not expected.issubset(ids)
         return len(ids) < len(expected)
 
-    def _growing_tail(self, cache: ThreadCache, pages: int, replies: int) -> tuple[int, int]:
-        """上次能读到全部回复且末页较短时，跨页后按本串此前各页的平均长度复核。"""
+    def _growing_tail(self, cache: ThreadCache, pages: int, replies: int) -> tuple[int, int, int | None]:
+        """返回待复核的旧末页、普通页的平均回复数，以及增长前不可见的回复数。"""
         if self._adapter.name != "xdao":
-            return 0, 0
+            return 0, 0, None
         previous = self._previous_export
-        if previous and previous.visible_replies == previous.replies:
-            number, count, size = previous.pages, previous.replies, len(previous.tail)
-            if not size and 1 < number < pages and 0 < count < replies:
-                # 旧监控记录没有末页楼号，等前面的页面读完再估算页长。
-                return number, 0
-        elif cache.page_replies and cache.indexed_reply_count < replies:
+        if previous and previous.visible_replies is not None:
+            number, count = previous.pages, previous.replies
+            visible, size = previous.visible_replies, len(previous.tail)
+        elif cache.page_replies and 0 < cache.indexed_reply_count < replies:
             number, count = len(cache.page_replies), cache.indexed_reply_count
-            if number >= pages or count != sum(map(len, cache.page_replies)):
-                return 0, 0
-            size = len(cache.page_replies[-1])
+            visible, size = sum(map(len, cache.page_replies)), len(cache.page_replies[-1])
+            if visible < count and number < cache.declared_pages:
+                # 限页记录中可能包含范围外的回复，不能把它们都算作隐藏楼层。
+                return 0, 0, None
         else:
-            return 0, 0
-        if 1 < number < pages and 0 < count < replies and size * number < count:
-            return number, (count - size) // (number - 1)
-        return 0, 0
+            return 0, 0, None
+        if not (0 < count < replies and 0 <= visible <= count):
+            return 0, 0, None
+        gap = count - visible
+        if 1 < number < pages and size * number < visible:
+            # 旧监控记录没有末页楼号时，等前面的页面读完再估算页长。
+            usual = math.ceil((visible - size) / (number - 1)) if size else 0
+            return number, usual, gap
+        return 0, 0, gap
 
     def _record_replies(self, number: int, payload: dict) -> int | None:
         """X 岛可能乱序返回旧回复或只返回其中一部分。有新 ID 就允许局部重叠。"""
@@ -597,7 +608,7 @@ class CachedThreadFetcher:
             cache.pages = 0
             cache.page_replies.clear()
             cache.indexed_reply_count = 0
-            cache.recheck_tail = False
+            cache.recheck_gap = None
             return {}
 
         if self._adapter.name == "xdao":
@@ -767,7 +778,7 @@ class CachedThreadFetcher:
 
         # 先确定请求范围，防止读取或下载超出上限的页面。
         requested_pages = min(page_count, max_pages if max_pages > 0 else SAFETY_MAX_PAGES)
-        self._growth_page, usual_size = self._growing_tail(cache, page_count, reply_count)
+        self._growth_page, usual_size, self._growth_gap = self._growing_tail(cache, page_count, reply_count)
         cached_pages = self._read_cached_pages(
             cache, first, page_count, requested_pages, refresh_pages=refresh_pages,
         ) if self.use_cache else {}
@@ -778,8 +789,8 @@ class CachedThreadFetcher:
             # 空末页或增长后才出现的缺口可能只是暂时未同步。
             recheck_tail = (
                 self._adapter.name == "xdao" and requested_pages == page_count and page_count > 1
-                and (cache.recheck_tail or len(cached_pages[page_count]["posts"]) == 1)
-                and reply_count > len(self._reply_sources)
+                and (cache.recheck_gap is not None or len(cached_pages[page_count]["posts"]) == 1)
+                and reply_count - len(self._reply_sources) > (cache.recheck_gap or 0)
             )
             if requested_pages < page_count or not (verify_cached or recheck_tail):
                 payloads = dict(cached_pages)
@@ -953,10 +964,10 @@ class CachedThreadFetcher:
         page = self._growth_page
         if page in payloads and not failed and blocked is None and requested_pages == page_count:
             ids = self._unique_replies(page, payloads[page])
-            gap = reply_count - len(self._reply_sources)
+            gap = reply_count - len(self._reply_sources) - (self._growth_gap or 0)
             if gap > 0 and not usual_size:
                 earlier = sum(len(self._unique_replies(i, payloads[i])) for i in range(1, page))
-                usual_size = earlier // (page - 1)
+                usual_size = math.ceil(earlier / (page - 1))
             if gap > 0 and len(ids) < usual_size:
                 payloads.pop(page)
                 for i in ids:
@@ -1291,11 +1302,10 @@ class CachedThreadFetcher:
             cache.last_fetch_at = time.time()
             if self._adapter.name == "xdao" and not missing and not conflicting_pages and not cache.write_error:
                 if last_page == page_count:
-                    grew_from_full = (
-                        0 < cache.indexed_reply_count < reply_count
-                        and sum(map(len, cache.page_replies)) == cache.indexed_reply_count
-                    )
-                    cache.recheck_tail = (cache.recheck_tail or grew_from_full) and len(posts) - 1 < reply_count
+                    if cache.recheck_gap is None:
+                        cache.recheck_gap = self._growth_gap
+                    if cache.recheck_gap is not None and reply_count - (len(posts) - 1) <= cache.recheck_gap:
+                        cache.recheck_gap = None
                 cache.page_replies[:last_page] = page_replies
                 if last_page == len(cache.page_replies):
                     cache.indexed_reply_count = reply_count
