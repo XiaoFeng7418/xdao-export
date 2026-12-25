@@ -98,6 +98,14 @@ function lock(active) {
 }
 let prefs;
 let revision = 0;
+let retry = null;
+function checkRetryTarget() {
+  if (!retry) return;
+  if (retry.text === $("#thread").value && retry.cutoff === $("#export").elements.until_thread_id.value) return;
+  $("#relogin").hidden = true;
+  $("output").textContent = "上次导出 · " + retry.message;
+  retry = null;
+}
 function showAccount() {
   const label = prefs.temporary_login ? "本次登录" : prefs.signed_in ? "已配置登录" : "登录 X 岛";
   $("#account").replaceChildren(icon("person"),label);
@@ -116,7 +124,8 @@ async function login() {
     invalidate();
     if (!$("#relogin").hidden) {
       $("#relogin").hidden = true;
-      $("output").textContent += "。请核对选项，在同一窗口点「开始导出」重试。";
+      focusReader(false);
+      $("output").textContent = retry.message + "。请核对选项，在同一窗口点「开始导出」重试。";
     }
     notify(status.temporary_login ? "本次登录仅在当前窗口有效" : "饼干已用明文保存在本机");
   } finally {
@@ -126,6 +135,7 @@ async function login() {
 }
 function invalidate() {
   revision++;
+  checkRetryTarget();
   if (reading) showPreview(null);
 }
 function payload() {
@@ -148,6 +158,7 @@ async function start(kind) {
   lock(true);
   try {
     await request(kind,data);
+    retry = null;
     $("#relogin").hidden = true;
     $("#monitor").close();
     tab(kind !== "preview");
@@ -176,7 +187,11 @@ async function start(kind) {
         $("progress").value = state.done;
       }
       if (!state.running) {
-        $("#relogin").hidden = !(state.suggest_login && !state.cancelled && !state.failed);
+        if (kind === "export" && state.suggest_login && !state.cancelled && !state.failed) {
+          retry = {text:data.text,cutoff:data.options.until_thread_id,message:state.message};
+          $("#relogin").hidden = false;
+          checkRetryTarget();
+        }
         if (state.failed) $("output").dataset.level = "error";
         else if (state.incomplete || state.warning) $("output").dataset.level = "warn";
         if (kind === "preview" && !state.failed && !state.cancelled) {

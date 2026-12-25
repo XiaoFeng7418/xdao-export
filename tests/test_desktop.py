@@ -198,6 +198,25 @@ def test_only_successful_preview_hides_the_live_status():
     assert 'if (state.failed) tab(true)' in doc
 
 
+def test_relogin_tracks_the_submitted_list_and_cutoff():
+    doc = launcher.document()
+    result = doc.partition('if (kind === "export" && state.suggest_login && !state.cancelled && !state.failed) {')[2]
+    assert 'text:data.text' in result and 'cutoff:data.options.until_thread_id' in result
+    assert 'checkRetryTarget()' in result.partition('if (state.failed)')[0]
+    assert 'checkRetryTarget()' in doc.partition('function invalidate() {')[2].partition('}')[0]
+    assert 'invalidate()' in doc.partition('field.value = combined')[2].partition('}')[0]
+    check = doc.partition('function checkRetryTarget() {')[2].partition('}')[0]
+    assert '$("#thread").value' in check and 'elements.until_thread_id.value' in check
+    assert '$("#relogin").hidden = true' in check and 'retry.message' in check
+
+
+def test_only_successful_relogin_reveals_the_export_form():
+    login = launcher.document().partition('async function login() {')[2].partition('} finally')[0]
+    success = login.partition('if (!status) return;')[2].partition('if (!$("#relogin").hidden) {')[2].partition('}')[0]
+    assert 'focusReader(false)' in success and '同一窗口' in success
+    assert '.focus()' not in login and '.click()' not in login
+
+
 def test_only_the_initial_packaged_navigation_is_accepted():
     html = launcher.document()
     guard = launcher.navigation_guard(html)

@@ -222,22 +222,28 @@ def exercise_login(window, attempts) -> None:
 
 
 def exercise_relogin(window, attempts, exports) -> None:
-    """Only a user-initiated retry may write another export after login."""
+    """缺页后在专注阅读中重新登录，保留输入并等待用户手动重试。"""
     read, run = window.evaluate_js, window.run_js
     assert read('$("#relogin").hidden')
     run('$("#thread").value="1001"; $("#thread").dispatchEvent(new Event("input")); $("#start").click()')
     wait_for(window, '!$("#relogin").hidden && !$("#start").disabled')
     assert read('$("output").textContent.includes("第 101 页") && $("#cancel").hidden')
+    run('$("#expand").click()')
+    assert read('$("#start").offsetWidth === 0 && $("#relogin").offsetWidth > 0')
     run('$("#relogin").click()')
     wait_for(window, '!$("#start").disabled')
     assert attempts == [True] * 3 and read('!$("#relogin").hidden && $("#thread").value === "1001"')
+    assert read('document.body.classList.contains("focus") && $("#start").offsetWidth === 0')
     run('$("#relogin").click()')
     wait_for(window, '$("#relogin").hidden && !$("#start").disabled && $("output").textContent.includes("同一窗口")')
+    assert read('!document.body.classList.contains("focus") && $("#start").offsetWidth > 0')
     assert read('$("#thread").value === "1001" && $("[value=txt]").checked')
     assert read('$("output").textContent.includes("第 101 页") && $("output").dataset.level === "warn"')
     assert attempts == [True] * 4 and exports == ["1000", "1001"] and window.native.Enabled
     run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
-    print("PASS: incomplete export, cancel login, sign in and retain options without automatic retry", flush=True)
+    assert read('''$("#thread").value === "1000" && $("#relogin").hidden && $("output").dataset.level === "warn" &&
+        $("output").textContent.includes("第 101 页") && !$("output").textContent.includes("同一窗口")''')
+    print("PASS: incomplete export, cancel login, reveal manual retry and clear it on list edit", flush=True)
 
 
 def exercise_export_warnings(window, output: Path) -> None:
