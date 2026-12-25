@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import json
 import os
 import shutil
 import subprocess
@@ -154,7 +155,7 @@ def _prepare_staging(
     """
     staging = Path(work_dir) if work_dir else output_pdf.parent
     staging.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(dir=staging, prefix=".xdao-pdf-"))
+    temp_dir = Path(tempfile.mkdtemp(dir=staging, prefix=".xdao-pdf-")).absolute()
     source = temp_dir / "source.html"
     profile = temp_dir / "profile"
     try:
@@ -365,22 +366,23 @@ def print_html_to_pdf(
         login_info = find_login_browser(explicit=str(info.path))
         if login_info is None:  # pragma: no cover - find_browser 刚确认过它存在
             raise PdfError(f"指定的浏览器不存在：{info.path}")
+        source_url = source.as_uri()
         browser = LoginBrowser(
             login_info,
             profile,
             timeout=remaining(60.0),
-            start_url=source.as_uri(),
+            start_url=source_url,
             # 使用独立的无头浏览器，避免将用户当前的标签页切换到本地 HTML。
             headless=True,
             attach_live=False,
         )
         with browser:
             session = CDPSession(
-                browser.browser_ws_url, timeout=remaining(60.0), site_urls=["file://"]
+                browser.browser_ws_url, timeout=remaining(60.0), site_urls=[source_url]
             )
             with session:
                 session.connect()
-                _wait_for_load(session, remaining(30.0))
+                _wait_for_load(session, remaining(30.0), source_url, stop)
                 check_cancel(stop)
                 params = _cdp_params(opts)
                 try:
@@ -423,16 +425,34 @@ def _cdp_params(options: PdfOptions) -> dict:
     return params
 
 
-def _wait_for_load(session: CDPSession, timeout: float) -> None:
-    """等待页面加载完成以减少空白页。超时或无法读取页面状态时仍尝试打印。"""
-    deadline = time.monotonic() + min(30.0, float(timeout))
-    while time.monotonic() < deadline:
+def _wait_for_load(session: CDPSession, timeout: float, source_url: str, stop=None) -> None:
+    """仅在本次导出的源文档加载完成后打印。"""
+    # 浏览器启动时的空白页也可能处于 complete 状态。
+    ready = (
+        "decodeURIComponent(document.documentURI) === "
+        f"decodeURIComponent(new URL({json.dumps(source_url)}).href)"
+        " && document.readyState === 'complete' && document.body !== null"
+        " && document.fonts.status === 'loaded'"
+    )
+    deadline = time.monotonic() + min(30.0, timeout)
+    while True:
+        check_cancel(stop)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise PdfError("浏览器加载导出页面超时，已停止打印。")
         try:
-            if session.evaluate("document.readyState") == "complete":
-                return
+            reply = session.call(
+                "Runtime.evaluate",
+                {"expression": ready, "returnByValue": True},
+                timeout=min(left, 2.0),
+            )
         except CdpError:
-            return
-        time.sleep(0.2)
+            # 导航时旧页面的脚本环境会失效，下一轮再检查新文档。
+            pass
+        else:
+            if reply.get("result", {}).get("value") is True:
+                return
+        time.sleep(min(_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
 
 
 def _decode_pdf_data(result: dict) -> bytes:
