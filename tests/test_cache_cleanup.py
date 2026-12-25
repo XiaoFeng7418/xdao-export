@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 import pytest
 
 from tests import SAMPLE_JPEG, make_post
-from xdao.cache import ThreadCache
+from xdao.cache import ThreadCache, post_fingerprint
 from xdao.client import PostImage, XdaoClient
 from xdao.sites import get_site_adapter
 from xdao.sites.base import ThreadPage
@@ -128,6 +129,43 @@ def test_cleanup_does_not_remove_a_linked_or_changed_file(artifacts_dir, monkeyp
     assert not clear_download_cache(root).removed
     assert linked.path.samefile(other)
     assert changed.path.read_bytes() == b"new"
+
+
+def test_cleanup_validates_thread_state_values_before_removal(artifacts_dir):
+    valid = ThreadCache(artifacts_dir, 123, site="bog", reply_count=1, pages=1, last_page_count=1,
+                        last_page_hash=ThreadCache.hash_payload({"id": 123}), last_fetch_at=1700000000.5,
+                        fingerprints={"123": post_fingerprint(make_post(123))})
+    valid.save()
+    sample = json.loads(valid.path.read_bytes())
+    invalid = [
+        dict(reply_count=None, pages=None, last_page_hash=None, last_page_count=None,
+             last_fetch_at=None, saved_at=None, fingerprints={}),
+        {"version": True}, {"version": 1.0}, {"reply_count": False}, {"pages": True},
+        {"last_page_count": True}, {"last_fetch_at": False}, {"last_fetch_at": float("inf")},
+        {"last_page_hash": None}, {"last_page_hash": "invalid"}, {"saved_at": "invalid"},
+        {"fingerprints": {"123": None}}, {"fingerprints": {"123": "invalid"}},
+    ]
+    kept = {}
+    for number, fields in enumerate(invalid, 200):
+        data = json.dumps(dict(sample, thread_id=number, **fields)).encode()
+        kept[_put(ThreadCache(artifacts_dir, number).path, data)] = data
+    result = clear_download_cache(artifacts_dir)
+    assert not result.error and result.removed == 1 and not valid.path.exists()
+    assert kept == {path: path.read_bytes() for path in kept}
+
+
+def test_cleanup_validates_legacy_replies_but_allows_tips(artifacts_dir):
+    cache = ThreadCache(artifacts_dir, 123)
+    raw = {"id": 123, "fid": "4", "content": "", "user_hash": "abc", "ReplyCount": "1"}
+    reply = {"id": "124", "user_hash": "def", "content": ""}
+    cache.store_page(1, dict(raw, Replies=[{"id": "9999999"}, {"user_hash": "Tips"}, reply]))
+    kept = {}
+    for page, invalid in enumerate(({}, {"id": 125}, dict(reply, id=True), dict(reply, content=None)), 2):
+        cache.store_page(page, dict(raw, Replies=[reply, invalid]))
+        kept[cache.page_path(page)] = cache.page_path(page).read_bytes()
+    result = clear_download_cache(artifacts_dir)
+    assert not result.error and result.removed == 1 and not cache.page_path(1).exists()
+    assert kept == {path: path.read_bytes() for path in kept}
 
 
 def test_cleanup_validates_original_page_identity_and_payload(artifacts_dir):

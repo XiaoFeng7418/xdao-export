@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from ..cache import CACHE_VERSION
@@ -111,6 +113,30 @@ def estimate_cache(root: Path) -> CacheReport:
     return report
 
 
+def _valid_thread(data: dict, key: str) -> bool:
+    # 按 ThreadCache.save 的写盘格式核验。bool 与 int 在 Python 中可以相等。
+    fetched = data.get("last_fetch_at")
+    last_hash = data.get("last_page_hash")
+    fingerprints = data.get("fingerprints")
+    try:
+        datetime.strptime(data.get("saved_at"), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return False
+    return (
+        type(data.get("version")) is int and data["version"] == CACHE_VERSION
+        and type(data.get("thread_id")) is int and str(data["thread_id"]) == key.removeprefix("bog_")
+        and all(type(data.get(k)) is int and data[k] >= 0 for k in ("reply_count", "pages", "last_page_count"))
+        and type(fetched) in (int, float) and math.isfinite(fetched) and fetched >= 0
+        and isinstance(last_hash, str) and (not last_hash or re.fullmatch(r"[0-9a-f]{16}", last_hash) is not None)
+        and isinstance(fingerprints, dict)
+        and all(
+            re.fullmatch(r"[1-9][0-9]*", post_id)
+            and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12}", value)
+            for post_id, value in fingerprints.items()
+        )
+    )
+
+
 def _valid_page(data: dict, page: int) -> bool:
     # normalized_page 会补齐缺失字段并覆盖楼层页码，必须先核对写盘时的原值。
     # 长串的总页数可能滞后，不能拿 PageCount 限制实际页号。
@@ -132,6 +158,18 @@ def _valid_page(data: dict, page: int) -> bool:
     )
 
 
+def _valid_legacy_reply(reply: dict) -> bool:
+    if not isinstance(reply, dict):
+        return False
+    # 与 XdaoClient.parse_thread_page 一致，系统提示不参与正文和图片归属判断。
+    if str(reply.get("id")) == "9999999" or reply.get("user_hash") == "Tips":
+        return True
+    return (
+        re.fullmatch(r"[1-9][0-9]*", str(reply.get("id"))) is not None
+        and isinstance(reply.get("user_hash"), str) and isinstance(reply.get("content"), str)
+    )
+
+
 def _valid_legacy_page(data: dict, page: int) -> bool:
     # 旧版 X 岛原始响应可用十进制字符串表示数字，通常没有当前页字段。
     return (
@@ -140,6 +178,7 @@ def _valid_legacy_page(data: dict, page: int) -> bool:
         and re.fullmatch(r"[0-9]+", str(data.get("ReplyCount"))) is not None
         and isinstance(data.get("user_hash"), str) and isinstance(data.get("content"), str)
         and isinstance(data.get("Replies"), list)
+        and all(_valid_legacy_reply(reply) for reply in data["Replies"])
         and all(str(data.get(key, page)) == str(page) for key in ("page", "Page"))
     )
 
@@ -157,13 +196,7 @@ def _owned_json(path: Path, kind: str, client: XdaoClient, images: set[Path]) ->
         if not isinstance(data, dict):
             return False
         if kind == "threads":
-            return (
-                data.get("version") == CACHE_VERSION
-                and str(data.get("thread_id")) == path.stem.removeprefix("bog_")
-                and isinstance(data.get("fingerprints"), dict)
-                and {"reply_count", "pages", "last_page_hash", "last_page_count",
-                     "last_fetch_at", "saved_at"} <= data.keys()
-            )
+            return _valid_thread(data, path.stem)
         key = path.parent.name
         if str(data.get("id")) != key.removeprefix("bog_"):
             return False
