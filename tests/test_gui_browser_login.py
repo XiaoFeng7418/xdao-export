@@ -295,6 +295,9 @@ def no_real_live_windows_for_dialog(monkeypatch):
     需要验证窗口发现逻辑的测试可单独覆盖这些默认值。
     """
     monkeypatch.setattr(browser_login, "live_browser_dirs", lambda profile: [])
+    # 并行用例留下的端口文件会触发 12 秒的等待。清理模拟进程时也无需探测端口。
+    monkeypatch.setattr(browser_login, "wait_for_attachable_window", lambda profile, *, expect: [])
+    monkeypatch.setattr(browser_login, "_profile_in_use", lambda profile: False)
     # 进程查询直接导入 subprocess，须单独隔离以免启动 PowerShell。
     monkeypatch.setattr(browser_login, "program_profile_dirs", lambda profile: [])
     # 避免轮询时访问本机调试端口或枚举进程，影响超时断言。
@@ -356,8 +359,8 @@ def install_browser_shim(monkeypatch, artifacts_dir):
     ) -> _FakeSubprocess:
         shim = _FakeSubprocess(exit_immediately=exit_immediately, popen_release=popen_release)
         monkeypatch.setattr(browser_login, "subprocess", shim)
-        # 模拟进程无需扫描本机进程树。跳过 PowerShell 查询，避免耗尽失败提示的等待时间。
-        monkeypatch.setattr(browser_login, "_KILL_PROFILE_PROCESSES", False)
+        # 清理线程可能在夹具还原后才运行，直接替换线程入口，避免调用 PowerShell。
+        monkeypatch.setattr(browser_login, "_kill_processes_using_profile", lambda profile: None)
         monkeypatch.setattr(browser_login, "CDPSession", _FakeSession)
         # 仅替换候选列表，保留 find_browser 对手动指定路径的处理。
         exe = Path(artifacts_dir) / "msedge.exe"
@@ -2541,14 +2544,13 @@ def test_fake_session_covers_every_method_the_library_calls_on_a_session():
 
 
 def test_library_does_not_open_its_own_session_while_starting_the_browser(
-    monkeypatch, tmp_path
+    browser_shim, monkeypatch, tmp_path
 ):
     """CDP 会话由界面层管理，``LoginBrowser.start()`` 只负责启动浏览器。"""
     opened: list[str] = []
     monkeypatch.setattr(
         browser_login, "CDPSession", lambda *args, **kwargs: opened.append("opened")
     )
-    monkeypatch.setattr(browser_login, "subprocess", _FakeSubprocess())
     browser = browser_login.LoginBrowser(
         browser_login.BrowserInfo(name="Fake", path="fake-browser.exe"),
         Path(tmp_path) / "profile",
