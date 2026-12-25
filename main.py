@@ -63,6 +63,10 @@ _CONSOLE_HINT_FLAGS = {
     "--timeout",
     "--retries",
     "--throttle",
+    "--watch",
+    "--watch-import",
+    "--watch-import-replace",
+    "--watch-export",
     "--interval",
     "--input",
     "--verify-cached",
@@ -418,10 +422,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=_watch_interval,
         default=None,
         metavar="秒",
-        help="监控检查间隔（默认 300 秒，最小 15 秒）",
+        help="监控检查间隔（填 0 或省略时沿用配置，默认 300 秒。最短 15 秒，最长 365 天）",
     )
     parser.add_argument(
         "--no-notify",
@@ -492,6 +496,19 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,  # 诊断 PDF 导出时的浏览器启动问题。
     )
     return parser
+
+
+def _watch_interval(raw: str) -> float:
+    """避免首轮监控结束后因等待时间溢出而退出。"""
+    from xdao.settings import MAX_WATCH_INTERVAL
+
+    try:
+        seconds = float(raw)
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("监控间隔应为秒数。") from None
+    if not 0 <= seconds <= MAX_WATCH_INTERVAL:
+        raise argparse.ArgumentTypeError(f"监控间隔应在 0 至 {MAX_WATCH_INTERVAL} 秒之间。")
+    return seconds
 
 
 def _page_limit(raw: str) -> int:
@@ -820,7 +837,9 @@ def run_cli(args: argparse.Namespace) -> int:
         image_mode = "embed"
 
     if args.watch:
-        interval = args.interval or settings.watch_interval
+        from xdao.settings import normalize_watch_interval
+
+        interval = normalize_watch_interval(args.interval or settings.watch_interval)
         targets = [
             WatchTarget(
                 url,
@@ -833,7 +852,8 @@ def run_cli(args: argparse.Namespace) -> int:
             )
             for url in export_urls
         ]
-        print(f"监控 {len(targets)} 个串，每 {int(max(15.0, interval))} 秒检查一次。按 Ctrl+C 退出。")
+        seconds = str(interval).removesuffix(".0")
+        print(f"监控 {len(targets)} 个串，每 {seconds} 秒检查一次。按 Ctrl+C 退出。")
 
         def on_result(result) -> None:
             import time as _time
@@ -869,7 +889,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 on_result(result)
                 notify_result(notifier, result)
             watch_forever(
-                client, targets, output_dir, max(15.0, interval),
+                client, targets, output_dir, interval,
                 on_result=on_result, notifier=notifier, wait_first=True, **watch_options,
             )
         except KeyboardInterrupt:
@@ -1108,29 +1128,45 @@ def run_cli(args: argparse.Namespace) -> int:
     return 0
 
 
-def _watch_list_command(args) -> int | None:
+def _watch_list_command(args: argparse.Namespace) -> int:
     """在创建网络客户端前处理监控列表的本地导入与导出。"""
+    if args.watch_export is not None and args.watch_import is not None:
+        print("--watch-export 与 --watch-import 只能用一个。", file=sys.stderr)
+        return 2
+    if args.watch_import_replace and args.watch_import is None:
+        print("--watch-import-replace 必须与 --watch-import 一起使用。", file=sys.stderr)
+        return 2
+    if not (args.watch_export or args.watch_import or "").strip():
+        print("请指定监控列表的文件路径。", file=sys.stderr)
+        return 2
+
     from xdao import watch_list
     from xdao.settings import AppSettings
-    from xdao.watcher import WatchTarget
 
     settings = AppSettings.load()
+    if settings.load_failed:
+        print("无法读取配置，已停止操作。请先备份并检查配置文件，再重试。", file=sys.stderr)
+        return 2
+
+    parsed = watch_list.saved_targets(settings.watch_targets)
+    existing = [target for target in parsed if target is not None]
+    invalid = len(parsed) - len(existing)
     if args.watch_export:
-        targets = [WatchTarget.from_dict(d) for d in settings.watch_targets]
+        if invalid and not existing:
+            print(f"现有监控列表的 {invalid} 条规则均无效，未导出文件。", file=sys.stderr)
+            return 2
+        if invalid:
+            print(f"导出时已跳过 {invalid} 条无效监控规则。", file=sys.stderr)
         try:
-            written = watch_list.export_targets(targets, args.watch_export)
+            written = watch_list.export_targets(existing, args.watch_export, config_path=settings.config_path)
         except watch_list.WatchListError as exc:
             print(f"导出监控列表失败：{exc}", file=sys.stderr)
             return 2
-        print(f"已导出 {len(targets)} 个监控串：{written}")
-        if not targets:
+        print(f"已导出 {len(existing)} 个监控串：{written}")
+        if not existing:
             print("监控列表为空，已导出空列表。")
         return 0
 
-    if not args.watch_import:
-        return None
-
-    existing = [WatchTarget.from_dict(d) for d in settings.watch_targets]
     try:
         result = watch_list.import_targets(existing, args.watch_import)
     except watch_list.WatchListError as exc:
@@ -1139,23 +1175,29 @@ def _watch_list_command(args) -> int | None:
 
     if args.watch_import_replace:
         # 替换模式也要保留导入文件中与原列表完全相同的条目。
-        merged = list(result.added) + list(result.duplicates)
+        replacement = result.added + result.duplicates
         kept = len(result.duplicates)
-        if result.total and not merged:
+        if result.total and not replacement:
             print("文件中没有有效的监控规则，未替换现有列表。", file=sys.stderr)
             for reason, who in result.skipped:
                 print(f"  跳过 {who}：{reason}", file=sys.stderr)
             return 2
+        settings.watch_targets = [target.to_dict() for target in replacement]
+        total = len(replacement)
     else:
-        merged = existing + list(result.added)
+        # 现有记录可能含未知字段或暂时无法解析的规则，合并时只追加新规则。
+        settings.watch_targets.extend(target.to_dict() for target in result.added)
+        total = len(existing) + len(result.added)
         kept = 0
-    settings.watch_targets = [t.to_dict() for t in merged]
-    if not settings.save():
+    if (args.watch_import_replace or result.added) and not settings.save():
         print("监控列表保存失败，请检查配置目录权限。", file=sys.stderr)
         return 2
+    if invalid:
+        action = "已随原列表替换" if args.watch_import_replace else "已原样保留"
+        print(f"原监控列表中有 {invalid} 条无效规则，{action}。", file=sys.stderr)
     verb = "替换现有列表" if args.watch_import_replace else "合并列表"
     tail = f"，保留 {kept} 个相同条目" if kept else ""
-    print(f"已{verb}，新增 {len(result.added)} 个监控串{tail}，共 {len(merged)} 个。")
+    print(f"已{verb}，新增 {len(result.added)} 个监控串{tail}，共 {total} 条有效规则。")
     for reason, who in result.skipped:
         # 相同条目在合并时跳过，在替换时保留。
         mark = "保留" if args.watch_import_replace and reason == watch_list.EXISTING_RULE else "跳过"
@@ -1190,15 +1232,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_update or args.check_update_json:
         return check_update(json_output=args.check_update_json)
 
-    if args.watch_export or args.watch_import:
-        if args.watch_export and args.watch_import:
-            print("--watch-export 与 --watch-import 只能用一个。", file=sys.stderr)
-            return 2
-        return _watch_list_command(args) or 0
-
-    if args.watch_import_replace:
-        print("--watch-import-replace 必须与 --watch-import 一起使用。", file=sys.stderr)
-        return 2
+    if args.watch_export is not None or args.watch_import is not None or args.watch_import_replace:
+        return _watch_list_command(args)
 
     if args.pdfdiag:
         from tools.pdf_diag import main as pdf_diag_main

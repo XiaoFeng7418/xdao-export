@@ -1,12 +1,9 @@
-"""命令行入口的测试（离线）。
-
-只覆盖不联网的部分：参数解析、版本输出，以及失败原因是否写入日志
-这条约定 —— 之前长串 PDF 失败时一个字都没显示出来，才有了这个要求。
-"""
+"""离线检查命令行参数、导出、监控和诊断结果。"""
 
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +45,15 @@ def test_parser_watch_and_scope():
     assert args.watch is True
     assert args.interval == 60
     assert args.scope == "po"
+
+
+@pytest.mark.parametrize("raw", ["-1", "abc", "NaN", "Infinity", "-Infinity", "1e999", "1e300", str(31_536_001)])
+def test_interval_rejects_invalid_or_excessive_delays(raw, capsys):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["7001", "--watch", f"--interval={raw}"])
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--interval" in error and "秒" in error
 
 
 def test_cli_merge_keeps_same_numeric_id_for_different_sites():
@@ -111,7 +117,6 @@ class OfflineSettings:
         self.watch_interval = 300.0
         self.verify_cached = False
         self.watch_targets: list = []
-        # 监控分支会读这两个（--watch 才有机会碰到上面那条 AttributeError）。
         self.notify = False
         self.notify_interval = 0.0
 
@@ -409,7 +414,8 @@ def test_needs_console_only_for_command_line_usage():
     assert _needs_console(["--version"]) is True
     assert _needs_console(["--help"]) is True
     assert _needs_console(["--selftest"]) is True
-    assert _needs_console(["--watch", "--no-notify"]) is True
+    for flag in ("--watch", "--no-notify", "--watch-import", "--watch-import-replace", "--watch-export"):
+        assert _needs_console([flag]) is True
     assert _needs_console(["--cache-dir=D:\\x"]) is True
 
 
@@ -755,9 +761,10 @@ def test_watch_cache_choice_reaches_first_check_and_loop(out_dir, monkeypatch, s
     assert calls == [(enabled, fallback, fallback / 'images' if enabled else None)] * 2
 
 
-def test_watch_waits_after_the_verbose_first_round(out_dir, monkeypatch, capsys):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize(
+    "raw, delay", [("42", 42), ("0", 300), ("3", 15), ("16.5", 16.5), (str(31_536_000), 31_536_000)]
+)
+def test_watch_waits_after_the_verbose_first_round(out_dir, monkeypatch, capsys, raw, delay):
     from xdao import watcher
 
     patch_offline(monkeypatch)
@@ -773,13 +780,14 @@ def test_watch_waits_after_the_verbose_first_round(out_dir, monkeypatch, capsys)
 
     monkeypatch.setattr(watcher, "check_once", fake_check)
     monkeypatch.setattr(watcher, "time", SimpleNamespace(sleep=stop))
-    assert main(["5009", "--watch", "--interval", "42", "--no-notify", "-o", str(out_dir)]) == 0
-    assert events == ["5009", 42]
-    assert capsys.readouterr().out.count("本次检查失败") == 1
+    assert main(["5009", "--watch", "--interval", raw, "--no-notify", "-o", str(out_dir)]) == 0
+    assert events == ["5009", delay]
+    report = capsys.readouterr().out
+    assert report.count("本次检查失败") == 1 and f"每 {delay} 秒" in report
 
 
 def test_watch_mode_hands_pdf_options_to_every_check(out_dir, monkeypatch):
-    """串监控也要用上 PDF 纸张/边距 —— 仅覆盖手动导出路径是看不出来的漏洞。"""
+    """检查监控导出使用的 PDF 纸张、边距和浏览器。"""
     import xdao.watcher as watcher_module
 
     patch_offline(monkeypatch)
@@ -790,9 +798,7 @@ def test_watch_mode_hands_pdf_options_to_every_check(out_dir, monkeypatch):
         calls.append((target, kwargs))
         return empty
 
-    # 停在「检查完一轮」那一刻，不真的进后台循环。
-    # 注意：main.run_cli 是在函数里 `from xdao.watcher import check_once` 的，
-    # 所以只能打 watcher 模块上的名字，模块对象上打 main.check_once 会 AttributeError。
+    # 仅执行首轮检查。
     monkeypatch.setattr(watcher_module, "check_once", fake_check)
     monkeypatch.setattr(watcher_module, "watch_forever", lambda *a, **k: None)
 
@@ -822,27 +828,29 @@ def test_watch_mode_hands_pdf_options_to_every_check(out_dir, monkeypatch):
     assert kwargs["browser_path"] == "C:/假浏览器.exe"
 
 
-# ---------- 监控列表的导入 / 导出（--watch-export / --watch-import） ----------
+# 监控列表的导入与导出
 
 
 class SettingsWithTargets(OfflineSettings):
-    """带一两个监控串的配置替身。"""
+    """从给定的原始监控记录加载测试配置。"""
 
     targets: list = []
+    load_failed = False
 
     @classmethod
     def load(cls) -> "SettingsWithTargets":
         obj = cls()
-        obj.watch_targets = [dict(t) for t in cls.targets]
+        obj.watch_targets = deepcopy(cls.targets)
         return obj
 
 
 @pytest.fixture()
-def watch_settings(monkeypatch):
-    """把配置换成带监控串的替身；返回记录下来的 save() 调用。"""
+def watch_settings(monkeypatch, tmp_path):
+    """记录每次保存的监控列表。"""
     import xdao.settings as settings_module
 
     saved: list[list] = []
+    monkeypatch.setattr(SettingsWithTargets, "config_path", tmp_path / "config.json", raising=False)
     SettingsWithTargets.targets = [
         {
             "url_or_id": "https://www.nmbxd1.com/t/7001111",
@@ -863,6 +871,19 @@ def watch_settings(monkeypatch):
     SettingsWithTargets.targets = []
 
 
+@pytest.mark.parametrize("already_saved", [False, True])
+def test_watch_export_refuses_the_settings_path(watch_settings, capsys, already_saved):
+    cls, saved = watch_settings
+    path = cls.config_path
+    if already_saved:
+        path.write_bytes(b'{}')
+    assert main(["--watch-export", str(path)]) == 2
+    assert "配置文件" in capsys.readouterr().err
+    assert not saved and path.exists() == already_saved
+    if already_saved:
+        assert path.read_bytes() == b'{}'
+
+
 def test_watch_export_writes_the_list_without_touching_the_network(watch_settings, tmp_path):
     """导出已保存的列表无需联网或指定串号。"""
     out = tmp_path / "列表.json"
@@ -870,6 +891,96 @@ def test_watch_export_writes_the_list_without_touching_the_network(watch_setting
     assert code == 0
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert [t["thread_id"] for t in payload["targets"]] == [7001111]
+
+
+@pytest.mark.parametrize("command", ["--watch-export", "--watch-import", "--watch-import-replace"])
+def test_watch_list_read_failure_protects_the_config_and_backup(
+    watch_settings, tmp_path, monkeypatch, capsys, command
+):
+    cls, saved = watch_settings
+    monkeypatch.setattr(cls, "load_failed", True)
+    path = tmp_path / "列表.json"
+    original = json.dumps({"targets": [{"url_or_id": "7002222"}]})
+    path.write_text(original, encoding="utf-8")
+    args = [command, str(path)]
+    if command == "--watch-import-replace":
+        args = ["--watch-import", str(path), command]
+
+    assert main(args) == 2
+    report = capsys.readouterr()
+    assert "配置" in report.err and "备份" in report.err and "检查" in report.err
+    assert not saved and not report.out and path.read_text(encoding="utf-8") == original
+
+
+def test_watch_export_counts_skipped_settings_and_preserves_order(watch_settings, tmp_path, capsys):
+    cls, saved = watch_settings
+    cls.targets.extend([
+        None, {"url_or_id": "7003", "scope": "unknown"}, {"url_or_id": "7004", "max_pages": "invalid"},
+    ])
+    output = tmp_path / "列表.json"
+    assert main(["--watch-export", str(output)]) == 0
+    targets = json.loads(output.read_text(encoding="utf-8"))["targets"]
+    assert [t["thread_id"] for t in targets] == [7001111, 7004]
+    assert targets[1]["max_pages"] == 0
+    report = capsys.readouterr()
+    assert "2 条" in report.err and "跳过" in report.err and "已导出 2 个" in report.out
+    assert not saved
+
+
+def test_watch_export_all_invalid_does_not_overwrite_an_existing_backup(watch_settings, tmp_path, capsys):
+    cls, saved = watch_settings
+    cls.targets = [{"url_or_id": "7001", "site": "unknown"}, {}]
+    output = tmp_path / "列表.json"
+    output.write_bytes(b"existing backup")
+    assert main(["--watch-export", str(output)]) == 2
+    report = capsys.readouterr()
+    assert "2 条" in report.err and "无效" in report.err and "已导出" not in report.out
+    assert output.read_bytes() == b"existing backup" and not saved
+
+
+def test_watch_export_accepts_an_empty_saved_list(watch_settings, tmp_path):
+    cls, _ = watch_settings
+    cls.targets = []
+    output = tmp_path / "列表.json"
+    assert main(["--watch-export", str(output)]) == 0
+    assert json.loads(output.read_text(encoding="utf-8"))["targets"] == []
+
+
+def test_watch_merge_only_appends_and_preserves_all_saved_entries(watch_settings, tmp_path, capsys):
+    cls, saved = watch_settings
+    cls.targets[0]["custom"] = {"label": ["收藏"]}
+    cls.targets.extend([None, {"url_or_id": "7002222", "site": "unknown"}])
+    source = tmp_path / "列表.json"
+    rules = [{"url_or_id": "7001111"}, {"url_or_id": "7002222"}]
+    source.write_text(json.dumps({"targets": rules}), encoding="utf-8")
+
+    assert main(["--watch-import", str(source)]) == 0
+    assert len(saved) == 1 and saved[0][:-1] == cls.targets
+    assert saved[0][-1]["url_or_id"] == "7002222"
+    report = capsys.readouterr()
+    assert "2 条" in report.err and "保留" in report.err and "新增 1 个" in report.out
+
+
+def test_watch_merge_no_additions_avoids_rewriting_settings(watch_settings, tmp_path):
+    _, saved = watch_settings
+    source = tmp_path / "列表.json"
+    source.write_text(json.dumps({"targets": [{"url_or_id": "7001111"}]}), encoding="utf-8")
+    assert main(["--watch-import", str(source)]) == 0
+    assert not saved
+
+
+def test_watch_replace_counts_invalid_saved_entries_and_keeps_imported_rules(watch_settings, tmp_path, capsys):
+    cls, saved = watch_settings
+    cls.targets.extend([None, {"url_or_id": "7001", "site": "unknown"}])
+    source = tmp_path / "列表.json"
+    rules = [{"url_or_id": "7001111"}, {"url_or_id": "7002222"}]
+    source.write_text(json.dumps({"targets": rules * 2}), encoding="utf-8")
+
+    assert main(["--watch-import", str(source), "--watch-import-replace"]) == 0
+    assert [record["url_or_id"] for record in saved[0]] == ["7002222", "7001111"]
+    report = capsys.readouterr()
+    assert "2 条" in report.err and "无效" in report.err
+    assert "保留 1 个相同条目" in report.out and report.out.count("跳过") == 2
 
 
 def test_watch_import_merges_into_the_existing_list(watch_settings, tmp_path):
@@ -922,8 +1033,7 @@ def test_watch_import_replace_keeps_entries_that_match_the_existing_list(
     code = main(["--watch-import", str(source), "--watch-import-replace"])
 
     assert code == 0
-    # 配置里的 url_or_id 是怎么写就怎么留（既有的那条是完整网址，新来的那条是裸串号），
-    # 所以这里按串号比，别按字面比 —— 字面比会在两条「其实都在」时误报。
+    # 完整网址和纯数字可能指向同一个串。
     from xdao.watcher import parse_thread_id
 
     got = [parse_thread_id(t["url_or_id"]) for t in saved[0]]
@@ -1000,6 +1110,21 @@ def test_watch_export_and_import_together_are_refused(watch_settings, tmp_path, 
     assert "只能用一个" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("flag", ["--watch-export", "--watch-import"])
+def test_empty_watch_list_path_stops_before_export(flag, monkeypatch, capsys):
+    monkeypatch.setattr("main.run_cli", lambda args: pytest.fail("文件路径为空时不应执行导出"))
+    assert main(["7001", flag, ""]) == 2
+    assert "文件路径" in capsys.readouterr().err
+
+
+def test_replace_without_import_cannot_overwrite_an_export(watch_settings, tmp_path, capsys):
+    output = tmp_path / "列表.json"
+    output.write_bytes(b"existing backup")
+    assert main(["--watch-export", str(output), "--watch-import-replace"]) == 2
+    assert "必须与 --watch-import 一起使用" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing backup"
+
+
 def test_replace_without_import_is_refused_instead_of_opening_the_gui(watch_settings, capsys):
     """未提供导入文件时，报告参数错误并退出。"""
     code = main(["--watch-import-replace"])
@@ -1007,11 +1132,11 @@ def test_replace_without_import_is_refused_instead_of_opening_the_gui(watch_sett
     assert "必须与 --watch-import 一起使用" in capsys.readouterr().err
 
 
-# ---------- 自检（--selftest 这条路） ----------
+# --selftest 自检
 
 
 def _stub_preflight(monkeypatch, *, fail=False):
-    """把自检换成固定的几项结果，用例只管参数与输出形态。"""
+    """使用固定结果检查自检参数和输出格式。"""
     from xdao import preflight
 
     def fake_local(**kwargs):
@@ -1020,6 +1145,8 @@ def _stub_preflight(monkeypatch, *, fail=False):
         return report
 
     called: list[str] = []
+    # Windows 上 platform.platform() 可能启动子进程查询系统版本。
+    monkeypatch.setattr(preflight.platform, "platform", lambda: "测试系统")
     monkeypatch.setattr(preflight, "run_local_checks", fake_local)
     monkeypatch.setattr(
         preflight,
