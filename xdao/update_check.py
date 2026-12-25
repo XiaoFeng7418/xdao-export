@@ -1,15 +1,6 @@
-"""看看有没有新版本。
+"""检查 GitHub 上的最新版本，成功获取的发布信息默认缓存 24 小时。
 
-用户常常把某个打包版一直用下去，出了修复也不知道。这里做一件小事：
-问一次 GitHub 上最新 Release 的版本号，比当前版本新就告诉用户去哪儿下。
-
-实现约束：
-
-* **只读、只问一次**：网络失败、被墙、接口改版，一律当作「查不到」，
-  绝不打断导出或启动流程。
-* **问过就记 24 小时**：不反复骚扰接口，也不让每次启动都卡在网络上。
-* **可以不带代理直连**：未配置代理时直连 api.github.com；环境里配了
-  代理就优先用它，Windows 上还会读一次「Internet 选项」里的系统代理。
+查询失败时向调用方返回原因，避免中断启动或导出。
 """
 
 from __future__ import annotations
@@ -23,20 +14,16 @@ from pathlib import Path
 from typing import Any
 
 from .appinfo import GITHUB_REPO, USER_AGENT, VERSION, asset_name
-# 代理探测与 opener 装配的实现在 xdao/github_api.py：xdao/updater.py 下载升级包时也要
-# 用同一套，而它原先得反过来 import 本模块。名字仍从本模块出去（下面有转发），
-# 免得调用方与测试里打在 update_check 上的桩失效。
 from .github_api import _env_proxy, _usable_proxy, _winreg_proxy, build_opener_with_proxy
 from .settings import app_config_dir
 
-# 问的就是自家仓库。仓库地址与 User-Agent 的真源在 xdao/appinfo.py（打包脚本、
-# CI 工具问的是同一个），这里只是把老名字留在原地。
+# 保留旧的 REPO 和 _USER_AGENT 名称，兼容现有调用方。
 REPO = GITHUB_REPO
 API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 
-#: 缓存多久之内不再问接口。
+#: 发布信息缓存的有效期（秒）。
 CACHE_TTL_SECONDS = 24 * 60 * 60
-#: 单次请求超时（秒）。这是锦上添花的功能，不能让人等。
+#: 单次请求超时（秒）。
 TIMEOUT_SECONDS = 8.0
 
 _USER_AGENT = USER_AGENT
@@ -46,15 +33,14 @@ _MAX_RESPONSE_BYTES = 512 * 1024
 
 
 class UpdateCheckError(RuntimeError):
-    """问不到新版本（网络不通、接口改版……）。"""
+    """检查版本或处理升级包失败。"""
 
 
 @dataclass
 class ReleaseInfo:
-    """一个已发布的版本。
+    """发布版本和免安装包信息。
 
-    ``asset_url`` 是免安装包（zip）的直链，有它才能做「一键升级」；
-    老接口、老缓存里没有这个字段时是空串，此时只能去下载页手工下。
+    旧接口或缓存可能缺少 ZIP 直链，此时 ``asset_url`` 为空，需从发布页手动下载。
     """
 
     tag: str
@@ -74,10 +60,10 @@ class ReleaseInfo:
 
 @dataclass
 class UpdateResult:
-    """一次检查的结果。
+    """版本检查结果。
 
-    ``ok`` 为真表示真的问到了接口（``newer`` 才有意义）；为假表示这次没问到，
-    ``reason`` 里是给人看的原因。
+    接口查询成功或命中缓存时 ``ok`` 为真，此时 ``newer`` 表示是否有新版。
+    失败时 ``reason`` 记录原因。
     """
 
     ok: bool = False
@@ -97,7 +83,7 @@ class UpdateResult:
 
     @property
     def asset_url(self) -> str:
-        """免安装包直链（没有就是空串，只能手工下）。"""
+        """免安装包直链，缺失时返回空字符串。"""
         return self.latest.asset_url if self.latest else ""
 
     @property
@@ -109,7 +95,7 @@ class UpdateResult:
         return self.latest.asset_size if self.latest else 0
 
     def line(self) -> str:
-        """一行中文结论（界面日志与命令行共用）。"""
+        """返回界面日志和命令行共用的单行摘要。"""
         if not self.ok:
             return f"新版本检查：没查到（{self.reason or '原因不明'}）"
         if self.newer and self.latest is not None:
@@ -120,7 +106,7 @@ class UpdateResult:
         return f"已是最新版本（{self.current}）。"
 
     def to_json(self) -> str:
-        """给「贴给别人看」用的 JSON。"""
+        """将检查结果导出为带中文字段名的 JSON。"""
         return json.dumps(
             {
                 "当前版本": self.current,
@@ -139,15 +125,11 @@ class UpdateResult:
         )
 
 
-# ---------------------------------------------------------------- 版本号
-#
-# 比大小这件事只认「数字.数字.数字」，并且只比前三位：发布标签一律是
-# ``v0.11.0`` 这种形式，多余的后缀（``-beta1`` 之类）与位数都不参与比较。
-# 认不出来就当成 0.0.0，于是永远不会自称「有新版本」。
-
-
 def parse_version(text: str) -> tuple[int, int, int]:
-    """把 ``v0.12.0`` / ``0.12`` / ``V1.2.3.4`` 解析成三元组。"""
+    """忽略开头的 v 或 V，按点分段，取前三段的前导数字。
+
+    遇到没有前导数字的段即停止，不足三段补零。例如 ``v1.2-beta`` 解析为 ``(1, 2, 0)``。
+    """
     cleaned = (text or "").strip()
     if cleaned[:1] in ("v", "V"):
         cleaned = cleaned[1:]
@@ -172,31 +154,16 @@ def parse_version(text: str) -> tuple[int, int, int]:
 
 
 def is_newer(remote: str, local: str) -> bool:
-    """``remote`` 比 ``local`` 新就返回 True（认不出来时为 False）。"""
+    """按三段数字比较远程版本和本地版本。"""
     return parse_version(remote) > parse_version(local)
 
 
-# ---------------------------------------------------------------- 代理
-#
-# 这个功能问的是 GitHub，和 X 岛接口不是一回事：用户为 X 岛配的代理可能只
-# 代理了别处，而 GitHub 在国内常常需要梯子。所以这里自己决定用哪个代理：
-# 环境变量优先，其次 Windows「Internet 选项」里的系统代理（很多梯子只写这
-# 一处），都没有就直连。具体实现（``_env_proxy`` / ``_winreg_proxy`` /
-# ``_usable_proxy``）在 xdao/github_api.py，本模块按老名字转发过来。
-
-
 def detect_proxy() -> str:
-    """当前该用哪个代理（空串表示直连）。
+    """更新代理独立于 X 岛代理，依次尝试环境变量、Windows 系统设置和直连。
 
-    实现搬去了 :mod:`xdao.github_api`（``updater`` 下载升级包用的是同一套），但这个
-    函数留在原处：调用方与测试都在 ``update_check.detect_proxy`` 这个名字上打桩，
-    换地方会让桩打空。它照旧读本模块的 ``_env_proxy`` / ``_winreg_proxy``，
-    所以那三个名字也仍然可以从这里替换（见上面的转发 import）。
+    保留本模块的探测入口及导入名，便于现有调用方替换探测函数。空字符串表示直连。
     """
     return _usable_proxy(_env_proxy()) or _usable_proxy(_winreg_proxy())
-
-
-# ---------------------------------------------------------------- 缓存
 
 
 def cache_path() -> Path:
@@ -204,7 +171,7 @@ def cache_path() -> Path:
 
 
 def read_cache(path: Path | None = None) -> dict[str, Any] | None:
-    """读上次问到的结果；坏了、太旧都当没有。"""
+    """读取缓存中的 JSON 对象，读取或解析失败时返回 None。有效期由 _fresh_cache 检查。"""
     target = path or cache_path()
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
@@ -224,7 +191,7 @@ def write_cache(
     asset_name: str = "",
     asset_size: int = 0,
 ) -> None:
-    """记一笔。写不进去就算了 —— 不该因为记不住而报错。"""
+    """缓存发布信息、附件和检查时间。写入失败不影响本次检查结果。"""
     target = path or cache_path()
     payload = {
         "tag": str(tag),
@@ -243,15 +210,11 @@ def write_cache(
         pass
 
 
-# ---------------------------------------------------------------- 问接口
-
-
 def _pick_asset(payload: Any, tag: str) -> tuple[str, str, int]:
-    """从 Release 的 assets 里挑出免安装包，返回 ``(直链, 名字, 字节数)``。
+    """返回免安装包的直链、文件名和字节数。
 
-    挑法有两步：先按标签算出「应该叫什么」（``v0.12.0`` → ``xdao-export-v0.12.0-win64.zip``），
-    精确命中就用它；算不出来或者名字对不上，就退而求其次拿第一个 zip。
-    挑不到就返回三个空值 —— 上层会退化成「打开下载页」。
+    优先匹配版本对应的附件名，其次选取首个 ZIP。无可用附件时返回 ``("", "", 0)``，
+    由调用方提供手动下载入口。
     """
     if not isinstance(payload, list):
         return ("", "", 0)
@@ -284,7 +247,7 @@ def _pick_asset(payload: Any, tag: str) -> tuple[str, str, int]:
 
 
 def fetch_latest(proxy: str = "", timeout: float = TIMEOUT_SECONDS) -> ReleaseInfo:
-    """问一次 GitHub：最新 Release 是哪个版本。失败抛 UpdateCheckError。"""
+    """请求最新发布信息，网络或响应格式异常时抛出 UpdateCheckError。"""
     opener = build_opener_with_proxy(proxy)
     request = urllib.request.Request(
         API_URL,
@@ -325,9 +288,6 @@ def fetch_latest(proxy: str = "", timeout: float = TIMEOUT_SECONDS) -> ReleaseIn
     )
 
 
-# ---------------------------------------------------------------- 对外入口
-
-
 def check_for_update(
     *,
     force: bool = False,
@@ -337,7 +297,10 @@ def check_for_update(
     fetcher: Any = None,
     proxy: str | None = None,
 ) -> UpdateResult:
-    """查一次新版本。永远返回结果，不抛异常、不阻塞太久。"""
+    """检查更新。默认优先使用有效缓存，``force=True`` 时重新查询。
+
+    ``proxy=None`` 时自动探测代理，空字符串表示直连。自定义 ``fetcher`` 按无参函数调用。
+    """
     target = path or cache_path()
     if not force:
         cached = _fresh_cache(target, ttl)
@@ -349,11 +312,10 @@ def check_for_update(
         if fetcher is None:
             info = query(proxy=detect_proxy() if proxy is None else proxy)
         else:
-            # 传了替身就按替身的签名调用（测试里图省事）。
             info = query()
     except UpdateCheckError as exc:
         return UpdateResult(ok=False, current=current, reason=str(exc))
-    except Exception as exc:  # noqa: BLE001 - 第三方接口，什么都可能抛
+    except Exception as exc:  # noqa: BLE001 - 查询异常统一返回失败结果
         return UpdateResult(ok=False, current=current, reason=f"{type(exc).__name__}: {exc}")
     if not isinstance(info, ReleaseInfo) or not info.tag:
         return UpdateResult(ok=False, current=current, reason="接口没给出可用的版本号")
@@ -397,7 +359,7 @@ def _fresh_cache(path: Path, ttl: float) -> ReleaseInfo | None:
     if not 0 <= time.time() - checked_at <= ttl:
         return None
 
-    # 老缓存没有包名和大小，仍然可以用来提示版本。
+    # 旧缓存缺少包名和大小，仍可用于版本比较。
     name = payload.get("asset_name")
     size = payload.get("asset_size")
     return ReleaseInfo(

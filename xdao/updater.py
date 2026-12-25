@@ -1,21 +1,8 @@
-"""把新版免安装包下下来、原地换上、重启。
+"""下载、验证和安装 Windows 免安装包。
 
-「有没有新版本」那一半在 :mod:`xdao.update_check` 里；这里管另一半：
-发现有新版之后，别再让用户自己去下载、解压、对着文件夹手工覆盖 ——
-点一下「立即升级」，剩下的交给程序。
-
-实现约束：
-
-* **没把握就退回手工**：源码运行、目录里没有 exe、上级目录写不进去、
-  下回来的包结构看不懂 —— 这些情况一律不硬上，改成打开下载页让用户自己来。
-* **先自检再换、失败能回退**：下载解压后，先把新版本整个跑一遍 ``--selftest``，
-  过了才动现场；动手时是把「整个程序目录」改名让位再搬新的进来，一次改名
-  要么成功要么什么都没变，不存在「换了一半」的现场。
-* **旧版本先留着**：换下来的目录改名成 ``<原名>.old-<时间戳>`` 留在原地，
-  万一新版起不来，用户可以自己改回来。下次启动时程序会同时清掉旧备份。
-
-Windows 上「正在运行的程序不能删、不能改名」是常识，但实测不是这样：
-执行映像能被改名（改名后进程照常跑），所以 :func:`spawn_helper` 才有戏。
+:mod:`xdao.update_check` 提供发布信息。原地升级要求程序目录和父目录可写，
+源码运行或缺少启动器时需手动升级。新版通过离线自检后，由升级包内的辅助进程
+等待旧进程退出，备份旧目录，再安装并启动新版。
 """
 
 from __future__ import annotations
@@ -32,53 +19,42 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-# 升级包的外层目录必须以 PAYLOAD_PREFIX 开头（免得把别的 zip 当升级包解了）、
-# 里面那个 exe 叫 LAUNCHER_NAME、User-Agent 带着版本号与仓库地址：这些事实的真源
-# 都在 xdao/appinfo.py，打包脚本按同一张表命名。
+# 升级包目录和启动器名称与打包脚本共用。
 from .appinfo import LAUNCHER_NAME, PAYLOAD_PREFIX, USER_AGENT
-# 代理探测与 opener 装配和「查询新版本」共用一份（原先这里反过来 import update_check
-# 才拿到它们，依赖方向是倒的）；``detect_proxy`` 仍从 updater 出去，因为调用方与测试
-# 都在 ``updater.detect_proxy`` 上打桩。
-from .github_api import detect_proxy  # noqa: F401  （有意再导出，调用方与测试在这里打桩）
+from .github_api import detect_proxy  # noqa: F401 - 保留 updater.detect_proxy 供现有调用方替换
 from .github_api import proxy_handlers
 from .paths import can_write_dir as _paths_can_write_dir
 from .update_check import UpdateCheckError
 
-#: 下载超时（秒）。安装包十几 MB，给宽一点，但也不能挂死。
+#: 下载超时（秒）。
 DOWNLOAD_TIMEOUT = 60.0
-#: 一次最多往磁盘写多少（防着下回来个天文数字）。
+#: 单个升级包允许写入磁盘的最大字节数。
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
-#: 升级包目录名（放在系统临时目录下，下完就用完即弃）。
+#: 系统临时目录中的升级暂存目录名。
 STAGING_DIR_NAME = "xdao-export-update"
-#: 帮手自己就住在暂存目录里，Windows 不许删正在运行的 exe —— 所以换完目录后
-#: 帮手不试着删，直接给目录改成这个名字留个记号，等新版下次启动来收
-#: （见 :func:`_retire_staging` 与 :func:`cleanup_staging_leftovers`）。
+#: Windows 下辅助进程可能仍占用文件。暂存目录改名后由后续启动清理。
 LEFTOVER_SUFFIX = ".leftover-"
-#: 记号目录至少放多久才允许被清（秒）。记号名字里记着帮手的进程号，那个进程
-#: 已经没了就能立刻清；万一拿不到进程号，就按这个时限兜底。
+#: 已改名目录的清理等待时间（秒）。确认辅助进程退出后可提前清理。
 LEFTOVER_MIN_AGE = 30.0
-#: 暂存目录最多留多久还删不掉就交给下次启动（秒）。给足帮手启动、解压、换目录的时间。
+#: 普通暂存目录的过期时间（秒），为下载、解压和自检预留时间。
 STAGING_STALE_SECONDS = 600.0
-#: 换下来的旧目录后缀（``<目录名>.old-20261001-091500``）。
+#: 备份目录名格式为 ``<原目录名>.old-<年月日>-<时分秒>``。
 BACKUP_SUFFIX = ".old-"
-#: 旧备份留多久（秒）之后由下次启动同时清掉。
+#: 按目录修改时间计算的备份保留期（秒）。
 BACKUP_KEEP_SECONDS = 24 * 60 * 60
-#: 等老进程退出最多等多久（秒）。
+#: 等待旧进程退出的最长时间（秒）。
 WAIT_FOR_EXIT_SECONDS = 60.0
 
 SELFTEST_TIMEOUT = 180.0
 
 
-# ---------------------------------------------------------------- 环境判断
-
-
 def is_frozen() -> bool:
-    """是否打包版（免安装包）。"""
+    """判断当前程序是否为打包版。"""
     return bool(getattr(sys, "frozen", False))
 
 
 def app_dir() -> Path:
-    """程序自己的目录（``xdao-export.exe`` 与 ``_internal`` 都在这里）。"""
+    """返回打包版的启动器目录或源码运行时的仓库根目录。"""
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
@@ -89,19 +65,13 @@ def launcher_path() -> Path:
 
 
 def can_write_dir(path: Path) -> bool:
-    """探一下这个目录能不能写（只读介质、系统目录要提前发现）。
+    """检查已有目录及其子目录的写入权限。
 
-    目录不存在就直接判「不能写」——本函数只回答问题，不该同时把目录建出来；
-    真正的探测交给 :func:`xdao.paths.can_write_dir`（两层探针、两个探针名，
-    比原先这里自己写一个文件更严，也就不会把「表层能写、下一层写不进去」
-    的目录误判成可写）。
+    目录不存在时直接返回 False，避免 :func:`xdao.paths.can_write_dir` 创建目录。
     """
     if not path.is_dir():
         return False
     return _paths_can_write_dir(path)
-
-
-# ---------------------------------------------------------------- 下载解压
 
 
 def default_staging_root() -> Path:
@@ -125,7 +95,10 @@ def download_asset(
     progress: Callable[[int, int], None] | None = None,
     opener_factory: Any = None,
 ) -> Path:
-    """把升级包下到 ``target``。失败抛 :class:`UpdateCheckError`。"""
+    """下载升级包到 ``target``。网络错误或超出大小限制时抛出 UpdateCheckError。
+
+    ``progress`` 接收已写入字节数和总字节数，响应未声明大小时总数为 0。
+    """
     if not url:
         raise UpdateCheckError("没有下载地址")
     handlers = proxy_handlers(proxy)
@@ -170,10 +143,9 @@ def download_asset(
 
 
 def extract_payload(archive: Path, into: Path) -> Path:
-    """解压升级包，返回里面那个 ``xdao-export-v*`` 目录。
+    """仅解压并返回唯一匹配 PAYLOAD_PREFIX 的顶层目录。
 
-    只解压这一个顶层目录（升级包本来就只有它一个），顺便挡住
-    「路径里带 ``..`` 往外写」这种坏包。
+    跳过其他顶层目录，拒绝目标目录下包含 ``..`` 或空路径段的条目。
     """
     if into.exists():
         shutil.rmtree(into, ignore_errors=True)
@@ -220,13 +192,10 @@ def run_selftest(
     *,
     prefix: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """先拿候选的新版本跑一遍 ``--selftest --offline``。
+    """运行新版的 ``--selftest --offline``，返回是否通过及单行摘要。
 
-    返回 ``(过没过, 结论一行)``。跑不起来也算没过 —— 换上去更糟。
-
-    ``prefix`` 是给用例留的（用 Python 脚本冒充 exe 时要在前面加解释器路径），
-    生产路径永远是直接执行那个 exe；注意用脚本冒充时，拿不到 ``--selftest``
-    的退出码，因为脚本会把参数当成数据、跑完就退 0。
+    ``timeout`` 以秒计，超时、启动失败或退出码非零均视为未通过。
+    测试可用 ``prefix`` 指定脚本解释器，默认直接运行可执行文件。
     """
     if not exe.exists():
         return False, "升级包里没有 xdao-export.exe"
@@ -254,12 +223,9 @@ def run_selftest(
     return False, f"新版本自检没过：{detail}"
 
 
-# ---------------------------------------------------------------- 升级计划
-
-
 @dataclass
 class UpgradePlan:
-    """换上去这件事该怎么做（拿不准就 ``possible`` 为假）。"""
+    """原地升级的可行性、目标路径和待退出进程。"""
 
     possible: bool
     reason: str = ""
@@ -282,10 +248,7 @@ def plan_upgrade(
     frozen: bool | None = None,
     writable: Callable[[Path], bool] = can_write_dir,
 ) -> UpgradePlan:
-    """判断「原地升级」这条路走不走得通。
-
-    走不通时应直接向用户说明原因，所以 ``reason`` 是中文的。
-    """
+    """检查原地升级条件，失败时在 ``reason`` 中提供可直接显示的原因。"""
     frozen_now = is_frozen() if frozen is None else frozen
     here = target or app_dir()
     exe = launcher or (here / LAUNCHER_NAME)
@@ -301,17 +264,11 @@ def plan_upgrade(
     return UpgradePlan(True, "", here, exe, os.getpid())
 
 
-# ---------------------------------------------------------------- 动手换
-
-
 def _pid_running(pid: int) -> bool:
-    """这个进程号现在还有主吗。
+    """判断进程是否仍在运行。
 
-    **Windows 上 ``os.kill(pid, 0)`` 靠不住**：对已经退出的进程号它一样会
-    正常返回（不抛 ``OSError``），于是「帮手还在不在」永远问不出「不在」。
-    测试中曾出现：拿着一个早就退出的进程号做判断，清理逻辑以为帮手还活着，
-    暂存目录就一直留着。所以这里在 Windows 上直接用 ``OpenProcess`` +
-    ``WaitForSingleObject``：拿得到句柄、而且没进入「已结束」状态，才算活着。
+    Windows 上 ``os.kill(pid, 0)`` 无法可靠探测进程状态，改用 OpenProcess
+    获取句柄并通过 WaitForSingleObject 检查退出状态。
     """
     if pid <= 0:
         return False
@@ -344,7 +301,7 @@ def _windows_pid_running(pid: int) -> bool:
 
 
 def wait_for_exit(pid: int, timeout: float = WAIT_FOR_EXIT_SECONDS) -> bool:
-    """等某个进程退出（超时返回 False）。"""
+    """等待指定进程退出，超时返回 False。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not _pid_running(pid):
@@ -354,10 +311,9 @@ def wait_for_exit(pid: int, timeout: float = WAIT_FOR_EXIT_SECONDS) -> bool:
 
 
 def swap_in(payload: Path, plan: UpgradePlan) -> Path:
-    """把 ``payload`` 搬到现场，返回留下的旧目录（出问题可以自己改回来）。
+    """将旧程序目录改名备份，再移入新版并返回备份路径。
 
-    先给旧目录改名（一次 O(1) 的改名，要么成、要么现场没动），再把新的搬进来。
-    新目录搬不过来时，会把旧名字改回去。
+    移入失败时，仅在目标路径不存在且备份仍可用时恢复原名。
     """
     if plan.target is None or not plan.possible:
         raise UpdateCheckError("这次升级没办法原地进行")
@@ -376,7 +332,7 @@ def swap_in(payload: Path, plan: UpgradePlan) -> Path:
 def cleanup_backups(
     parent: Path | None = None, *, keep_seconds: float = BACKUP_KEEP_SECONDS
 ) -> list[Path]:
-    """清掉上次升级留下的旧目录（只删够旧的，删不掉就算了）。"""
+    """按目录修改时间清理过期备份，返回成功删除的路径。"""
     here = parent or app_dir()
     removed: list[Path] = []
     try:
@@ -402,9 +358,6 @@ def cleanup_backups(
     return removed
 
 
-# ---------------------------------------------------------------- 两种模式
-
-
 def spawn_helper(
     plan: UpgradePlan,
     payload: Path,
@@ -412,11 +365,9 @@ def spawn_helper(
     exe: Path | None = None,
     popen: Callable[..., Any] = subprocess.Popen,
 ) -> Any:
-    """叫醒「另一个自己」去做替换，本进程随后就该退出了。
+    """启动升级包中的辅助进程，调用方随后应退出。
 
-    帮手用的是**已经解压好的新版本**里那个 exe —— 它跟现场是同一个程序，
-    所以不依赖系统里有没有 Python、也不依赖 PowerShell 策略，而且它一跑
-    起来就带上了自己的 ``_internal``。
+    辅助进程使用包内的启动器和 ``_internal``，无需系统安装 Python 或运行 PowerShell。
     """
     helper_exe = exe or payload_launcher(payload)
     if not helper_exe.exists():
@@ -432,10 +383,9 @@ def spawn_helper(
         str(plan.launcher or (plan.target / LAUNCHER_NAME)),
     ]
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    # 帮手的输出要留痕：它是从包里跑起来的窗口程序（没有控制台，print 等于扔了），
-    # 万一换不动，用户与维护者均需能够查看辅助进程的诊断信息。写不成就算了，别耽误升级。
+    # 打包版没有控制台，尽量将辅助进程输出写入日志，打开日志失败仍可升级。
     try:
-        log = open(  # noqa: SIM115 —— 句柄要留给子进程用，不能关
+        log = open(  # noqa: SIM115 - 日志句柄传给子进程
             payload.parent.parent / "xdao-update.log", "a", encoding="utf-8"
         )
     except OSError:
@@ -453,9 +403,9 @@ def apply_update(
     *,
     spawn: Callable[..., Any] = subprocess.Popen,
 ) -> int:
-    """帮手模式：等老进程走人 → 换上去 → 启动新版 → 清理。
+    """等待旧进程退出，替换目录并启动新版。
 
-    返回给命令行用的退出码（0 表示换成功、新版已启动）。
+    替换和启动均成功时返回退出码 0，暂存目录清理失败不影响退出码。
     """
     out = sys.stdout
     if not wait_for_exit(pid):
@@ -488,14 +438,7 @@ def apply_update(
 
 
 def _remove_tree(path: Path, wait: float = 1.2) -> bool:
-    """耐心试几遍删目录，等文件句柄松开。
-
-    删不掉不算错 —— 调用方会改名字留记号，让下一次启动来收。
-
-    在 ``wait`` 这段时间里每 0.25 秒试一次。**试到就立刻返回**，所以正常情况
-    下不会有任何等待；只有真的删不掉才会耗满。默认 1.2 秒是给「刚下完、刚解压完」
-    这类自己人用的，帮手那边要等老进程彻底退出（实测要几秒），会传更大的值。
-    """
+    """删除目录，文件仍被占用时每隔 0.25 秒重试，超时返回 False。"""
     deadline = time.monotonic() + max(wait, 0.0)
     while True:
         shutil.rmtree(path, ignore_errors=True)
@@ -507,13 +450,9 @@ def _remove_tree(path: Path, wait: float = 1.2) -> bool:
 
 
 def _staging_root_of(payload: Path) -> Path:
-    """从新版本目录往上找出它所在的暂存目录。
+    """按 STAGING_DIR_NAME 查找暂存目录，兼容不同的解压层级。
 
-    **不能写死成 ``payload.parent`` 或 ``payload.parent.parent``**：解压出来的
-    布局是 ``<暂存目录>/payload/<包名>``（界面那边把 ``into`` 传成 ``staging/'payload'``），
-    但用例里可能只摆一层，包名也可能和目录名不一样。所以按名字往上找：
-    谁叫 :data:`STAGING_DIR_NAME` 谁就是暂存目录。找不到就返回 ``payload.parent``，
-    让调用方的名字检查去拒绝它。
+    未匹配时返回 ``payload.parent``，由调用方在清理前核对目录名。
     """
     for candidate in (payload.parent, *payload.parents):
         if candidate.name == STAGING_DIR_NAME:
@@ -522,11 +461,7 @@ def _staging_root_of(payload: Path) -> Path:
 
 
 def _cleanup_staging(payload: Path, wait: float = 1.2) -> None:
-    """删掉临时目录里剩下的空壳（删不掉就改名留记号，交给下一次启动）。
-
-    失败路径（用户取消、自检没过、换不动）用它 —— 这时帮手还没住进去，
-    一般删得掉。
-    """
+    """升级中止后清理暂存目录，删除失败时改名以便下次启动清理。"""
     root = _staging_root_of(payload)
     if root.name != STAGING_DIR_NAME:
         return
@@ -536,12 +471,9 @@ def _cleanup_staging(payload: Path, wait: float = 1.2) -> None:
 
 
 def _retire_staging(root: Path) -> Path | None:
-    """给暂存目录改个「记号」名，好让下一次启动认出它、清掉它。
+    """将进程号和时间戳追加到暂存目录名，供后续启动识别。
 
-    换目录成功之后必须走这一步（见 :func:`apply_update`）：那一刻**升级辅助进程自己
-    正住在里面**（帮手跑的就是升级包里的 exe），Windows 删不掉正在运行的 exe，
-    再耐心都是白等。所以干脆不试删，直接改名走人 —— 新版下一次启动时
-    那个进程早就没了，一删就掉。
+    Windows 可能因辅助进程仍占用文件而拒绝删除，升级完成后先尝试改名。
     """
     if root.name != STAGING_DIR_NAME:
         return None
@@ -549,25 +481,18 @@ def _retire_staging(root: Path) -> Path | None:
     try:
         os.replace(root, marker)
     except OSError:
-        return None  # 连名字都改不了就随它去，系统迟早会清临时目录
+        return None
     return marker
-
 
 
 def cleanup_staging_leftovers(
     root: Path | None = None, wait: float = 1.2, *, min_age: float | None = None
 ) -> int:
-    """清掉上次升级留下的暂存目录（新版启动后调用）。
+    """清理升级暂存目录并返回成功删除的目录数。
 
-    返回清掉几个。两条规矩，都是为了不误伤正在进行的升级：
-
-    - 普通暂存目录（``xdao-export-update``）要放够 :data:`STAGING_STALE_SECONDS`
-      才动 —— 下载十几 MB、解压、跑自检都需要时间；
-    - 记号目录（``…leftover-<帮手进程号>-<时间>``）名字里就记着帮手是谁，
-      那个进程已经没了就能立刻清，只有拿不到进程号时才按
-      :data:`LEFTOVER_MIN_AGE` 兜底。
-
-    ``wait`` / ``min_age`` 是给用例留的（默认值就是运行环境要用的值）。
+    普通目录按 STAGING_STALE_SECONDS 判断是否过期。已改名目录的辅助进程
+    退出后可立即清理，否则按 LEFTOVER_MIN_AGE 判断。``min_age`` 可覆盖这两个期限，
+    ``wait`` 指定单个目录的删除重试时限，单位均为秒。
     """
     parent = (root if root is not None else default_staging_root()).parent
     removed = 0
@@ -595,7 +520,7 @@ def cleanup_staging_leftovers(
         except OSError:
             continue
         if helper_pid and not _pid_running(helper_pid):
-            pass  # 帮手已经走了，立刻就能清
+            pass  # 辅助进程已退出，无需等待目录过期。
         elif age < limit:
             continue
         if _remove_tree(entry, wait):
@@ -611,14 +536,9 @@ def cleanup_staging_leftovers_at_startup(
     gap: float = 6.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    """启动后台清理：盯一会儿，等帮手真的退出去了再收。
+    """启动时分轮清理升级残留，返回累计删除的目录数。
 
-    不能只尝试一次，原因是：新版刚起来的那几秒，**帮手可能还在**（它要等老进程
-    走干净才换目录，替换完成后才启动主程序），而它自己就住在那个记号目录里，
-    Windows 谁也不许删它。实测第一次就试，十有八九删不掉，用户 `%TEMP%`
-    里就会一直躺着几十 MB。所以隔一会儿再试几次，帮手一走立刻收掉。
-
-    返回一共清掉几个。``attempts`` / ``gap`` / ``sleep`` 是给用例留的。
+    新版启动时辅助进程可能仍占用文件，默认每隔 6 秒再试一次，共尝试 5 轮。
     """
     total = 0
     for attempt in range(max(1, attempts)):
@@ -629,10 +549,7 @@ def cleanup_staging_leftovers_at_startup(
 
 
 def discard_staging(root: Path | None = None) -> None:
-    """放弃这次升级：把暂存目录整个丢掉，别在用户 %TEMP% 里留几个 G。
-
-    升级失败、用户取消、自检没过都会走这里 —— 换不成就当没发生过。
-    """
+    """取消升级或自检失败后清理暂存目录，仅处理名称匹配的目录。"""
     target = root if root is not None else default_staging_root()
     if target.name != STAGING_DIR_NAME:
         return
@@ -640,7 +557,7 @@ def discard_staging(root: Path | None = None) -> None:
 
 
 def remove_quietly(path: Path) -> None:
-    """删个文件，删不掉也不吭声（比如已经被别的东西占住了）。"""
+    """删除文件，忽略文件不存在或被占用等系统错误。"""
     try:
         path.unlink()
     except OSError:
