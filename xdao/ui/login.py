@@ -300,12 +300,20 @@ class LoginDialog(tk.Toplevel):
         )
         self.login_button.pack(side="right")
 
-        self.remember_var = tk.BooleanVar(master=self, value=True)
+        can_remember = not self.settings.load_failed
+        self.remember_var = tk.BooleanVar(master=self, value=can_remember)
+        remember_row = ttk.Frame(outer)
+        remember_row.pack(anchor="w", pady=(theme.gap(2), 0))
         ttk.Checkbutton(
-            outer,
-            text="记住登录状态（在本机保存饼干）",
+            remember_row,
+            text="记住登录状态（在本机保存饼干）" if can_remember else "记住登录状态",
             variable=self.remember_var,
-        ).pack(anchor="w", pady=(theme.gap(2), 0))
+            state="normal" if can_remember else "disabled",
+        ).pack(side="left")
+        if not can_remember:
+            ttk.Label(remember_row, text="配置文件读取失败，登录仅本次有效。").pack(
+                side="left", padx=(theme.gap(2), 0),
+            )
 
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", pady=(theme.gap(2), 0))

@@ -1,4 +1,4 @@
-"""登录窗口的缩放、键盘与关闭时的回归检查，不读取配置或访问网络。"""
+"""离线检查登录窗口的布局、键盘操作和关闭行为，配置仅用临时文件。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from xdao import gui, theme
 from xdao.settings import AppSettings
 
 from .conftest import make_root
+from .test_settings import load_config
 
 
 @pytest.fixture(params=[theme.LIGHT, theme.DARK], ids=["light", "dark"])
@@ -66,8 +67,39 @@ def test_login_renders_account_fields_and_distinct_actions(large_root, tmp_path)
         if isinstance(widget, (ttk.Button, ttk.Checkbutton)):
             _visible(dialog, widget)
     assert dialog.browser_button.winfo_rooty() < fields[0].winfo_rooty()
+    remember = next(w for w in widgets if isinstance(w, ttk.Checkbutton))
+    assert remember.instate(["!disabled"])
     assert dialog.remember_var.get()
+    remember.invoke()
+    assert not dialog.remember_var.get()
     assert dialog.userhash is None
+
+
+@pytest.mark.parametrize("result", [None, "sample"], ids=["cancel", "success"])
+def test_unreadable_config_only_allows_temporary_login(large_root, tmp_path, result):
+    path = tmp_path / "config.json"
+    path.write_bytes(b'{"broken":')
+    dialog = gui.LoginDialog(large_root, object(), load_config(path))
+    dialog.geometry("+3000+3000")
+    large_root.update()
+    widgets = list(gui.Card._walk(dialog))
+    remember = next(w for w in widgets if isinstance(w, ttk.Checkbutton))
+    assert remember.instate(["disabled"])
+    remember.invoke()
+    assert not dialog.remember_var.get()
+    notice = next(w for w in widgets if isinstance(w, ttk.Label) and "读取失败" in w.cget("text"))
+    assert "配置" in notice.cget("text") and "本次" in notice.cget("text")
+    _visible(dialog, remember)
+    _visible(dialog, notice)
+    assert dialog.winfo_width() <= 984 and dialog.winfo_height() <= 688
+    if result is None:
+        next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "取消").invoke()
+    else:
+        dialog._result_queue.put(("ok", result))
+        dialog._poll_login()
+    assert not dialog.winfo_exists() and dialog.userhash == result
+    assert not dialog.remember_var.get()
+    assert path.read_bytes() == b'{"broken":'
 
 
 def test_login_fields_and_captcha_belong_to_the_dialog(monkeypatch, tmp_path):
