@@ -454,6 +454,30 @@ def test_opening_filters_does_not_shrink_input_when_scrollbar_wraps_fields(app: 
         theme.set_font_scale(scale)
 
 
+def test_input_height_settles_after_switching_font_with_open_filters(compact_app, monkeypatch):
+    from xdao.widgets import FlatText
+
+    app = compact_app
+    app.root.geometry("984x841")
+    app.cache_info_var.set("缓存 3 个串，共 4 MB\n" + "C:\\Xdao\\演示目录\\" * 3)
+    _settle(app)
+    heights = []
+    original = FlatText.fit_height
+
+    def fit(field, height, *, max_lines):
+        # 布局循环时停止继续调整，让 Tk 退出事件处理并报告失败。
+        if len(heights) < 32:
+            before = field.text.cget("height")
+            original(field, height, max_lines=max_lines)
+            if field.text.cget("height") != before:
+                heights.append(height)
+
+    monkeypatch.setattr(FlatText, "fit_height", fit)
+    app.switch_font_scale(1.3, persist=False)
+    _settle(app)
+    assert len(heights) < 32, f"输入区高度反复变化：{heights}"
+
+
 @pytest.mark.parametrize(
     ("sequence", "event_kwargs", "direction"),
     [

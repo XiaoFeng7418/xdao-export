@@ -247,8 +247,9 @@ class ExportForm:
         self._sync_advanced_options()
 
         # 输出目录和缓存操作
+        card_gap = theme.gap(2)
         folder_card = Card(inner, padding=theme.gap(3))
-        folder_card.grid(row=1, column=0, sticky="ew", pady=(theme.gap(2), 0))
+        folder_card.grid(row=1, column=0, sticky="ew", pady=(card_gap, 0))
         SectionHeading(folder_card.body, "导出目录").pack(fill="x")
         if not hasattr(self, "output_var"):
             default = self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
@@ -299,14 +300,13 @@ class ExportForm:
         gui.wrap_to_width(self.cache_label, minimum=80)
 
         def fit_input(_event: tk.Event) -> None:
-            # 等输入框和表单的尺寸同步后再计算可用高度。
+            # 卡片画布和外层表单的高度会滞后几轮布局，不能用它们减去已更新的输入框高度。
             if urls_field.winfo_height() != urls_field.winfo_reqheight():
                 return
-            # 按收起筛选时的其余控件高度计算，展开仅增加滚动范围，不推移开关。
-            # grid_bbox 包括筛选行的外边距，收起时该行高度自动变为零。
+            # 排除筛选行及其外边距，展开时只增加滚动范围。卡片之间和底部各留一份间距。
             extra = fields.grid_bbox(0, 4, 1, 4)[3]
-            rest = inner.winfo_reqheight() - urls_field.winfo_reqheight() - extra
-            available = inner.master.winfo_height() - rest - theme.gap(2)
+            rest = input_card.content_height() - urls_field.winfo_reqheight() - extra
+            available = inner.master.winfo_height() - rest - folder_card.content_height() - 2 * card_gap
             urls_field.fit_height(available, max_lines=12)
 
         inner.bind("<Configure>", fit_input, add="+")

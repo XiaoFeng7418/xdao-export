@@ -108,12 +108,16 @@ class Card(tk.Frame):
             self._canvas.itemconfigure(self._window, width=max(1, width - self._inset * 2))
         self._redraw()
 
+    def content_height(self) -> int:
+        """按内容的请求高度计算卡片高度，包含上下描边。"""
+        return self.body.winfo_reqheight() + self._inset + self._bottom_inset
+
     def _on_body_configure(self, _event=None) -> None:
         """画布不会自动计入内嵌窗口的请求尺寸。同步尺寸时防止 Configure 重入。"""
         if self._syncing:
             return
         if self._host is None:
-            needed = self.body.winfo_reqheight() + self._inset + self._bottom_inset
+            needed = self.content_height()
             if needed > 1 and int(self._canvas.cget("height")) != needed:
                 self._syncing = True
                 try:
