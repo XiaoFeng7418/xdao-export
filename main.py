@@ -307,22 +307,28 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="像素",
         help="HTML、PDF 和 EPUB 的正文字号（10~28 CSS 像素，默认 14）",
     )
-    parser.add_argument(
-        "--skip-existing",
-        action="store_true",
-        default=None,
+    existing = parser.add_mutually_exclusive_group()
+    existing.add_argument(
+        "--skip-existing", action="store_true", default=None,
         help="跳过已有的同名非空文件，便于继续中断的批量导出",
+    )
+    existing.add_argument(
+        "--no-skip-existing", dest="skip_existing", action="store_false",
+        help="本次取消跳过已有文件。完整导出会替换同名成品，请先备份",
     )
     parser.add_argument(
         "--merge",
         action="store_true",
         help="将多个串合并为一个文件（支持 HTML、TXT、Markdown 和 PDF）。默认每个串单独保存。",
     )
-    parser.add_argument(
-        "--hashes",
-        default=None,
-        metavar="饼干",
-        help="只导出这些饼干，多个用逗号或空格分隔",
+    authors = parser.add_mutually_exclusive_group()
+    authors.add_argument(
+        "--hashes", metavar="饼干",
+        help="只导出这些饼干的发言，多个用逗号或空格分隔，优先于 --scope",
+    )
+    authors.add_argument(
+        "--no-hashes", action="store_true",
+        help="本次忽略已保存的作者筛选，配合 --scope all 导出全部楼层",
     )
     parser.add_argument(
         "--template",
@@ -330,11 +336,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="模板",
         help="文件名模板，占位符 {title} {id} {date} {po} {count}",
     )
-    parser.add_argument(
-        "--no-cache",
-        action="store_true",
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--no-cache", dest="use_cache", action="store_false", default=None,
         help="忽略本地缓存，重新抓取所选范围",
     )
+    cache.add_argument("--use-cache", action="store_true", help="本次启用本地缓存，复用有效页面和图片")
     parser.add_argument(
         "--cache-dir",
         default=None,
@@ -715,11 +722,9 @@ def run_cli(args: argparse.Namespace) -> int:
     font_size = _effective_font_size(args, settings)
     page_workers = _effective_page_workers(args, settings)
     merge_export = bool(getattr(args, "merge", False))
-    skip_existing = (
-        True
-        if getattr(args, "skip_existing", None)
-        else bool(getattr(settings, "skip_existing", False))
-    )
+    skip_existing = args.skip_existing
+    if skip_existing is None:
+        skip_existing = bool(getattr(settings, "skip_existing", False))
     requested = _merge_thread_sources(args)
     if isinstance(requested, str):
         print(f"清单文件有误：{requested}", file=sys.stderr)
@@ -796,10 +801,10 @@ def run_cli(args: argparse.Namespace) -> int:
             raise XdaoError(f"备用导出目录无法创建：{output_dir}\n{exc}") from None
     format_key = args.format or settings.format_key or "html"
     scope = args.scope or settings.scope or "all"
-    hashes = _collect_hashes(args.hashes) or settings.parse_hashes()
+    hashes = [] if args.no_hashes else (_collect_hashes(args.hashes) or settings.parse_hashes())
     scope_label = "指定作者" if hashes else scope
     template = args.template if args.template is not None else (settings.filename_template or None)
-    use_cache = not args.no_cache and settings.use_cache
+    use_cache = settings.use_cache if args.use_cache is None else args.use_cache
     cache_dir = Path(args.cache_dir) if args.cache_dir else settings.resolved_cache_dir(output_dir)
     cache_note = ""
     if use_cache or args.watch:

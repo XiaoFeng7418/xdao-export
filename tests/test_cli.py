@@ -739,7 +739,9 @@ def test_watch_empty_inputs_do_not_start_polling(contents, error, tmp_path, monk
     assert not output.exists()
 
 
-@pytest.mark.parametrize('saved,flags,enabled', [(True, [], True), (True, ['--no-cache'], False), (False, [], False)])
+@pytest.mark.parametrize('saved,flags,enabled', [
+    (True, [], True), (True, ['--no-cache'], False), (False, [], False), (False, ['--use-cache'], True),
+])
 def test_watch_cache_choice_reaches_first_check_and_loop(out_dir, monkeypatch, saved, flags, enabled):
     from xdao import watcher
 
@@ -1650,8 +1652,113 @@ def test_font_size_flag_wins_over_the_saved_setting(out_dir, monkeypatch):
     assert [kwargs["font_size"] for kwargs in seen] == [24]
 
 
+@pytest.mark.parametrize("flags", [
+    ["--skip-existing", "--no-skip-existing"], ["--no-skip-existing", "--skip-existing"],
+    ["--use-cache", "--no-cache"], ["--no-cache", "--use-cache"],
+    ["--hashes", "abc", "--no-hashes"], ["--no-hashes", "--hashes", "abc"],
+])
+def test_conflicting_reexport_options_stop_before_export(flags):
+    with pytest.raises(SystemExit) as exc:
+        build_parser().parse_args(["7001", *flags])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(("flags", "expected"), [
+    ([], ("po", ["saved"], True, False, 100)),
+    (["--scope", "all"], ("all", ["saved"], True, False, 100)),
+    (["--no-hashes"], ("po", [], True, False, 100)),
+    (["--hashes", "abc,def", "--use-cache"], ("po", ["abc", "def"], True, True, 100)),
+    (["--scope", "all", "--no-hashes", "--use-cache", "--max-pages", "0", "--no-skip-existing"],
+     ("all", [], False, True, 0)),
+])
+def test_reexport_can_override_saved_filters_without_changing_them(out_dir, monkeypatch, flags, expected):
+    exporters, cache = patch_offline(monkeypatch)
+    settings = OfflineSettings()
+    settings.skip_existing = True
+    settings.scope = "po"
+    settings.max_pages = 100
+    settings.parse_hashes = lambda: ["saved"]
+    before = deepcopy(vars(settings))
+    monkeypatch.setattr(OfflineSettings, "load", lambda: settings)
+    fetcher, calls, inits = make_init_recording_fetcher()
+    monkeypatch.setattr(cache, "CachedThreadFetcher", fetcher)
+    seen = []
+
+    def create(*args, **options):
+        def save(thread, scope, output_dir, include_hashes):
+            seen.append((scope, include_hashes, options["skip_existing"]))
+            return make_writing_exporter()().save(thread, scope, output_dir, include_hashes)
+        return SimpleNamespace(save=save)
+
+    monkeypatch.setattr(exporters, "create_exporter", create)
+    assert main(["7001", "-o", str(out_dir), *flags]) == 0
+    assert len(seen) == len(inits) == len(calls) == 1
+    assert (*seen[0], inits[0]["use_cache"], calls[0][1]["max_pages"]) == expected
+    assert vars(settings) == before
+
+
+def test_reexport_replaces_an_old_txt_only_when_requested(out_dir, monkeypatch):
+    from xdao.client import Post
+
+    _, cache = patch_offline(monkeypatch)
+    settings = OfflineSettings()
+    settings.skip_existing = True
+    settings.scope = "po"
+    settings.parse_hashes = lambda: ["saved"]
+    monkeypatch.setattr(OfflineSettings, "load", lambda: settings)
+
+    class CompleteThread(_fetcher_with_note()):
+        def fetch(self, url, **kwargs):
+            result = super().fetch(url, **kwargs)
+            result.posts = [
+                Post(50000001, "PO", "", "", "主帖正文", "", "", "", 0),
+                Post(50577215, "other", "", "", "第一百零一页的回复", "", "", "", 0, page=101),
+            ]
+            return result
+
+    monkeypatch.setattr(cache, "CachedThreadFetcher", CompleteThread)
+    old = out_dir / "测试串 50000001.txt"
+    old.write_text("旧版只导出了 1901 楼", encoding="utf-8")
+    original = old.read_bytes(), old.stat().st_mtime_ns
+    args = ["50000001", "-f", "txt", "-o", str(out_dir)]
+    assert main(args) == 0
+    assert (old.read_bytes(), old.stat().st_mtime_ns) == original
+    settings.until_thread_id = "7001"
+    assert main([*args, "--scope", "all", "--no-hashes", "--until", "0", "--max-pages", "0",
+                 "--use-cache", "--no-skip-existing"]) == 0
+    content = old.read_text(encoding="utf-8")
+    assert "主帖正文" in content and "第一百零一页的回复" in content and "旧版" not in content
+    assert settings.skip_existing and settings.until_thread_id == "7001" and settings.scope == "po"
+    assert settings.parse_hashes() == ["saved"] and not settings.use_cache
+
+
+def test_reexport_filters_apply_to_both_watch_phases(out_dir, monkeypatch):
+    from xdao import watcher
+
+    patch_offline(monkeypatch)
+    settings = OfflineSettings()
+    settings.scope = "po"
+    settings.max_pages = 100
+    settings.until_thread_id = "7001"
+    settings.parse_hashes = lambda: ["saved"]
+    monkeypatch.setattr(OfflineSettings, "load", lambda: settings)
+    seen = []
+
+    def record(client, target, output, *args, **options):
+        if isinstance(target, list):
+            target, = target
+        seen.append((target.scope, target.include_hashes, target.max_pages, options["use_cache"]))
+        return watcher.WatchResult(target)
+
+    monkeypatch.setattr(watcher, "check_once", record)
+    monkeypatch.setattr(watcher, "watch_forever", record)
+    assert main(["50000001", "--watch", "-o", str(out_dir), "--scope", "all", "--no-hashes",
+                 "--until", "0", "--max-pages", "0", "--use-cache"]) == 0
+    assert seen == [("all", [], 0, True)] * 2
+
+
 def test_skip_existing_flag_reaches_the_exporter(out_dir, monkeypatch):
-    """--skip-existing 要给到导出器，并在日志里说一句（不然用户不知道这次少导了）。"""
+    """导出器和日志使用同一份跳过设置。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])
     seen: list[dict] = []
