@@ -79,6 +79,8 @@ class Exporter:
         self.last_skipped = False
         self.missing_images: list[str] = []
         self.require_complete_images = False
+        # 监控先在临时目录生成文档，配图仍写入最终文档旁的共享目录。
+        self.watch_path: Path | None = None
 
     def _check_images(self) -> None:
         if self.require_complete_images and self.missing_images:

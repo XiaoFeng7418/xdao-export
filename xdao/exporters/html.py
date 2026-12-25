@@ -305,7 +305,7 @@ class HtmlBuilder(Exporter):
         """在写入文档前根据输出路径初始化图片目录。"""
         if self.image_mode != "folder":
             return
-        self._images.prepare(path)
+        self._images.prepare(path, watch_path=self.watch_path)
         self._image_cache.clear()
 
     def resolve_image_url(self, src: str) -> str:

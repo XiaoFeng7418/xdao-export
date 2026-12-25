@@ -259,6 +259,11 @@ def check_once(
             detail = f"第 {shown} 页"
             if len(missing) > 8:
                 detail += f"等共 {len(missing)} 页"
+            if getattr(fetched, "suggest_login", False):
+                raise XdaoError(
+                    f"{detail}未抓取成功，站点返回了重复回复，本次未导出。"
+                    "请先停止监控，在应用内重新登录 X 岛，再在同一窗口检查。"
+                )
             raise XdaoError(f"{detail}未抓取成功，本次未导出。下次检查时会重试。")
         if getattr(fetched, "truncated", False) and (
             not target.max_pages or fetched.meta.pages < target.max_pages
@@ -291,7 +296,7 @@ def check_once(
         if refresh_next:
             receipt["refresh_pages"] = True
         updated, result.new_posts, result.edited_posts = watch_output.changes(previous, receipt)
-        expected, template, slot, owned = watch_output.choose_output(
+        expected, template, slot, owned, stamp = watch_output.choose_output(
             thread, Path(output_dir), target.format_key, previous, image_mode=target.image_mode,
         )
         folder = target.image_mode == "folder" and target.format_key in ("html", "markdown")
@@ -336,11 +341,12 @@ def check_once(
             font_size=font_size,
             **options,
         )
-        if repair:
-            exporter.require_complete_images = True
+        if folder:
+            exporter.watch_path = expected
+            exporter.require_complete_images = repair
         try:
-            path = exporter.save(
-                thread, target.scope, Path(output_dir), include_hashes=target.include_hashes,
+            path, written = watch_output.save_checked(
+                exporter, thread, target.scope, target.include_hashes, expected, stamp, stop_event,
             )
         except ImageRepairFailed:
             cancel.check(stop_event)
@@ -351,14 +357,15 @@ def check_once(
             raise XdaoError(f"缺图 {missing_count} 张，已保留原文档。30 分钟后再试。") from None
         if folder:
             if exporter.saved_images:
-                receipt["images"] = [watch_output.image_stamp(name, size) for name, size in exporter.saved_images.items()]
+                receipt["image_mtime"] = True
+                receipt["images"] = [watch_output.image_stamp(name, *info) for name, info in exporter.saved_images.items()]
             if exporter.missing_images:
                 receipt["missing_images"] = len(exporter.missing_images)
                 result.image_note = f"，缺图 {len(exporter.missing_images)} 张，下次检查时重试"
         if target.format_key == "pdf" and path.suffix.lower() != ".pdf":
             raise XdaoError(f"PDF 渲染失败，已改存 {path.name}。下次检查将重试 PDF。")
         pages = getattr(fetched.meta, "pages", 0)
-        receipt.update(slot=slot, file=watch_output.file_stamp(path),
+        receipt.update(slot=slot, file=written,
                        pages=pages, replies=getattr(fetched.meta, "reply_count", None))
         if (thread.site == "xdao" and pages > 1 and not getattr(fetched, "truncated", False)
                 and target.scope == "all" and not target.include_hashes):

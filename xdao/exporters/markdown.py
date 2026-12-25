@@ -62,7 +62,7 @@ class MarkdownBuilder(Exporter):
     def prepare_output(self, path: Path) -> None:
         """在写入文档前根据输出路径初始化图片目录。"""
         if self.image_mode == "folder":
-            self._images.prepare(path)
+            self._images.prepare(path, watch_path=self.watch_path)
 
     def _embedded_target(self, url: str) -> str:
         """缓存图片的 data URI，下载失败时记录地址并缓存空字符串。"""

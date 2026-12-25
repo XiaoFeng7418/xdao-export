@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from ..client import Post, XdaoClient
+from ..client import Post, XdaoClient, XdaoError
 from ._inline import InlineImage, InlineLink, InlinePart, _BODY_START, _TAG_RE, external_href, inline_parts
 
 # 先筛出可能含图的楼层，不为长正文和内嵌图片创建整份小写副本。
@@ -392,6 +392,18 @@ def _same_file_bytes(path: Path, data: bytes) -> bool:
         return False
 
 
+def image_folder_available(folder: Path) -> bool:
+    """HTML 和 Markdown 可以共用目录，但不能沿链接写进其他位置。"""
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return True
+    # Windows 的目录联接可能同时带有普通目录属性。
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 class ImageFolderWriter:
     """为 HTML 和 Markdown 写入同名图片目录，失败时保留外链并记录地址。"""
 
@@ -401,6 +413,7 @@ class ImageFolderWriter:
     def __init__(self, notify) -> None:
         self._notify = notify
         self.directory: Path | None = None
+        self._monitored = False
         self.relative = ""
         self._names: set[str] = set()
         self._files_by_stem: dict[tuple[str, str, int], _ImageCandidates] = {}
@@ -411,12 +424,14 @@ class ImageFolderWriter:
         self._paths: dict[str, str] = {}
         #: 按首次记录的顺序保存下载或写入失败的地址。
         self.missing: list[str] = []
-        # 保留本次引用的文件名和大小，供监控核对配图是否齐全。
-        self.saved_files: dict[str, int] = {}
+        self.saved_files: dict[str, tuple[int, int]] = {}
 
-    def prepare(self, path: Path) -> None:
-        """根据文档路径确定同名 .files 目录，索引已有图片。"""
-        folder = path.with_name(path.stem + ".files")
+    def prepare(self, path: Path, *, watch_path: Path | None = None) -> None:
+        """根据最终文档路径确定同名 .files 目录，索引已有图片。"""
+        self._monitored = watch_path is not None
+        folder = (watch_path or path).with_suffix(".files")
+        if self._monitored and not image_folder_available(folder):
+            raise XdaoError("配图目录已变更，本次未导出。请检查目录后重试。")
         self.directory = folder
         self.relative = folder.name
         self._names.clear()
@@ -536,6 +551,8 @@ class ImageFolderWriter:
         stem, suffix = self._image_stem_suffix(url, data)
         try:
             target = self._store(stem, suffix, data)
+            if self._monitored:
+                self.saved_files[target.name] = (len(data), target.lstat().st_mtime_ns)
         except OSError:
             self._paths[url] = ""
             self.remember_missing(url, "图片存不进目录")
@@ -544,17 +561,26 @@ class ImageFolderWriter:
             self._data.pop(url, None)
         # HTML 和 Markdown 共用相对 URL，保留路径分隔符并转义文件名。
         value = urllib.parse.quote(f"{self.relative}/{target.name}", safe="/")
-        self.saved_files[target.name] = len(data)
         self._paths[url] = value
         return value
 
     def _store(self, stem: str, suffix: str, data: bytes) -> Path:
         assert self.directory is not None
-        candidates = self._files_by_stem.get((stem.casefold(), suffix.casefold(), len(data)))
-        if candidates:
-            identical = candidates.find(data)
-            if identical is not None:
-                return identical
+        stems = [stem]
+        if self._monitored:
+            if not image_folder_available(self.directory):
+                raise XdaoError("配图目录已变更，本次未导出。请检查目录后重试。")
+            # 目录可能由多份文档共用，补图顺序改变时不能借用另一张缺图的文件名。
+            # 已存在的旧版图片仍可按原名匹配，复用前逐字节验证。
+            digest = hashlib.sha256(data).hexdigest()[:24]
+            stem = f"{stem[:MAX_STEM_LENGTH - 25]}-{digest}"
+            stems.insert(0, stem)
+        for name in stems:
+            candidates = self._files_by_stem.get((name.casefold(), suffix.casefold(), len(data)))
+            if candidates:
+                identical = candidates.find(data)
+                if identical is not None:
+                    return identical
         self.directory.mkdir(parents=True, exist_ok=True)
         while True:
             target = self.directory / self._next_name(stem, suffix)

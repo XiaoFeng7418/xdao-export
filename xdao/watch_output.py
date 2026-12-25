@@ -6,13 +6,15 @@ import hashlib
 import json
 import os
 import stat
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
 from . import cancel
 from .cache import post_fingerprint
 from .client import Post, XdaoError
-from .exporters import EXPORTERS, ThreadData, derive_filename, output_path, plain_text, render_filename
+from .exporters import EXPORTERS, Exporter, ThreadData, derive_filename, output_path, plain_text, render_filename
+from .exporters._shared import image_folder_available
 from .exporters.html import DEFAULT_FONT_SIZE
 from .pdf_opts import PdfOptions
 
@@ -53,21 +55,19 @@ def changes(previous: dict, current: dict) -> tuple[bool, int, int]:
 
 
 def file_stamp(path: Path) -> list[int] | None:
-    """只查文件元信息，不必每轮读取大文件；空文件和缺失文件都需要重建。"""
+    """按大小、修改时间和文件标识核对成品，避免每轮读取整个文件。"""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(info.st_mode):
         return []  # 目录或符号链接也占用这个名字，但永远不认作自己的成品。
-    if not info.st_size:
-        return None
     return [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino]
 
 
-def image_stamp(name: str, size: int) -> str:
-    """缓存只保存文件名和大小的摘要，不保存图片地址或本地路径。"""
-    return _digest([name, size])[:24]
+def image_stamp(name: str, size: int, modified: int | None = None) -> str:
+    """不在监控记录中保存图片原名。"""
+    return _digest([name, size] if modified is None else [name, size, modified])[:24]
 
 
 def folder_intact(path: Path, previous: dict, stop) -> bool:
@@ -75,13 +75,17 @@ def folder_intact(path: Path, previous: dict, stop) -> bool:
     saved = previous.get("images")
     if not isinstance(saved, list) or not saved:
         return True
+    # 旧记录只有名称和大小。首次检查时重新补图，避免把同名等长的其他配图当成原图。
+    if not previous.get("image_mtime"):
+        return False
     wanted = {key for key in saved if isinstance(key, str)}
     try:
         with os.scandir(path.with_suffix(".files")) as files:
             for entry in files:
                 cancel.check(stop)
                 if entry.is_file(follow_symlinks=False):
-                    wanted.discard(image_stamp(entry.name, entry.stat(follow_symlinks=False).st_size))
+                    info = entry.stat(follow_symlinks=False)
+                    wanted.discard(image_stamp(entry.name, info.st_size, info.st_mtime_ns))
                     if not wanted:
                         return True
     except FileNotFoundError:
@@ -89,21 +93,9 @@ def folder_intact(path: Path, previous: dict, stop) -> bool:
     return not wanted
 
 
-def _image_folder_available(folder: Path) -> bool:
-    """HTML 和 Markdown 可以共用目录，但不能沿链接写进其他位置。"""
-    try:
-        info = folder.lstat()
-    except FileNotFoundError:
-        return True
-    # Windows 的目录联接可能同时带有普通目录属性。
-    return stat.S_ISDIR(info.st_mode) and not (
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
-
-
 def choose_output(
     thread: ThreadData, output_dir: Path, format_key: str, previous: dict, *, image_mode: str = "embed",
-) -> tuple[Path, str | None, int, bool]:
+) -> tuple[Path, str | None, int, bool, list[int] | None]:
     """只从可信的当前输出目录和标题推导文件名，不接受缓存里的路径或模板。"""
     _, suffix, _ = EXPORTERS.get(format_key, EXPORTERS["html"])
     title = derive_filename(thread)
@@ -117,9 +109,43 @@ def choose_output(
         template = f"No.{{id}} ({number}) {{title}}" if number else None
         path = output_path(output_dir, render_filename(template, thread, title), suffix)
         stamp = file_stamp(path)
-        owned = bool(stamp) and number == slot and previous.get("file") == stamp
-        if stamp is None or owned:
-            if needs_folder and not _image_folder_available(path.with_suffix(".files")):
+        owned = bool(stamp and stamp[0]) and number == slot and previous.get("file") == stamp
+        if stamp is None or (stamp and not stamp[0]) or owned:
+            if needs_folder and not image_folder_available(path.with_suffix(".files")):
                 continue
-            return path, template, number, owned
+            return path, template, number, owned, stamp
     raise XdaoError("监控导出遇到太多同名文件，请清理重复副本或更换导出目录。")
+
+
+def save_checked(
+    exporter: Exporter, thread: ThreadData, scope: str, hashes: list[str],
+    expected: Path, stamp: list[int] | None, stop,
+) -> tuple[Path, list[int]]:
+    """先生成文档，写回前复核目标，避免覆盖下载或渲染期间的本地修改。"""
+    expected.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=expected.parent, prefix="xdao-watch-") as tmp:
+        staged = exporter.save(thread, scope, Path(tmp), include_hashes=hashes)
+        cancel.check(stop)
+        destination = expected
+        if expected.suffix == ".pdf" and staged.suffix == ".html":
+            # PDF 失败时只允许新增网页，不能替换同名 HTML 监控成品。
+            destination, stamp = expected.with_suffix(".html"), None
+        if staged != Path(tmp) / destination.name:
+            raise XdaoError("生成的文件名与监控设置不一致，本次未导出。")
+        written = file_stamp(staged)
+        if not written or not written[0]:
+            raise XdaoError("监控未生成有效文件，已保留原文档。")
+        conflict = f"导出期间 {destination.name} 已更改，本次未覆盖。下次检查时会重试。"
+        if file_stamp(destination) != stamp:
+            raise XdaoError(conflict)
+        try:
+            if stamp is not None:
+                os.replace(staged, destination)
+            elif os.name == "nt":
+                os.rename(staged, destination)
+            else:
+                # POSIX 的 rename 会覆盖目标，首次写入改用不覆盖已有文件的硬链接。
+                os.link(staged, destination)
+        except FileExistsError:
+            raise XdaoError(conflict) from None
+        return destination, written

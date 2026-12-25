@@ -1,9 +1,4 @@
-"""监控与配置的测试（全部离线）。
-
-产物统一写到工作区内已提交的 ``.test-artifacts``：
-受限环境下运行时新建的目录不可写，所以这里显式建目录并复用，
-不依赖 pytest 的 ``tmp_path``。
-"""
+"""监控与配置的离线测试。测试文件保存在工作区的 .test-artifacts 目录中。"""
 
 from __future__ import annotations
 
@@ -28,11 +23,7 @@ ARTIFACTS = Path(__file__).resolve().parent.parent / ".test-artifacts"
 
 
 def workspace_dir(name: str) -> Path:
-    """给一个用例准备干净的产物目录。
-
-    每次调用都清空该目录：监控会往缓存里写"上次导出状态"，
-    若沿用上一次运行的残留，用例之间会互相干扰。
-    """
+    """重建用例目录，防止上次导出的监控记录影响本次增量判断。"""
     import shutil
 
     base = ARTIFACTS / name
@@ -126,7 +117,7 @@ def test_second_check_costs_one_request_and_writes_nothing():
 
     assert result.changed is False
     assert result.exported is None
-    assert api.requests == [(7001, 1)]  # 没有新回复时只花一次请求
+    assert api.requests == [(7001, 1)]  # 回复数未变时只请求首页
     assert "无更新" in target.state
 
 
@@ -458,7 +449,7 @@ def test_check_detects_new_replies_and_reexports():
     target = WatchTarget("7001")
     check_once(api, target, out, cache_dir=cache)
 
-    # 服务器上多了 2 条回复 → 出现第 4 页
+    # 两条新回复使总页数增至四页。
     api.pages[1] = make_page(
         7001, 1, [make_reply(101), make_reply(102)], reply_count=8, page_count=4
     )
@@ -470,7 +461,7 @@ def test_check_detects_new_replies_and_reexports():
 
     assert result.changed is True
     assert result.new_posts == 2
-    assert result.edited_posts == 0  # 老楼层没被改，不应误报
+    assert result.edited_posts == 0
     assert result.first_run is False
     assert result.total_posts == 9
     assert result.exported is not None
@@ -635,7 +626,7 @@ def test_check_respects_format_and_scope():
     assert result.exported is not None
     assert result.exported.suffix == ".md"
     text = result.exported.read_text(encoding="utf-8")
-    # 只抓 PO：主帖在内，普通回复不在
+    # 只导出 PO 发言时保留主帖，排除其他作者的回复。
     assert "主帖正文" in text
     assert "回复 101" not in text
 
@@ -765,7 +756,7 @@ def test_watch_forever_calls_back_per_target():
     def on_result(result) -> None:
         results.append(result)
         if len(results) >= 2:
-            event.set()  # 两个串各检查一次后收工
+            event.set()  # 两个监控目标各检查一次后停止
 
     watch_forever(
         api,
@@ -822,7 +813,7 @@ def test_watch_forever_survives_callback_exception():
         event.set()
         raise RuntimeError("回调炸了")
 
-    # 回调异常不应冒泡出来中断监控
+    # 回调异常不应中断监控。
     watch_forever(
         api,
         [WatchTarget("7001")],
@@ -864,7 +855,6 @@ def test_settings_round_trip():
     settings.watch_targets = [WatchTarget("7001").to_dict()]
     settings.save()
 
-    # 用同一份文件重新加载
     again = AppSettings(_path=settings.config_path)
     again._apply(json.loads(settings.config_path.read_text(encoding="utf-8")))
 
@@ -926,19 +916,19 @@ def test_settings_round_trips_the_theme():
 
 
 def test_settings_rejects_an_unknown_theme():
-    """写了不认识的名字就当没写：界面上不该出现一个空白选项。"""
+    """主题未知或未指定时使用默认浅色主题。"""
     settings = make_settings("theme-bad")
     settings._apply({"theme": "彩虹色"})
 
     assert settings.theme_name == "light"
-    # 缺字段时也要给默认值（老配置文件里没有 theme 这一项）
+    # 兼容缺少主题字段的旧配置。
     settings._apply({})
     assert settings.theme_name == "light"
 
 
 
 def test_settings_save_is_quiet_on_failure():
-    # 指向一个不可能的路径，save() 不应抛异常
+    # 写入失败时，save() 不应抛出异常。
     settings = AppSettings(_path=Path("Z:/不存在的盘/xdao/config.json"))
     settings.save()
 
@@ -966,20 +956,13 @@ def test_resolved_cache_dir_prefers_explicit_setting():
     assert settings.resolved_cache_dir("D:/out") == Path("D:/mycache")
 
 
-# ---------- PDF 选项要一路传到监控用的导出器 ----------
-#
-# 起因：v0.8.0 给 PDF 加了纸张/边距设置，但串监控那条路没接上 ——
-# 用户在设置里选了 A3、无边距，手动导出对、后台监控导出的却还是默认纸张。
-# 这类「只有一条路接上了」的漏洞靠查看不出来，所以用契约断言钉住。
+# ---------- 监控导出选项 ----------
 
 
 def test_check_once_hands_pdf_options_and_browser_to_the_exporter(monkeypatch):
-    """监控导出 PDF 时，设置里的纸张/边距与浏览器路径必须传下去。
+    """验证监控导出时的纸张、边距和浏览器路径能传递到 PDF 渲染层。
 
-    渲染换成假件：真渲染要**启动浏览器**，而这条用例验的是「设置有没有一路传到渲染层」，
-    与浏览器起不起得来无关。运行环境渲染由 `tests/test_pdf_render.py` 在
-    `XDAO_PDF_TEST=1` 时单独跑（2026-10-02：这条用例在 CI 上因为浏览器起不来红过一次，
-    日志是 `CdpError: 等了 60 秒还没等到 Chrome 的调试端口`）。
+    这里替换渲染函数以避免启动浏览器。实际渲染由 test_pdf_render.py 验证。
     """
     import xdao.watcher as watcher_module
     from xdao.exporters import pdf as pdf_module
@@ -1023,7 +1006,7 @@ def test_check_once_hands_pdf_options_and_browser_to_the_exporter(monkeypatch):
 
 
 def test_check_once_defaults_keep_the_old_behaviour(monkeypatch):
-    """不传这两项时不能凭空多出参数 —— 老调用方（含测试）必须照常工作。"""
+    """未指定浏览器路径和 PDF 选项时，传给导出器的两个参数均为 None。"""
     import xdao.watcher as watcher_module
 
     _, out, cache = prepare_dirs("watcher-pdf-default")
@@ -1044,10 +1027,7 @@ def test_check_once_defaults_keep_the_old_behaviour(monkeypatch):
 
 
 def test_check_once_passes_target_max_pages_to_the_fetcher(monkeypatch):
-    """监控的「最多页数」以前没接上：勾了 2 页，后台每轮还是把整串抓完。
-
-    现在每个目标自己记着页数上限（0＝不限），check_once 必须把它交给抓取层。
-    """
+    """每次检查都应将监控目标的页数上限传给抓取器。"""
     import xdao.watcher as watcher_module
 
     _, out, cache = prepare_dirs("watcher-max-pages")
@@ -1065,20 +1045,20 @@ def test_check_once_passes_target_max_pages_to_the_fetcher(monkeypatch):
     assert check_once(api, WatchTarget("7001", max_pages=2), out, cache_dir=cache).ok
     assert calls[0]["max_pages"] == 2
 
-    # 老目标（没设过上限）＝ 0，抓取层按「不限」处理，不会凭空截断整串
+    # 未设置页数上限时传入 0，由抓取器应用默认安全上限。
     assert check_once(api, WatchTarget("7001"), out, cache_dir=cache).ok
     assert calls[1]["max_pages"] == 0
 
 
 def test_watch_target_max_pages_roundtrips_through_dict():
-    """页数上限要跟着列表一起存盘/读回，重开程序不能丢。"""
+    """监控目标在保存和加载后应保留页数上限。"""
     target = WatchTarget("7001", max_pages=3)
     again = WatchTarget.from_dict(target.to_dict())
     assert again.max_pages == 3
 
 
 def test_watch_forever_passes_pdf_options_into_every_check(monkeypatch):
-    """后台循环的每一轮检查都要带上 PDF 选项与浏览器路径。"""
+    """监控循环应向单次检查传递 PDF 选项和浏览器路径。"""
     import xdao.watcher as watcher_module
     from xdao.pdf_opts import PdfOptions
 
@@ -1089,7 +1069,7 @@ def test_watch_forever_passes_pdf_options_into_every_check(monkeypatch):
 
     def fake_check(*args, **kwargs):
         calls.append(kwargs)
-        event.set()  # 检查一次就收工
+        event.set()  # 首次检查后停止
         return empty
 
     monkeypatch.setattr(watcher_module, "check_once", fake_check)
@@ -1111,7 +1091,7 @@ def test_watch_forever_passes_pdf_options_into_every_check(monkeypatch):
     assert all(call["pdf_options"] is options for call in calls)
 
 
-# ---------- Site namespaces and legacy watch records ----------
+# ---------- 站点隔离与旧版监控记录 ----------
 
 
 def test_watch_target_keeps_the_legacy_xdao_record_and_key() -> None:
@@ -1184,9 +1164,11 @@ def test_check_once_preserves_bog_site_into_fetching_and_exporting(monkeypatch, 
             )
 
     class Exporter:
-        def save(self, thread, *args, **kwargs):
+        def save(self, thread, scope, output_dir, **kwargs):
             seen.append(thread)
-            return tmp_path / "bog.html"
+            path = output_dir / "title.html"
+            path.write_text("test", encoding="utf-8")
+            return path
 
     monkeypatch.setattr(watcher_module, "CachedThreadFetcher", Fetcher)
     monkeypatch.setattr(watcher_module, "create_exporter", lambda *args, **kwargs: Exporter())
@@ -1381,3 +1363,274 @@ def test_watch_image_folder_skips_links(artifacts_dir, monkeypatch, junction):
     monkeypatch.setattr(Path, "lstat", inspect)
     assert choose_output(thread, artifacts_dir, "html", {}, image_mode="folder")[2] == 1
     assert choose_output(thread, artifacts_dir, "html", {})[2] == 0
+
+
+def _watch_same_name_images():
+    from tests import SAMPLE_JPEG
+
+    api = build_three_page_api()
+    first, second = api.pages[1]["Replies"]
+    first.update(img="a/pic", ext=".jpg", user_hash="aaa")
+    second.update(img="b/pic", ext=".jpg", user_hash="bbb")
+    a, b = SAMPLE_JPEG + b"a", SAMPLE_JPEG + b"b"
+    api.download_image = lambda url: a if url.endswith("/a/pic.jpg") else b
+    return api, a, b
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown"])
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_watch_interrupted_repair_preserves_same_name_images(artifacts_dir, monkeypatch, fmt, outcome):
+    from tests.test_exporters import _folder_images
+    from xdao.cancel import ExportCancelled
+    from xdao.exporters._shared import ImageFolderWriter
+    from xdao.watcher import load_export_state
+
+    api, a, b = _watch_same_name_images()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key=fmt, image_mode="folder")
+    doc = check_once(api, target, artifacts_dir, cache).exported
+    original = doc.read_bytes()
+    state = load_export_state(cache, target)
+    first, second = _folder_images(doc)
+    assert (first.read_bytes(), second.read_bytes()) == (a, b)
+    first.parent.rename(artifacts_dir / "保留原图")
+    api.download_image = lambda url: None if url.endswith("/a/pic.jpg") else b
+
+    if outcome == "cancelled":
+        stop = threading.Event()
+        write = ImageFolderWriter.write
+
+        def cancel_after_second_image(writer, client, url):
+            result = write(writer, client, url)
+            if result and url.endswith("/b/pic.jpg"):
+                stop.set()
+            return result
+
+        monkeypatch.setattr(ImageFolderWriter, "write", cancel_after_second_image)
+        with pytest.raises(ExportCancelled):
+            check_once(api, target, artifacts_dir, cache, stop_event=stop)
+        assert load_export_state(cache, target) == state
+    else:
+        retry = check_once(api, target, artifacts_dir, cache)
+        assert not retry.ok and "保留原文档" in retry.error
+
+    assert doc.read_bytes() == original and target.exports == 1
+    assert not list(artifacts_dir.rglob("*.part"))
+    # 原文档仍引用这两个位置。补图可以未完成，但不能让第二张图出现在第一楼。
+    assert not first.exists() or first.read_bytes() == a
+    assert not second.exists() or second.read_bytes() == b
+
+
+@pytest.mark.parametrize("fmt,other", [("html", "markdown"), ("markdown", "html")])
+def test_watch_shared_folder_repairs_same_name_images_in_reverse_order(artifacts_dir, fmt, other):
+    from tests.test_exporters import _folder_images
+
+    api, a, b = _watch_same_name_images()
+    cache = artifacts_dir / "cache"
+    first = WatchTarget("7001", format_key=fmt, image_mode="folder", include_hashes=["aaa"])
+    second = WatchTarget("7001", format_key=other, image_mode="folder", include_hashes=["bbb"])
+    doc_a = check_once(api, first, artifacts_dir, cache).exported
+    doc_b = check_once(api, second, artifacts_dir, cache).exported
+    image_a, = _folder_images(doc_a)
+    image_b, = _folder_images(doc_b)
+    assert image_a.parent == image_b.parent
+    assert (image_a.read_bytes(), image_b.read_bytes()) == (a, b)
+    image_a.parent.rename(artifacts_dir / "保留原图")
+
+    # 两图大小相同，先恢复第二份文档也不能占用第一份文档的配图路径。
+    assert check_once(api, second, artifacts_dir, cache).exported == doc_b
+    assert not image_a.exists() or image_a.read_bytes() == a
+    assert check_once(api, first, artifacts_dir, cache).ok
+    restored_a, = _folder_images(doc_a)
+    restored_b, = _folder_images(doc_b)
+    assert (restored_a.read_bytes(), restored_b.read_bytes()) == (a, b)
+    for target in (first, second):
+        again = check_once(api, target, artifacts_dir, cache)
+        assert again.ok and not again.changed
+
+
+@pytest.mark.parametrize('fmt', ['html', 'markdown'])
+def test_watch_preserves_manual_edits_during_image_repair(artifacts_dir, fmt):
+    from tests import SAMPLE_JPEG
+    from tests.test_exporters import _folder_images
+    from xdao.watcher import load_export_state
+
+    api = build_three_page_api()
+    api.pages[1]['Replies'][0].update(img='cover', ext='.jpg')
+    api.download_image = lambda url: SAMPLE_JPEG
+    cache = artifacts_dir / 'cache'
+    target = WatchTarget('7001', format_key=fmt, image_mode='folder')
+    doc = check_once(api, target, artifacts_dir, cache).exported
+    record = load_export_state(cache, target)
+    image, = _folder_images(doc)
+    image.unlink()
+
+    def download(url):
+        doc.write_bytes(b'edited while downloading')
+        return SAMPLE_JPEG
+
+    api.download_image = download
+    result = check_once(api, target, artifacts_dir, cache)
+    assert not result.ok and '已更改' in result.error
+    assert doc.read_bytes() == b'edited while downloading'
+    assert not result.exported and target.exports == 1 and load_export_state(cache, target) == record
+    api.download_image = lambda url: SAMPLE_JPEG
+    retry = check_once(api, target, artifacts_dir, cache)
+    assert retry.ok and retry.exported != doc and doc.read_bytes() == b'edited while downloading'
+    assert not list(artifacts_dir.glob('xdao-watch-*'))
+
+
+@pytest.mark.parametrize('fmt,ext', [('txt', '.txt'), ('html', '.html'), ('markdown', '.md'),
+                                      ('epub', '.epub'), ('pdf', '.pdf'), ('pdf', '.html')])
+def test_watch_keeps_files_created_while_rendering(artifacts_dir, fmt, ext, monkeypatch):
+    from xdao.exporters import EXPORTERS, pdf
+
+    path = artifacts_dir / ('测试串标题' + ext)
+    target = WatchTarget('7001', format_key=fmt, image_mode='drop')
+    cls = EXPORTERS[fmt][2]
+    original = cls.save
+
+    def render(html, output_pdf, **kwargs):
+        if ext == '.html':
+            raise pdf.PdfError('unavailable')
+        Path(output_pdf).write_bytes(b'%PDF-1.4')
+        return Path(output_pdf)
+
+    def create_other_file(exporter, *args, **kwargs):
+        path.write_bytes(b'created during export')
+        return original(exporter, *args, **kwargs)
+
+    monkeypatch.setattr(pdf, 'render_html_to_pdf', render)
+    monkeypatch.setattr(cls, 'save', create_other_file)
+    result = check_once(build_three_page_api(), target, artifacts_dir, artifacts_dir / 'cache')
+    assert path.read_bytes() == b'created during export'
+    assert not result.ok and '已更改' in result.error and not result.exported and not target.exports
+    assert not list(artifacts_dir.glob('xdao-watch-*'))
+
+
+@pytest.mark.parametrize('fmt', ['html', 'markdown'])
+def test_watch_rechecks_same_size_image_after_edit(artifacts_dir, fmt):
+    import os
+
+    from tests import SAMPLE_JPEG
+    from tests.test_exporters import _folder_images
+
+    api = build_three_page_api()
+    api.pages[1]['Replies'][0].update(img='cover', ext='.jpg')
+    api.download_image = lambda url: SAMPLE_JPEG
+    cache = artifacts_dir / 'cache'
+    target = WatchTarget('7001', format_key=fmt, image_mode='folder')
+    doc = check_once(api, target, artifacts_dir, cache).exported
+    image, = _folder_images(doc)
+    image.write_bytes(b'x' * len(SAMPLE_JPEG))
+    os.utime(image, (1000000000, 1000000000))
+    retry = check_once(api, target, artifacts_dir, cache)
+    assert retry.ok and retry.exported == doc
+    repaired, = _folder_images(doc)
+    assert image.read_bytes() == b'x' * len(SAMPLE_JPEG) and repaired.read_bytes() == SAMPLE_JPEG
+    assert not check_once(api, target, artifacts_dir, cache).changed
+
+
+def test_watch_repeated_page_includes_login_guidance(artifacts_dir, monkeypatch):
+    from tests.test_cache import FakeApi, long_thread_pages
+    from xdao.cache import CachedThreadFetcher
+
+    monkeypatch.setattr(CachedThreadFetcher, 'RETRY_DELAY', 0)
+    pages = long_thread_pages()
+    pages[101] = pages[100]
+    api = FakeApi(pages)
+    target = WatchTarget('7001', format_key='txt')
+    result = check_once(api, target, artifacts_dir, artifacts_dir / 'cache', use_cache=False)
+    assert not result.ok and '第 101 页' in result.error and '重复' in result.error
+    assert '应用内' in result.error and '登录' in result.error and '跳过已有' not in result.error
+    assert not target.exports and not list(artifacts_dir.glob('*.txt'))
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown"])
+@pytest.mark.parametrize("available", [True, False])
+def test_watch_rechecks_legacy_image_stamps(artifacts_dir, fmt, available):
+    from tests.test_exporters import _folder_images
+    from xdao.watch_output import file_stamp, image_stamp
+    from xdao.watcher import load_export_state, save_export_state
+
+    api, a, b = _watch_same_name_images()
+    cache = artifacts_dir / "cache"
+    target = WatchTarget("7001", format_key=fmt, image_mode="folder", include_hashes=["aaa"])
+    doc = check_once(api, target, artifacts_dir, cache).exported
+    image, = _folder_images(doc)
+    assert image.read_bytes() == a
+
+    # 旧版只记录名称和大小。另一份文档先补图时，可能将等长的 B 写到 A 的原位置。
+    original = image.with_name("pic.jpg")
+    image.rename(original)
+    document = doc.read_bytes().replace(image.name.encode(), original.name.encode())
+    doc.write_bytes(document)
+    state = load_export_state(cache, target)
+    receipt = state["receipt"]
+    receipt.pop("image_mtime", None)
+    receipt["images"] = [image_stamp(original.name, len(a))]
+    receipt["file"] = file_stamp(doc)
+    save_export_state(cache, target, state["posts"], state["exports"], receipt=receipt)
+    original.write_bytes(b)
+    if not available:
+        api.download_image = lambda url: None
+
+    retry = check_once(api, target, artifacts_dir, cache)
+    assert original.read_bytes() == b
+    after = load_export_state(cache, target)["receipt"]
+    if available:
+        assert retry.ok and retry.exported == doc and not retry.new_posts
+        restored, = _folder_images(doc)
+        assert restored.read_bytes() == a and after.get("image_mtime")
+        assert not check_once(api, target, artifacts_dir, cache).changed
+    else:
+        assert not retry.ok and "保留原文档" in retry.error
+        assert doc.read_bytes() == document and target.exports == 1
+        assert after["file"] == receipt["file"] and not after.get("image_mtime")
+        assert after["missing_images"] == 1 and after["image_retry_after"] > 0
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown"])
+def test_watch_rejects_image_folder_redirected_during_download(artifacts_dir, monkeypatch, fmt):
+    import stat
+    from types import SimpleNamespace
+
+    from tests import SAMPLE_JPEG
+
+    api = build_three_page_api()
+    api.pages[1]["Replies"][0].update(img="photo", ext=".jpg")
+    folder = artifacts_dir / "测试串标题.files"
+    folder.mkdir()
+    redirected = False
+    original = Path.lstat
+
+    def inspect(path):
+        if redirected and path == folder:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return original(path)
+
+    def download(url):
+        nonlocal redirected
+        redirected = True
+        return SAMPLE_JPEG
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    api.download_image = download
+    target = WatchTarget("7001", format_key=fmt, image_mode="folder")
+    result = check_once(api, target, artifacts_dir, artifacts_dir / "cache")
+    assert redirected and not result.ok and "配图目录" in result.error
+    assert not list(folder.iterdir()) and not target.exports and not result.exported
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "epub"])
+def test_watch_reuses_relative_output_with_long_title(artifacts_dir, monkeypatch, fmt):
+    api = build_three_page_api()
+    api.pages[1]["title"] = "第一辑.修订版." + "新" * 98
+    monkeypatch.chdir(artifacts_dir)
+    target = WatchTarget("7001", format_key=fmt, image_mode="drop")
+    directory = Path("相对路径")
+    first = check_once(api, target, directory, Path("cache"))
+    assert first.ok and first.exported.is_file() and first.exported.parent.resolve() == directory.resolve()
+    assert first.exported.stem.startswith("第一辑.修订版.") and len(first.exported.stem) <= 80
+    again = check_once(api, target, directory, Path("cache"))
+    assert again.ok and not again.changed and target.exports == 1
