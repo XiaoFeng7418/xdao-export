@@ -1,12 +1,4 @@
-"""图形界面入口的兜底测试。
-
-实测过：打包版弹「Unhandled exception in script」对话框。命令行入口已经堵住了，
-界面这边也必须堵 —— 尤其是打包版（--windowed）**没有 stderr**，
-任何漏出去的异常都会变成 PyInstaller 的错误对话框。
-
-文件末尾两组是 PDF 纸张/边距的接线：前一组是纯逻辑（不开窗口），
-后一组要真的建 Tk 窗口（设置对话框、导出主流程），没有显示环境时跳过。
-"""
+"""图形界面入口、设置、导出和监控的回归测试。"""
 
 from __future__ import annotations
 
@@ -29,7 +21,7 @@ from . import conftest
 
 
 class FakeRoot:
-    """最小可用的 Tk 替身：只记录 after/mainloop 有没有被调用。"""
+    """记录 Tk 定时器和主循环调用。"""
 
     def __init__(self) -> None:
         self.after_calls: list[tuple] = []
@@ -48,7 +40,7 @@ class FakeRoot:
 
 
 def test_run_reports_fatal_when_tk_cannot_start(monkeypatch):
-    """连 tk.Tk() 都建不出来时，要给对话框而不是抛出未处理异常。"""
+    """创建 Tk 根窗口失败时弹窗报告异常。"""
     calls: list[tuple[str, BaseException]] = []
 
     def fake_report(title, exc):
@@ -69,7 +61,7 @@ def test_run_reports_fatal_when_tk_cannot_start(monkeypatch):
 
 
 def test_run_reports_fatal_when_app_init_fails(monkeypatch):
-    """App 初始化失败（例如配置损坏）也要走同一条兜底路径。"""
+    """App 初始化失败时也由入口统一报告异常。"""
     calls: list[tuple[str, BaseException]] = []
     monkeypatch.setattr(gui.tk, "Tk", FakeRoot)
     monkeypatch.setattr(gui, "_report_fatal", lambda title, exc: calls.append((title, exc)))
@@ -88,7 +80,7 @@ def test_run_reports_fatal_when_app_init_fails(monkeypatch):
 
 
 def test_run_exits_quietly_when_ctrl_c_breaks_the_event_loop(monkeypatch) -> None:
-    """Ctrl+C 打断 mainloop：安静退出，不抛、不弹「Unhandled exception」。"""
+    """Ctrl+C 中断主循环时正常退出。"""
     roots: list[object] = []
 
     class _Root:
@@ -113,42 +105,38 @@ def test_run_exits_quietly_when_ctrl_c_breaks_the_event_loop(monkeypatch) -> Non
     monkeypatch.setattr(gui.tk, "Tk", _Root)
     monkeypatch.setattr(gui, "App", _App)
 
-    gui.run()  # 不该往外抛
+    gui.run()
 
     assert roots and roots[0].protocol_calls[0][0] == "WM_DELETE_WINDOW"
 
 def test_describe_export_failure_explains_permission_errors(tmp_path):
-    """写盘被拒时不能只甩一句 errno —— 要说清哪个目录、往哪换、还能查什么。"""
+    """写入被拒时，提示目标目录、建议保存位置和可能的拦截原因。"""
     target = tmp_path / "输出目录" / "某串.html"
     text = gui.describe_export_failure(PermissionError(13, "Permission denied", str(target)))
     assert "PermissionError" in text
-    assert "输出目录" in text  # 指到具体目录，而不是笼统的"导出失败"
-    assert "文档" in text  # 给出一个大概率能写的地方
-    assert "安全软件" in text or "受控文件夹" in text  # 换目录仍失败时的原因
+    assert "输出目录" in text
+    assert "文档" in text
+    assert "安全软件" in text or "受控文件夹" in text
 
 
 def test_describe_export_failure_passes_other_errors_through():
-    """非权限类异常保持原样，别加无关的建议。"""
+    """其他异常保留原始类型和消息。"""
     text = gui.describe_export_failure(ValueError("模板占位符写错了"))
     assert text == "ValueError: 模板占位符写错了"
 
 
 def test_describe_export_failure_explains_a_rejected_cookie():
-    """接口回「必须登入领取饼干」时，要告诉用户去重新登录，而不是只贴原文。"""
+    """饼干失效时保留接口返回的原文，并提示重新登录。"""
     from xdao.client import XdaoError
 
     text = gui.describe_export_failure(XdaoError("必须登入领取饼干后才可以访问"))
-    assert "必须登入领取饼干后才可以访问" in text  # 原文保留
-    assert "登录" in text  # 指明下一步动作
+    assert "必须登入领取饼干后才可以访问" in text
+    assert "登录" in text
     assert "饼干" in text
 
 
 def test_describe_login_failure_says_what_to_do_for_a_session_that_did_not_stick():
-    """实测过：邮箱登录后只看到「未找到可用的饼干」。
-
-    实际原因是跳转提示页被当成了饼干列表。文案必须说清是"这次登录没生效"，
-    并给出两个能马上做的动作（重登 / 用浏览器登录）。
-    """
+    """登录后被重定向回登录页时，提示重试或改用浏览器登录。"""
     title, body = gui.describe_login_failure(
         "登录后没能进入用户系统（X 岛把请求弹回了登录页。）请重新登录：确认密码正确、"
         "验证码是刚刷新出来的那一张。"
@@ -156,13 +144,13 @@ def test_describe_login_failure_says_what_to_do_for_a_session_that_did_not_stick
     assert title == "登录没有生效"
     assert "重新" in body
     assert "用浏览器登录" in body
-    assert "未找到可用的饼干" not in title  # 不能再把话盖回那句误导性的提示
+    assert "未找到可用的饼干" not in title
 
 
 def test_describe_login_failure_keeps_the_captcha_and_password_hints():
     title, body = gui.describe_login_failure("验证码错误，请点击验证码图片刷新后重试。")
     assert "验证码" in title
-    assert "新" in body  # 提示验证码已经换了一张
+    assert "新" in body  # 提示用户使用新验证码
 
     title2, body2 = gui.describe_login_failure("密码错误，请重新输入。")
     assert "密码" in title2
@@ -176,7 +164,7 @@ def test_describe_login_failure_passes_unknown_errors_through():
 
 
 def test_run_installs_a_callback_exception_handler(monkeypatch):
-    """Tk 回调异常不能依赖 stderr —— 打包版没有 stderr。"""
+    """PyInstaller 的 --windowed 模式没有 stderr，Tk 回调异常需在界面上报告。"""
     root = FakeRoot()
     logged: list[str] = []
     shown: list[tuple] = []
@@ -212,7 +200,7 @@ def test_run_installs_a_callback_exception_handler(monkeypatch):
     assert shown and "KeyError" in shown[0][1]
 
 
-# ---- 「直接粘贴饼干登录」：把整段 cookie 贴进来就行，解析交给 browser_login ----
+# 粘贴饼干登录
 
 
 class _FakePasteClient:
@@ -224,7 +212,7 @@ class _FakePasteClient:
 
 
 class FakeLoginDialog:
-    """只提供 _manual_userhash 用得到的那几样东西，免得真开一个 Tk 窗口。"""
+    """提供手动登录所需的窗口接口。"""
 
     def __init__(self) -> None:
         self.client = _FakePasteClient()
@@ -247,7 +235,7 @@ class FakeLoginDialog:
 
 
 class FakeBrowserLoginDialog:
-    """顶掉真子窗口：_open_browser_login 只从它身上读 userhash / failure。"""
+    """模拟浏览器登录窗口，返回 userhash 和失败原因。"""
 
     made: list["FakeBrowserLoginDialog"] = []
 
@@ -255,14 +243,14 @@ class FakeBrowserLoginDialog:
         self.master = master
         self.client = client
         self.settings = settings
-        self.log = log  # v0.13.26：真对话框拿它把「领饼干那条路」的结论写进运行日志
+        self.log = log
         self.userhash: str | None = None
         self.failure = ""
         FakeBrowserLoginDialog.made.append(self)
 
 
 def _run_open_browser_login(monkeypatch, *, failure: str, userhash: str | None = None):
-    """把「用浏览器登录」的收尾逻辑跑一遍，收集日志与关窗动作。"""
+    """记录浏览器登录窗口关闭后的日志和关窗操作。"""
     destroyed: list[bool] = []
     holder = SimpleNamespace(
         client=object(),
@@ -275,8 +263,7 @@ def _run_open_browser_login(monkeypatch, *, failure: str, userhash: str | None =
         destroy=lambda: destroyed.append(True),
         logs=[],
     )
-    # holder 就是「主窗口」：_open_browser_login 会通过 self.app.log 写运行日志，
-    # 这里把 app 指回自己，日志就落在 holder.logs 里。
+    # 由 holder 同时模拟登录窗口和主窗口，记录 self.app.log 的调用。
     holder.app = holder
     holder.log = holder.logs.append
     FakeBrowserLoginDialog.made.clear()
@@ -293,12 +280,7 @@ def _run_open_browser_login(monkeypatch, *, failure: str, userhash: str | None =
 
 
 def test_browser_login_failure_lands_in_the_run_log(monkeypatch):
-    """失败原因不能只留在子窗口那行小字里。
-
-    出问题时贴出来的运行日志里一条登录记录都没有 ——
-    错误只写进了对话框的 status_var，点掉就没了。子窗口关掉之后补写一笔，
-    用户下次贴日志就能带上真正的原因。
-    """
+    """浏览器登录窗口关闭后，运行日志保留失败原因。"""
     holder, logs, _ = _run_open_browser_login(
         monkeypatch, failure="Edge 刚起来就退出了（退出码 21）"
     )
@@ -307,13 +289,12 @@ def test_browser_login_failure_lands_in_the_run_log(monkeypatch):
     assert len(logs) == 1
     assert logs[0].endswith("Edge 刚起来就退出了（退出码 21）")
     assert "浏览器登录失败" in logs[0]
-    # v0.13.26：子窗口还要拿主窗口的日志出口，好把「领饼干那条路」的结论当场写进去
-    # （遇到问题时贴的是运行日志，那条路的原话以前只活在子窗口那行小字里）。
+    # 子窗口通过主窗口的日志回调记录领取饼干的结果。
     assert FakeBrowserLoginDialog.made[-1].log is holder.log
 
 
 def test_browser_login_success_does_not_log_a_failure(monkeypatch):
-    """成功那条路只写登录成功，不许多写一句「没成」。"""
+    """浏览器登录成功时接收 userhash，关闭窗口时不追加日志。"""
     holder, logs, _ = _run_open_browser_login(monkeypatch, failure="", userhash="ABCD1234")
 
     assert holder.userhash == "ABCD1234"
@@ -321,13 +302,13 @@ def test_browser_login_success_does_not_log_a_failure(monkeypatch):
 
 
 def test_browser_login_without_an_app_still_works(monkeypatch):
-    """老的调用方没有 app：拿不到日志对象也不许炸，登录本身照常。"""
+    """未传入主窗口时，浏览器登录失败也能正常返回，无需写日志。"""
     logs: list[str] = []
     holder = SimpleNamespace(
         client=object(),
         settings=object(),
         userhash=None,
-        app=None,  # 旧调用方没传主窗口
+        app=None,
         grab_release=lambda: None,
         grab_set=lambda: None,
         wait_window=lambda dialog: None,
@@ -351,12 +332,7 @@ def test_browser_login_without_an_app_still_works(monkeypatch):
 
 
 def _paste(monkeypatch, text):
-    """把 _manual_userhash 跑一遍，收集它弹过什么框。
-
-    2026-10-01 起粘贴走的是自家窗口（``gui.PasteCookieDialog``，提示文字会换行、
-    还会写清去哪儿抄 userhash），摘 userhash 的活在那个窗口里做完了 —— 所以这里
-    顶掉的是 ``ask_pasted_cookie``，不再是 ``simpledialog.askstring``。
-    """
+    """模拟粘贴窗口返回的 userhash，记录手动登录时的提示。"""
     asked: list[object] = []
     warnings: list[tuple] = []
     errors: list[tuple] = []
@@ -375,7 +351,7 @@ def _paste(monkeypatch, text):
 
 
 def test_manual_userhash_uses_the_paste_window(monkeypatch):
-    """粘贴这条路要开自家窗口，并且把窗口交出来的 userhash 设进去。"""
+    """手动登录使用粘贴窗口返回的 userhash。"""
     dialog, asked, warnings, errors = _paste(monkeypatch, "ABCD1234")
 
     assert asked == [dialog], "必须把对话框自己当父窗口传给粘贴窗口"
@@ -386,7 +362,7 @@ def test_manual_userhash_uses_the_paste_window(monkeypatch):
 
 
 def test_manual_userhash_gives_the_grab_back(monkeypatch):
-    """本窗口 grab_set 过，子窗口要用鼠标：先放开，关掉再收回来。"""
+    """打开子窗口前释放鼠标抓取，关闭后恢复。"""
     dialog, _, _, _ = _paste(monkeypatch, "ABCD1234")
 
     assert dialog.released == 1
@@ -414,20 +390,18 @@ def test_paste_window_explains_why_and_where_to_copy(monkeypatch):
     assert "复制" in steps
 
 
-# ---------------------------------------------------------------------------
-# PDF 纸张/边距：界面上那几个小工具（纯逻辑，不用开窗口）
-# ---------------------------------------------------------------------------
+# PDF 纸张、边距和缩放参数
 
 
 def test_choice_key_maps_every_label_back_to_its_key():
-    """下拉框显示的是中文标签，存回配置的必须是 pdf_opts 认得的取值键。"""
+    """将纸张选项的中文标签转换为 pdf_opts 使用的配置键。"""
     keys = list(pdf_opts.PAPER_LABELS)
     for key in keys:
         assert gui._choice_key(pdf_opts.PAPER_LABELS, keys, pdf_opts.PAPER_LABELS[key]) == key
 
 
 def test_choice_key_falls_back_to_the_first_entry():
-    """下拉框里出现了表外的文字（配置被手改坏）时取默认项，不能抛。"""
+    """无法识别下拉框文本时使用默认选项。"""
     keys = list(pdf_opts.MARGIN_PRESETS)
     assert gui._choice_key(pdf_opts.MARGIN_PRESETS, keys, "窄边距（乱写的）") == keys[0]
 
@@ -438,7 +412,7 @@ def test_choice_text_shows_the_label_and_survives_a_broken_config():
 
 
 def test_scale_text_never_shows_float_noise():
-    """配置里存的是字符串，界面要显示 1 / 0.8，而不是 1.0 / 0.8000000000000001。"""
+    """显示缩放比例时省略小数末尾多余的零，避免显示浮点误差。"""
     assert gui._scale_text("1.0") == "1"
     assert gui._scale_text(0.8) == "0.8"
     assert gui._scale_text("坏值") == "1"
@@ -446,7 +420,7 @@ def test_scale_text_never_shows_float_noise():
 
 
 def test_pdf_scale_text_is_validated_by_pdf_opts():
-    """校验规则只有 pdf_opts 一份：越界/认不出的输入保留原值，不悄悄改成 1。"""
+    """按 pdf_opts 的规则校验缩放值，输入无效时保留原值。"""
     assert gui._pdf_scale_text(" 1.2 ", "1") == "1.2"
     assert gui._pdf_scale_text("0.5", "1") == "0.5"
     assert gui._pdf_scale_text("2.5", "1") == "1"
@@ -468,9 +442,7 @@ def test_pdf_page_ranges_text_normalizes_and_keeps_good_values():
     assert gui._pdf_page_ranges_text("", "1-3") == ""
 
 
-# ---------------------------------------------------------------------------
-# 设置对话框：真窗口用例（无显示环境时跳过，理由在白名单里）
-# ---------------------------------------------------------------------------
+# 设置对话框（无显示环境时跳过）
 
 
 def _close(widget) -> None:
@@ -499,7 +471,7 @@ def _open_settings(root, settings) -> gui.SettingsDialog:
 
 
 def test_settings_dialog_starts_from_a_clean_config(dialog_root, artifacts_dir):
-    """老配置（没有 pdf_* 键）打开时应当是「跟随网页样式 + 100% + 有背景」。"""
+    """旧配置缺少 PDF 选项时沿用网页样式、100% 缩放和背景。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     dialog = _open_settings(dialog_root, settings)
     try:
@@ -532,7 +504,7 @@ def test_settings_dialog_starts_from_a_clean_config(dialog_root, artifacts_dir):
 def test_settings_dialog_saves_pdf_options_without_exporting(
     dialog_root, artifacts_dir, monkeypatch
 ):
-    """点「保存」只写配置：选了什么存什么，且绝不触发一次真导出。"""
+    """保存设置时只写入配置，不启动导出。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     exported: list[tuple] = []
     monkeypatch.setattr(gui, "create_exporter", lambda *a, **k: exported.append((a, k)))
@@ -567,7 +539,7 @@ def test_settings_dialog_saves_pdf_options_without_exporting(
 
 
 def test_settings_dialog_keeps_good_values_when_the_input_is_bad(dialog_root, artifacts_dir):
-    """手滑填错时保留原值：一次误输入不该把调好的设置抹掉。"""
+    """输入无效时保留原有设置。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.pdf_scale = "0.8"
     settings.pdf_page_ranges = "1-3"
@@ -587,9 +559,7 @@ def test_settings_dialog_keeps_good_values_when_the_input_is_bad(dialog_root, ar
     assert settings.pdf_margin_mm == "18"
 
 
-# ---------------------------------------------------------------------------
-# 正文字号：设置对话框那一个框（导出成品的一半）
-# ---------------------------------------------------------------------------
+# 导出正文字号的保存与校验
 
 
 def test_settings_dialog_starts_from_the_saved_font_size(dialog_root, artifacts_dir):
@@ -604,7 +574,7 @@ def test_settings_dialog_starts_from_the_saved_font_size(dialog_root, artifacts_
 
 
 def test_settings_dialog_saves_the_font_size(dialog_root, artifacts_dir):
-    """改了字号要写进配置——不然用户拖完重启又回到 14。"""
+    """将导出正文的字号写入配置文件。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
 
     dialog = _open_settings(dialog_root, settings)
@@ -636,13 +606,11 @@ def test_settings_dialog_keeps_a_good_font_size_when_the_input_is_bad(
     assert settings.export_font_size == 16
 
 
-# ---------------------------------------------------------------------------
-# 正文字号：导出主流程（界面这条路）
-# ---------------------------------------------------------------------------
+# 导出时的正文字号
 
 
 def test_gui_export_passes_font_size_to_the_exporter(artifacts_dir, monkeypatch):
-    """界面导出要把配置里的字号交给导出器，并在日志里说一声。"""
+    """将正文字号传给导出器，并在日志中记录。"""
     _patch_gui_export(monkeypatch)
     recorded: list[dict] = []
     monkeypatch.setattr(
@@ -677,7 +645,7 @@ def test_gui_public_bog_export_does_not_prompt_for_xdao_login(artifacts_dir, mon
 def test_gui_export_keeps_quiet_about_the_font_size_for_plain_text(
     artifacts_dir, monkeypatch
 ):
-    """TXT / Markdown 是纯文本，没有字号可言 —— 别打那一行误导人。"""
+    """TXT 和 Markdown 导出不记录正文字号。"""
     _patch_gui_export(monkeypatch)
     recorded: list[dict] = []
     monkeypatch.setattr(
@@ -694,14 +662,12 @@ def test_gui_export_keeps_quiet_about_the_font_size_for_plain_text(
     assert not any("正文字号" in line for line in app.logs)
 
 
-# ---------------------------------------------------------------------------
-# 界面字号：顶栏那档 + 重建界面
-# ---------------------------------------------------------------------------
+# 界面字号与窗口重建
 
 
 @pytest.fixture
 def live_app(dialog_root, artifacts_dir, monkeypatch):
-    """真的把主界面建起来（隐藏窗口），用完拆掉并把全局比例还原。"""
+    """创建隐藏的主窗口，测试结束后销毁窗口并恢复全局字号比例。"""
     from xdao import theme
 
     _isolate_settings(monkeypatch, artifacts_dir)
@@ -729,7 +695,7 @@ def test_header_offers_every_font_scale_choice(live_app):
 
 
 def test_switching_the_font_scale_rebuilds_the_window(live_app):
-    """换档要立刻生效：全局比例、下拉框显示、配置、日志、左栏宽度都得跟上。"""
+    """切换字号后立即更新全局比例、配置、下拉框、左栏宽度和日志。"""
     from xdao import theme
 
     live_app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001")
@@ -741,7 +707,7 @@ def test_switching_the_font_scale_rebuilds_the_window(live_app):
     assert live_app._font_scale_var.get() == "更大"
     assert theme.settings_column_width() > theme.SETTINGS_COLUMN_WIDTH
     assert "界面字号已切换为「更大」" in live_app.log_text.get("1.0", "end-1c")
-    # 重建界面时输入框里的串网址要还在（不然换个字号就得重贴一遍）。
+    # 重建后保留已输入的串地址。
     assert "50000001" in live_app.urls_text.get("1.0", "end-1c")
 
 
@@ -750,7 +716,7 @@ def test_switching_to_the_same_scale_changes_nothing(live_app):
 
 
 def test_font_scale_switch_is_refused_while_exporting(live_app, monkeypatch):
-    """导出/监控进行中不许重建界面：进度与日志会错位。"""
+    """导出期间拒绝切换字号，避免重建界面打断进度和日志更新。"""
     from xdao import theme
 
     calls = _messagebox_calls(monkeypatch)
@@ -760,13 +726,11 @@ def test_font_scale_switch_is_refused_while_exporting(live_app, monkeypatch):
     live_app._on_font_scale_selected()
 
     assert calls and calls[0][0] == "showinfo"
-    assert live_app._font_scale_var.get() == "标准"  # 选项回滚
+    assert live_app._font_scale_var.get() == "标准"
     assert theme.FONT_SCALE == 1.0
 
 
-# ---------------------------------------------------------------------------
-# 忙闲：导出与监控互斥（v0.17.1）
-# ---------------------------------------------------------------------------
+# 导出与监控互斥
 
 
 def test_is_busy_tracks_both_flags(live_app):
@@ -779,7 +743,7 @@ def test_is_busy_tracks_both_flags(live_app):
 
 
 def test_start_is_refused_while_watching(live_app, monkeypatch):
-    """监控在跑时点「开始导出」要直接拦下，不能两条写盘的路同时走。"""
+    """监控期间阻止手动导出，避免同时写入文件。"""
     calls = _messagebox_calls(monkeypatch)
     live_app._watching = True
     live_app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001")
@@ -789,7 +753,7 @@ def test_start_is_refused_while_watching(live_app, monkeypatch):
     assert calls and calls[0][0] == "showinfo"
     assert calls[0][1] == "任务进行中"
     assert "监控" in calls[0][2]
-    # 一点都没开：没有停止位、没有线程、界面也没被切到「取消导出」。
+    # 导出未启动，停止标记也不应创建。
     assert live_app._exporting is False
     assert live_app._export_stop is None
 
@@ -815,9 +779,9 @@ def test_checking_watch_once_is_refused_while_exporting(live_app, monkeypatch):
 
 
 def test_watch_thread_end_clears_the_watching_flag(live_app):
-    """监控线程收手后必须有人把标志落回 False，否则界面一直写着「监控中」。"""
+    """监控线程退出后清除运行标记。"""
     live_app._watching = True
-    live_app._watch_notifier = object()  # 收尾时应该被清掉
+    live_app._watch_notifier = object()  # 监控结束后应清除通知器
 
     live_app.watch_queue.put(gui._WATCH_STOPPED)
     live_app._poll_watch()
@@ -826,13 +790,11 @@ def test_watch_thread_end_clears_the_watching_flag(live_app):
     assert live_app._watch_notifier is None
 
 
-# ---------------------------------------------------------------------------
-# 导出主流程：跑真的 ``App.start()``，但线程/抓取/导出全换替身（不用开窗口）
-# ---------------------------------------------------------------------------
+# 使用同步线程和模拟抓取器、导出器测试 App.start()
 
 
 class _SyncThread:
-    """把界面里起的后台线程换成「start() 就地跑」，用例才好断言。"""
+    """让后台任务在调用 start() 时同步执行。"""
 
     def __init__(self, target=None, daemon=None, **kwargs):
         self._target = target
@@ -842,7 +804,7 @@ class _SyncThread:
 
 
 def _messagebox_calls(monkeypatch) -> list[tuple[str, str, str]]:
-    """记下 ``messagebox`` 弹了什么（函数名, 标题, 正文），并把弹窗换成不阻塞的假函数。"""
+    """替换阻塞式消息框，记录函数名、标题和正文。"""
     calls: list[tuple[str, str, str]] = []
     for name in ("showwarning", "showerror", "showinfo"):
         monkeypatch.setattr(
@@ -886,7 +848,7 @@ class _FakeVar:
 
 
 class _FakeApp:
-    """只实现 ``App.start()`` 会用到的那点东西，替代整个真窗口。"""
+    """提供 App.start() 所需的主窗口接口。"""
 
     def __init__(self, settings, output_dir: Path) -> None:
         self.settings = settings
@@ -929,7 +891,7 @@ class _FakeApp:
         return 0
 
     def until_thread_id(self):
-        """串号截止：None＝不截止。"""
+        """不限制截止串号。"""
         return None
 
     def current_cache_dir(self):
@@ -939,43 +901,38 @@ class _FakeApp:
         return "embed"
 
     def _log_image_mode_note(self) -> None:
-        """真窗口在 folder + 非 HTML 时会补一句日志；假窗口里由专门用例覆盖。"""
+        """图片模式的回退提示由独立用例验证。"""
 
     def _resolved_output_dir(self) -> Path:
-        """``App._finish()`` 要把「文件在哪」写进汇总弹窗。"""
+        """提供导出汇总弹窗显示的目录。"""
         return self._output
 
     def cancel_export(self) -> None:
-        """``App._set_export_controls()`` 会把按钮指到 ``self.cancel_export``。"""
+        """导出期间的取消按钮回调。"""
         pass
 
     def _refuse_when_busy(self, doing: str) -> bool:
-        """真 ``App`` 上这条会弹「任务进行中」；假窗口永远不忙，放行。"""
+        """模拟主窗口空闲。"""
         return False
 
     def start(self, urls=None) -> None:
-        """``App._set_export_controls()`` 收尾时会把按钮指回 ``self.start``。"""
+        """导出结束后恢复的开始按钮回调。"""
         pass
 
     def refresh_cache_info(self) -> None:
         pass
 
     def _set_export_controls(self, *, running: bool) -> None:
-        """``App.start()`` 会切换按钮文案；假窗口里只记下状态，按钮语义另有用例。"""
+        """只记录导出状态，按钮行为由独立用例验证。"""
         self._exporting = running
 
     def _poll_export(self) -> None:
-        """``App.start()`` 结尾会 ``root.after(50, self._poll_export)``；这里什么都不做。"""
+        """跳过 Tk 定时轮询，由测试读取导出队列。"""
         pass
 
 
 class _FakeAppWithRange(_FakeApp):
-    """``_FakeApp`` 的导出范围版本：页数上限与串号截止由用例指定。
-
-    真 ``App`` 上这两个值来自两个输入框（见下面那组 ``_max_pages_text`` /
-    ``_until_thread_text`` / ``App.max_pages_limit`` / ``App.until_thread_id``
-    的用例）；这里只把它们喂进 ``start()``，核对界面这条路接得对不对。
-    """
+    """为 App.start() 指定页数上限和截止串号。"""
 
     def __init__(self, settings, output_dir: Path, *, max_pages: int = 0, until=None) -> None:
         super().__init__(settings, output_dir)
@@ -990,7 +947,7 @@ class _FakeAppWithRange(_FakeApp):
 
 
 class _RecordingExporter:
-    """只记下被要求写哪几个串，不真写文件。"""
+    """记录待写入的串，跳过文件写入。"""
 
     def __init__(self) -> None:
         self.saved: list[object] = []
@@ -1001,7 +958,7 @@ class _RecordingExporter:
 
 
 def test_gui_export_passes_pdf_options_to_the_exporter(artifacts_dir, monkeypatch):
-    """界面导出时必须把设置里那套纸张/边距交给导出器，并在日志里说一声。"""
+    """将 PDF 纸张和边距设置传给导出器，并在日志中记录。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
     settings.pdf_paper = "a4"
@@ -1048,7 +1005,7 @@ def test_gui_export_passes_pdf_options_to_the_exporter(artifacts_dir, monkeypatc
 def test_gui_export_does_not_mention_pdf_options_when_they_are_default(
     artifacts_dir, monkeypatch
 ):
-    """全默认（跟随网页样式）时不要多打一行，老配置的日志保持原样。"""
+    """使用默认网页样式时省略 PDF 设置日志。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
 
@@ -1079,13 +1036,11 @@ def test_gui_export_does_not_mention_pdf_options_when_they_are_default(
     assert any(line.startswith("导出目录：") for line in app.logs)
 
 
-# ---------------------------------------------------------------------------
-# 导出范围：页数上限 / 串号截止
-# ---------------------------------------------------------------------------
+# 页数上限与截止串号
 
 
 def _patch_gui_export(monkeypatch) -> list[tuple[str, dict]]:
-    """把界面的抓取与导出换成替身，返回每次 fetch 的 ``(网址, 参数)``。"""
+    """模拟抓取和导出，记录每次抓取的网址和参数。"""
     calls: list[tuple[str, dict]] = []
 
     class RecordingFetcher:
@@ -1196,7 +1151,7 @@ def test_range_summary_and_prefs_follow_valid_inputs_across_rebuild(live_app):
 
 
 def test_app_reads_the_range_inputs_from_its_own_variables():
-    """真 ``App`` 的两个取值入口读的就是界面上那两个输入框（极简替身即可验证）。"""
+    """从界面输入框读取页数上限和截止串号。"""
 
     class Stub:
         max_pages_var = SimpleNamespace(get=lambda: "9")
@@ -1240,7 +1195,7 @@ def test_gui_export_reports_default_safety_limit(artifacts_dir, monkeypatch):
 
 
 def test_gui_export_skips_threads_after_the_cutoff(artifacts_dir, monkeypatch):
-    """串号截止：等于截止值的那个串照导（含它），它后面的一个都不请求。"""
+    """抓取串号小于或等于截止值的串，跳过超出上限的串。"""
     calls = _patch_gui_export(monkeypatch)
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
@@ -1307,11 +1262,11 @@ class _FakeWatchApp:
         pass
 
     def _refuse_when_busy(self, doing: str) -> bool:
-        """真 ``App`` 上这条会弹「任务进行中」；假窗口永远不忙，放行。"""
+        """模拟主窗口空闲。"""
         return False
 
     def _poll_watch(self) -> None:
-        """真实现会 ``after`` 排一次轮询；这里什么都不做。"""
+        """跳过 Tk 定时轮询。"""
 
 
 @pytest.mark.parametrize('once', [True, False])
@@ -1343,11 +1298,7 @@ def test_watch_uses_current_cache_choice_on_the_same_client(artifacts_dir, monke
 
 
 def test_gui_watch_check_hands_pdf_options_to_every_check(artifacts_dir, monkeypatch):
-    """串监控的「立即检查一轮」也要用上设置里的纸张/边距。
-
-    v0.8.0 的漏洞就是这里：手动导出接了 PDF 选项，监控那条路没接，
-    用户改完设置只有一部分功能生效。所以界面这条路也要有契约断言。
-    """
+    """单轮监控检查沿用 PDF 纸张和边距设置。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.pdf_paper = "a3"
     settings.pdf_margin = "none"
@@ -1369,7 +1320,7 @@ def test_gui_watch_check_hands_pdf_options_to_every_check(artifacts_dir, monkeyp
     assert (options.paper, options.margin) == ("a3", "none")
     assert calls[0]["browser_path"] == "C:/假浏览器.exe"
 
-# ---------- 监控列表的导入 / 导出（界面这条路） ----------
+# 监控列表与导入导出
 
 
 class _WatchApp:
@@ -1407,7 +1358,7 @@ def _open_watch(root, app) -> gui.WatchDialog:
 
 
 class _AddTargetApp(_WatchApp):
-    """给「添加输入框中的串」用的：带上取当前设置的那几个方法。"""
+    """为从输入框添加监控项提供当前设置。"""
 
     def __init__(self, settings, targets, root=None, max_pages: int = 5) -> None:
         super().__init__(settings, targets, root)
@@ -1434,11 +1385,7 @@ class _AddTargetApp(_WatchApp):
 
 
 def test_watch_dialog_add_from_input_snapshots_current_settings(dialog_root, artifacts_dir):
-    """加进监控列表的那一条要把「此刻」的格式/图片/页数存下来。
-
-    以前页数上限根本没地方存：用户在输入框填了「最多 5 页」再加进列表，
-    后台每轮还是整串抓完 —— 页数上限只对手动导出生效。
-    """
+    """添加监控项时保存当前图片模式和页数上限。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _AddTargetApp(settings, [], dialog_root, max_pages=5)
     dialog = _open_watch(dialog_root, app)
@@ -1450,11 +1397,11 @@ def test_watch_dialog_add_from_input_snapshots_current_settings(dialog_root, art
     assert target.thread_id == 7001337
     assert target.max_pages == 5
     assert target.image_mode == "url"
-    assert app.persisted == 1  # 加完要立刻存盘
+    assert app.persisted == 1
 
 
 def test_watch_dialog_shows_the_page_cap_in_the_table(dialog_root, artifacts_dir):
-    """列表里得看得见「最多 N 页」：不然用户没法确认这一条实际抓多少页。"""
+    """监控列表只为设有页数上限的条目显示「最多 N 页」。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _WatchApp(
         settings,
@@ -1472,7 +1419,7 @@ def test_watch_dialog_shows_the_page_cap_in_the_table(dialog_root, artifacts_dir
 
 
 def test_watch_dialog_names_the_hash_filtered_and_po_only_scopes(dialog_root, artifacts_dir):
-    """范围列要把三种范围分清楚：只盯指定饼干的、只盯 PO 的、全都收的。"""
+    """范围列区分指定饼干、仅 PO 发言和全部发言。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _WatchApp(
         settings,
@@ -1512,7 +1459,7 @@ def test_watch_dialog_exports_the_list_to_the_chosen_file(dialog_root, artifacts
 
 
 def test_watch_dialog_export_of_an_empty_list_changes_nothing(dialog_root, artifacts_dir, monkeypatch):
-    """空列表不导出：免得用户拿到一份空文件还以为备份好了。"""
+    """监控列表为空时跳过导出。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _WatchApp(settings, [])
     asked: list = []
@@ -1616,16 +1563,7 @@ def _content_root(dialog):
 
 
 def test_watch_dialog_leaves_room_for_every_row(dialog_root, artifacts_dir):
-    """对话框得留够高度，不能让底下那行按钮被裁掉。
-
-    2026-10-01 运行环境截图抓到的：导入 / 导出挤在「添加 / 移除 / 间隔 / 校验」那一行右边，
-    被整条裁到窗口外 —— 控件对象都在、用例全绿，用户却看不见。
-
-    ⚠️ 说清楚这条断言的力度：运行环境 Tk 缩放下（``tk scaling`` ≈ 1.33）内容只要 415 逻辑像素，
-    把窗口改回 480 它照样过 —— **它不是那次裁切的复现器**，真正的元凶是显示缩放
-    （Tk 用逻辑像素、内容按缩放变大）。所以这里只钉住「今天这个布局在本机量得下」，
-    谁要再往对话框里加一行，请自觉同步 ``self.geometry``；别把它当成能抓裁切的哨兵。
-    """
+    """检查当前 Tk 缩放下窗口能否容纳所有控件。其他 DPI 下的请求高度可能不同。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _WatchApp(settings, [gui.WatchTarget("7001234")])
 
@@ -1644,11 +1582,7 @@ def test_watch_dialog_leaves_room_for_every_row(dialog_root, artifacts_dir):
 
 
 def test_watch_dialog_shows_import_export_on_their_own_row(dialog_root, artifacts_dir):
-    """导入 / 导出单独占一行，而且在最底下那行按钮的上面。
-
-    事件顺序：最底下是「开始监控 / 关闭 / 立即检查一次」，它上面那行才是「导入 / 导出」。
-    挤回「添加 / 移除 / 间隔 / 校验」那一行右边时，导入 / 导出会跟「移除选中」同高 → 红。
-    """
+    """导入和导出按钮单独占一行，位于底部操作栏上方。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _WatchApp(settings, [])
 
@@ -1685,11 +1619,11 @@ def test_watch_dialog_has_both_list_io_buttons(dialog_root, artifacts_dir):
     assert "导入列表" in labels
 
 
-# ---------- 环境自检（界面这条路） ----------
+# 环境自检
 
 
 class _SelftestApp:
-    """只实现 ``SelftestDialog`` 会用到的那点东西。"""
+    """提供自检对话框所需的主窗口接口。"""
 
     def __init__(self, root) -> None:
         self.root = root
@@ -1700,7 +1634,7 @@ class _SelftestApp:
 
 
 def _isolate_settings(monkeypatch, artifacts_dir) -> None:
-    """自检会 ``AppSettings.load()``，这里换成读临时目录，别碰用户真实配置。"""
+    """让自检从临时目录加载设置，避免读取用户配置。"""
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
         monkeypatch.setenv(key, str(artifacts_dir / key))
     monkeypatch.setattr("tempfile.tempdir", str(artifacts_dir))
@@ -1757,11 +1691,7 @@ def test_selftest_dialog_uses_current_output_and_cache_paths(dialog_root, artifa
 
 
 def test_selftest_dialog_grows_with_the_window(dialog_root, artifacts_dir, monkeypatch):
-    """文本区要跟着窗口长，不能只占「请求高度」在卡片里留一大块空白。
-
-    ``Card(stretch=True)`` 之前，画布里的 body 只有请求尺寸：窗口拉到 620
-    高，文本区还是 206px（运行环境截图里下面空一大块）。
-    """
+    """自检报告文本区随窗口高度伸缩。"""
     _isolate_settings(monkeypatch, artifacts_dir)
     app = _SelftestApp(dialog_root)
     dialog = _open_selftest(dialog_root, app)
@@ -1802,7 +1732,7 @@ def test_selftest_dialog_copy_puts_the_report_on_the_clipboard(
 
 
 def _wait_until(root, predicate, timeout: float = 20.0) -> bool:
-    """等界面把后台线程的结果搬上来（Tk 只能在主线程里 update）。"""
+    """在主线程调用 Tk 的 update()，直到满足条件或超时。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         root.update()
@@ -1815,13 +1745,7 @@ def _wait_until(root, predicate, timeout: float = 20.0) -> bool:
 def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
     dialog_root, artifacts_dir, monkeypatch
 ):
-    """自检里要能回答「浏览器实际起不起得来」——不是「装没装」。
-
-    这条路真的会把假浏览器启一次（假货自己写端口文件、假调试服务答一句话），
-    所以它验的是整条链路：按钮 → 后台线程 → ``browser_check.check_all``
-    → 结论写回文本区。假货用闸门拦住到**真结果已经回到队列里**为止，这样
-    「跑着的按钮是禁用的」不是靠抢时间断言出来的。
-    """
+    """用模拟浏览器和本地服务验证启动、响应测试和界面结果。"""
     from http.server import HTTPServer
 
     from .test_browser_check import _VersionHandler, _fake_browser
@@ -1842,14 +1766,12 @@ def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
     # 即使模拟浏览器意外失败，也不能回退到本机安装的浏览器。
     monkeypatch.setattr(browser_check, "browser_candidates", lambda head: [head])
     gate = threading.Event()
-    # 先把真实现存下来：monkeypatch 之后模块属性就是替身了，
-    # 替身里再调 ``browser_check.check_all`` 会自己调自己（第一次写成那样，
-    # 界面上显示的是 ``RecursionError: maximum recursion depth exceeded``）。
+    # 替换前保存原函数，避免 gated_check 递归调用自身。
     real_check = browser_check.check_all
 
     def gated_check(*args, **kwargs):
         report = real_check(*args, **kwargs)
-        gate.wait(20.0)  # 结果已经在手上，但先别交回主线程
+        gate.wait(20.0)  # 等主线程读取按钮状态后再返回结果
         return report
 
     monkeypatch.setattr(browser_check, "check_all", gated_check)
@@ -1885,7 +1807,7 @@ def test_selftest_dialog_has_a_way_to_find_out_if_the_browser_even_starts(
 def test_selftest_browser_check_says_so_when_the_probe_itself_blows_up(
     dialog_root, artifacts_dir, monkeypatch
 ):
-    """探测自己出错也要说人话，不能让异常在后台线程里消失。"""
+    """自检窗口显示浏览器探测过程中的异常。"""
     from xdao import browser_check
 
     _isolate_settings(monkeypatch, artifacts_dir)
@@ -1909,7 +1831,7 @@ def test_selftest_browser_check_says_so_when_the_probe_itself_blows_up(
     assert ready, "出错也要把按钮放开"
 
 
-# ---------- 新版本检查（界面这条路） ----------
+# 检查更新
 
 
 class _FakeUpdateButton:
@@ -1925,11 +1847,7 @@ class _FakeUpdateButton:
 
 
 class _UpdateApp:
-    """只实现新版本检查这条路的 App 会用到的那点东西。
-
-    ``_update_done`` / ``_poll_update`` / ``_offer_download`` / 升级那一串
-    都直接借用真实现（它们的逻辑就是要测的），其余属性用假的顶上。
-    """
+    """沿用 App 的更新检查和升级逻辑，模拟其余窗口接口。"""
 
     def __init__(self, root) -> None:
         self.root = root
@@ -1938,7 +1856,7 @@ class _UpdateApp:
         self._update_button = _FakeUpdateButton()
         self._checking_update = True
         self._update_queue = queue.Queue()
-        # 一键升级的状态：真实现会读它，缺了会 AttributeError
+        # 升级状态与消息队列
         self._upgrading = False
         self._upgrade_spawned = False
         self._upgrade_queue = queue.Queue()
@@ -1953,7 +1871,7 @@ class _UpdateApp:
         self.upgrades_started.append(result)
 
     def _upgrade_finish(self, ok: bool, message: str, action: str) -> None:
-        """只记下来：真实现会弹对话框、还会**结束进程**，用例里不能让它跑。"""
+        """记录升级结果，避免弹窗或退出测试进程。"""
         self.finished.append((ok, message, action))
         self._upgrading = False
 
@@ -1970,7 +1888,7 @@ class _UpdateApp:
 
 
 def _call_update_worker(app, monkeypatch, result) -> None:
-    """跑一遍后台线程那半边 + 主线程收结果那半边（不真起线程）。"""
+    """同步执行后台检查和主线程的结果处理。"""
     from xdao import update_check
 
     monkeypatch.setattr(update_check, "check_for_update", lambda **kwargs: result)
@@ -2090,7 +2008,7 @@ def test_update_check_says_being_current_without_marking_the_button(
 
 
 def test_update_check_survives_a_broken_checker(dialog_root, monkeypatch):
-    """查版本失败（连模块都炸了）也要把按钮恢复，不能卡在「检查中…」。"""
+    """检查更新时发生异常也要恢复按钮状态。"""
     app = _UpdateApp(dialog_root)
     app._update_button.config(text="检查中…")
     from xdao import update_check
@@ -2108,7 +2026,7 @@ def test_update_check_survives_a_broken_checker(dialog_root, monkeypatch):
 
 
 def test_app_schedules_one_update_check_after_startup():
-    """窗口起来之后要自己问一次「有没有新版本」，而且不弹窗（silent）。"""
+    """主窗口启动后静默检查一次更新。"""
     import inspect
     import re
 
@@ -2121,11 +2039,7 @@ def test_app_schedules_one_update_check_after_startup():
 
 
 def test_startup_sweeps_the_old_temp_profiles(monkeypatch):
-    """启动时要同时把 %TEMP% 里的旧资料目录扫掉（被强杀留下的那些）。
-
-    正常收尾由 ``LoginBrowser.cleanup_temp_profile()`` 当场删；程序被强杀就没人收尾，
-    所以得在启动时补一刀。放后台线程里做，而且清不干净也不许影响启动。
-    """
+    """启动时在后台清理异常退出后遗留在 %TEMP% 的浏览器资料目录。清理失败不影响启动。"""
     import inspect
     import re
 
@@ -2151,16 +2065,11 @@ def test_startup_sweeps_the_old_temp_profiles(monkeypatch):
         raise OSError("被安全软件拦下了")
 
     monkeypatch.setattr(browser_login, "sweep_stale_temp_profiles", boom)
-    app._sweep_temp_profiles()  # 不该往外抛
+    app._sweep_temp_profiles()
 
 
 def test_startup_sweeps_the_config_dir_spare_profiles_too(monkeypatch, tmp_path):
-    """启动清扫要连配置目录下那族备用目录一起扫（v0.13.39）。
-
-    运行环境 2026-10-01 在配置目录里量到过两个没人收的空壳
-    （``browser-profile-12268-1790850954`` 96 个文件 / 5.6MB、
-    ``browser-profile-12268-1790850956`` 66 个文件 / 6.3MB）。
-    """
+    """启动清理也覆盖配置目录下的备用浏览器资料目录。"""
     from xdao import browser_login
     from xdao.gui import App
 
@@ -2184,10 +2093,10 @@ def test_startup_sweeps_the_config_dir_spare_profiles_too(monkeypatch, tmp_path)
         raise OSError("被安全软件拦下了")
 
     monkeypatch.setattr(browser_login, "sweep_stale_fallback_profiles", boom)
-    app._sweep_temp_profiles()  # 不该往外抛
+    app._sweep_temp_profiles()
 
 
-# ---------- 一键升级（界面这条路） ----------
+# 一键升级
 
 
 def _newer_result(*, asset: bool = True):
@@ -2208,11 +2117,7 @@ def _newer_result(*, asset: bool = True):
 
 
 class _UpgradeSpy:
-    """升级那一路的替身：记下被调了什么，一次都不碰网络和文件系统。
-
-    ``confirm`` 决定「自检通过后那次二次确认」用户答什么；``test_ok``
-    决定候选版本的 ``--selftest`` 过不过；``boom`` 让下载直接炸。
-    """
+    """在临时目录模拟下载和解压，记录升级步骤，支持模拟下载异常和自检失败。"""
 
     def __init__(self, *, staging, test_ok=True, confirm=True, boom=False) -> None:
         from xdao import updater
@@ -2271,15 +2176,11 @@ class _UpgradeSpy:
 
 
 def _drive_upgrade(app, result, monkeypatch, spy, *, agree=True, seconds=30.0):
-    """像真界面那样跑一遍升级：后台线程干活，这里扮演主线程收发消息。
-
-    **必须真开一个线程**：``_upgrade_worker`` 会在「二次确认」那一步阻塞等
-    主线程的回答（``decision.get()``），同步调用它会把自己等死。
-    """
+    """在独立线程执行升级。二次确认时 decision.get() 会阻塞，需由主线程回复。"""
     import threading
 
     _patch_updater(monkeypatch, spy)
-    # 升级成功后真实现会结束进程（`os._exit`）——用例里必须挡掉，否则整套测试当场没了
+    # 拦截 os._exit，避免升级完成后终止 pytest 进程。
     monkeypatch.setattr(gui.os, "_exit", lambda code=0: None)
     worker = threading.Thread(target=app._upgrade_worker, args=(result, app._upgrade_queue))
     worker.daemon = True
@@ -2301,8 +2202,7 @@ def _drive_upgrade(app, result, monkeypatch, spy, *, agree=True, seconds=30.0):
             break
     worker.join(timeout=5.0)
     assert not worker.is_alive(), "升级线程没退出来"
-    # 后台线程碰过 Tk，垃圾回收趁还在主线程时做掉；否则会在别的线程里析构
-    # Tk 变量并抛 RuntimeError（表现成 PytestUnraisableExceptionWarning）。
+    # 在主线程回收 Tk 变量，避免在其他线程析构时触发 RuntimeError。
     gc.collect()
     time.sleep(0.2)
     gc.collect()
@@ -2324,7 +2224,7 @@ def _patch_updater(monkeypatch, spy) -> None:
 
 
 def test_upgrade_worker_runs_the_whole_five_steps(dialog_root, tmp_path, monkeypatch):
-    """下载 → 解压 → 自检 → 二次确认 → 交给帮手，五步一步都不能少。"""
+    """升级包下载、解压、自检和二次确认后，保留暂存文件供升级助手使用。"""
     from xdao import updater
 
     app = _UpdateApp(dialog_root)
@@ -2347,7 +2247,7 @@ def test_upgrade_worker_runs_the_whole_five_steps(dialog_root, tmp_path, monkeyp
 def test_upgrade_worker_keeps_the_old_copy_when_the_selftest_fails(
     dialog_root, tmp_path, monkeypatch
 ):
-    """新版自检没过就什么都别换，而且要把暂存清掉。"""
+    """新版自检失败时保留现有版本并清理暂存目录。"""
     from xdao import updater
 
     app = _UpdateApp(dialog_root)
@@ -2366,7 +2266,7 @@ def test_upgrade_worker_keeps_the_old_copy_when_the_selftest_fails(
 def test_upgrade_worker_does_not_swap_when_the_user_says_no(
     dialog_root, tmp_path, monkeypatch
 ):
-    """自检过了、但用户在第二次确认上答「不」—— 一样什么都不换。"""
+    """二次确认时取消升级，清理暂存目录并保留现有版本。"""
     from xdao import updater
 
     app = _UpdateApp(dialog_root)
@@ -2415,7 +2315,7 @@ def test_upgrade_worker_stops_when_the_release_has_no_package(
 
 
 def test_upgrade_progress_asks_once_more_before_swapping(dialog_root, monkeypatch):
-    """自检通过之后还要再问一句才动手 —— 用户答「是」就继续。"""
+    """自检通过后再次确认升级，将用户的选择发回工作线程。"""
     app = _UpdateApp(dialog_root)
     ask = {"called": 0}
 
@@ -2469,7 +2369,7 @@ def test_upgrade_progress_text_falls_back_to_kilobytes(dialog_root):
 
 
 def test_upgrade_progress_text_ignores_junk(dialog_root):
-    """后台线程万一塞了看不懂的东西，按钮文字也不该被写坏。"""
+    """忽略格式无效的升级进度消息。"""
     app = _UpdateApp(dialog_root)
 
     app._upgrade_progress_text("不知道这是什么")
@@ -2479,12 +2379,7 @@ def test_upgrade_progress_text_ignores_junk(dialog_root):
 def test_end_self_for_upgrade_quits_the_loop_and_ends_the_process(
     dialog_root, monkeypatch
 ):
-    """换完之后必须**真的结束进程**：帮手在等老进程消失，只 quit() 不够。
-
-    实测（`_scratch\\诊断探针`）实际运行中 `root.quit()` 之后进程还活着
-    （哪怕只剩一个主线程），帮手等满 60 秒就放弃 —— 用户看到「升级完成」，
-    目录其实没换。
-    """
+    """升级助手等待原进程退出。root.quit() 只结束事件循环，还需终止进程。"""
     app = _UpdateApp(dialog_root)
     exited: list[int] = []
     monkeypatch.setattr(gui.os, "_exit", lambda code=0: exited.append(code))
@@ -2499,13 +2394,7 @@ def test_end_self_for_upgrade_quits_the_loop_and_ends_the_process(
 
 @pytest.fixture
 def no_popups(monkeypatch):
-    """把消息框钉住，别让用例卡在真对话框上。
-
-    这两条用例要跑**真的** ``App._upgrade_finish``，而真实现成功时会
-    ``messagebox.showinfo`` 弹一个模态框 —— 平机上就是「窗口开着等点确定」，
-    表现为 pytest 永远不返回（CI 的 windows 矩阵就是这样卡了 45 分钟），
-    所以这里把会阻塞的几样统一钉住。
-    """
+    """在 App._upgrade_finish() 中屏蔽模态消息框，避免测试等待人工确认。"""
     quiet = lambda *a, **k: None  # noqa: E731
     for name in (
         "showinfo",
@@ -2547,7 +2436,7 @@ def test_upgrade_finish_does_not_end_the_process_when_it_failed(
     assert app._update_button.text == "有新版本", "没换成，按钮得回到「有新版本」让人再试"
 
 
-# ---------- 导出可取消（v0.17.0）----------
+# 取消导出与结果汇总
 
 
 def _fake_app(tmp_path: Path) -> _FakeApp:
@@ -2556,7 +2445,7 @@ def _fake_app(tmp_path: Path) -> _FakeApp:
 
 
 def test_cancel_export_lifts_the_stop_flag(tmp_path):
-    """点「取消导出」：举起停止位，按钮先变成「正在取消…」。"""
+    """请求取消导出时设置停止标记，并将按钮改为「正在取消…」。"""
     app = _fake_app(tmp_path)
     event = threading.Event()
     app._exporting = True
@@ -2587,7 +2476,7 @@ def test_cancel_export_does_nothing_when_nothing_is_running(tmp_path):
 
 
 def test_set_export_controls_swaps_start_into_cancel(tmp_path):
-    """导出期间同一个按钮变「取消导出」，结束后变回「开始导出」。"""
+    """导出期间将「开始导出」切换为「取消导出」，结束后恢复。"""
     app = _fake_app(tmp_path)
 
     gui.App._set_export_controls(app, running=True)
@@ -2605,7 +2494,7 @@ def test_set_export_controls_swaps_start_into_cancel(tmp_path):
 
 
 def test_finish_after_cancel_says_what_was_kept(tmp_path, monkeypatch):
-    """取消后的汇总：说清「完成几个 / 一共几个」以及已经导出的文件在哪。"""
+    """取消后汇总已完成数量、总数和文件位置。"""
     app = _fake_app(tmp_path)
     app._last_failed = ["https://www.nmbxd1.com/t/7001"]
     shown: list[tuple[str, str]] = []
@@ -2625,7 +2514,7 @@ def test_finish_after_cancel_says_what_was_kept(tmp_path, monkeypatch):
     assert any("已保留导出的文件" in line for line in app.logs)
 
 def test_finish_after_failures_lists_what_failed_and_where_the_rest_went(tmp_path, monkeypatch):
-    """有失败项时的汇总：弹「部分失败」、日志里点名哪几个失败、文件在哪。"""
+    """部分导出失败时显示警告，记录失败的串并保留重试清单。"""
     app = _fake_app(tmp_path)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -2655,7 +2544,7 @@ def test_finish_after_failures_lists_what_failed_and_where_the_rest_went(tmp_pat
 
 
 def test_finish_warns_about_threads_that_were_only_partly_fetched(tmp_path, monkeypatch):
-    """没失败、但有串只抓到一部分：也要单独弹窗，别让「缺页」混在成功里。"""
+    """导出成功但有缺页时单独警告，弹窗列出前五条，日志保留全部记录。"""
     app = _fake_app(tmp_path)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -2676,7 +2565,7 @@ def test_finish_warns_about_threads_that_were_only_partly_fetched(tmp_path, monk
 
 
 def test_finish_after_a_clean_run_reports_nothing_but_success(tmp_path, monkeypatch):
-    """一切顺利：只弹「完成」，不弹警告、日志里不出现失败字样。"""
+    """全部导出成功时只提示完成，日志中没有失败记录。"""
     app = _fake_app(tmp_path)
     infos: list[tuple[str, str]] = []
     warnings: list[tuple[str, str]] = []
@@ -2696,7 +2585,7 @@ def test_finish_after_a_clean_run_reports_nothing_but_success(tmp_path, monkeypa
     assert not any("失败" in line for line in app.logs)
 
 
-# ---------- 监控条目可编辑（v0.17.0）----------
+# 编辑监控项
 
 
 def _open_watch_edit(dialog_root, artifacts_dir, targets):
@@ -2710,7 +2599,7 @@ def _open_watch_edit(dialog_root, artifacts_dir, targets):
 
 
 def test_watch_edit_dialog_saves_scope_format_image_and_pages(dialog_root, artifacts_dir):
-    """编辑一条监控：范围、格式、图片处理、页数上限都要落到目标上并存盘。"""
+    """保存监控项的范围、格式、图片模式和页数上限。"""
     target = gui.WatchTarget("7001234", format_key="txt", image_mode="embed")
     app, dialog, edit, target = _open_watch_edit(dialog_root, artifacts_dir, [target])
     try:
@@ -2733,7 +2622,7 @@ def test_watch_edit_dialog_saves_scope_format_image_and_pages(dialog_root, artif
 
 
 def test_watch_edit_dialog_rejects_a_bad_page_cap(dialog_root, artifacts_dir, monkeypatch):
-    """页数上限填坏值时不许存盘，窗口也要留着让人改。"""
+    """页数上限无效时保留编辑窗口，跳过保存。"""
     target = gui.WatchTarget("7001234", format_key="html", max_pages=3)
     app, dialog, edit, target = _open_watch_edit(dialog_root, artifacts_dir, [target])
     warnings: list[tuple] = []
@@ -2758,7 +2647,7 @@ def test_watch_edit_dialog_rejects_a_bad_page_cap(dialog_root, artifacts_dir, mo
 def test_watch_edit_dialog_greys_the_image_box_for_formats_without_images(
     dialog_root, artifacts_dir
 ):
-    """TXT 用不上图片处理：下拉框灰掉，免得用户以为能选。"""
+    """选择 TXT 格式后禁用图片模式下拉框。"""
     target = gui.WatchTarget("7001234", format_key="txt")
     app, dialog, edit, target = _open_watch_edit(dialog_root, artifacts_dir, [target])
     try:
@@ -2770,7 +2659,7 @@ def test_watch_edit_dialog_greys_the_image_box_for_formats_without_images(
 
         assert str(edit.image_box.cget("state")) == "readonly"
 
-        # v0.20.0 起 Markdown 也能「存到同名目录」，所以它同样算带图格式。
+        # Markdown 支持将图片存到同名目录。
         edit.format_box.current(edit._format_keys.index("markdown"))
         edit.format_box.event_generate("<<ComboboxSelected>>")
         dialog_root.update()
@@ -2781,21 +2670,19 @@ def test_watch_edit_dialog_greys_the_image_box_for_formats_without_images(
         _close(dialog)
 
 
-# ---------------------------------------------------------------------------
-# v0.17.3：主窗口关掉时，登录对话框与它开的浏览器一起收掉
-# ---------------------------------------------------------------------------
+# 主窗口关闭时的浏览器登录清理
 
 
 def _open_browser_login(live_app):
-    """在主窗口下开一个「用浏览器登录」对话框（不会真的起浏览器：没有事件循环）。"""
-    live_app.root.app = live_app  # 生产里这一层是 LoginDialog；这里用主窗口顶替
+    """在主窗口下创建登录对话框，跳过触发浏览器启动的事件循环。"""
+    live_app.root.app = live_app  # 由主窗口代替 LoginDialog 作为父窗口
     return gui.BrowserLoginDialog(
         live_app.root, client=None, settings=live_app.settings
     )
 
 
 def test_run_binds_the_close_button_to_the_app_close_handler(monkeypatch):
-    """点 × 要走 App.on_close（先收活再退），不是直接退出进程。"""
+    """将主窗口的关闭事件绑定到 App.on_close。"""
     closed: list[int] = []
 
     class ClosingRoot(FakeRoot):
@@ -2824,7 +2711,7 @@ def test_run_binds_the_close_button_to_the_app_close_handler(monkeypatch):
 
 
 def test_browser_login_dialog_registers_itself_on_the_app(live_app):
-    """对话框要把自己登记到主窗口：主窗口被关掉时才有机会喊它收尾（v0.17.3）。"""
+    """登录对话框创建时向主窗口登记，销毁时移除引用。"""
     dialog = _open_browser_login(live_app)
     try:
         assert dialog in live_app._login_dialogs
@@ -2839,7 +2726,7 @@ def test_browser_login_dialog_registers_itself_on_the_app(live_app):
 
 
 def test_on_close_cancels_login_dialogs_and_defers_destroy(live_app, monkeypatch):
-    """关主窗口：先让登录对话框走正常收尾（停线程 + 关浏览器），再延后销毁主窗。"""
+    """关闭主窗口时先取消浏览器登录，再延迟销毁主窗口。"""
     dialog = _open_browser_login(live_app)
     scheduled: list[tuple] = []
     monkeypatch.setattr(
@@ -2861,7 +2748,7 @@ def test_on_close_cancels_login_dialogs_and_defers_destroy(live_app, monkeypatch
 
 
 def test_login_worker_releases_the_browser_when_starting_fails(live_app, monkeypatch):
-    """启动失败也要把已经建出来的浏览器句柄收掉 —— 否则那扇窗留在屏幕上（v0.17.3）。"""
+    """浏览器启动失败时也要释放已创建的句柄。"""
     from types import SimpleNamespace
 
     from xdao import browser_login as bl
@@ -2912,16 +2799,12 @@ def test_login_worker_releases_the_browser_when_starting_fails(live_app, monkeyp
             pass
 
 def test_app_registers_itself_on_the_root_window(live_app):
-    """子窗口靠 master.app 找到主窗口（v0.17.3）：这条断了登录窗就不再登记。"""
+    """登录对话框通过 master.app 找到主窗口。"""
     assert live_app.root.app is live_app
 
 
 def test_login_worker_writes_each_failed_attempt_into_the_log(live_app, monkeypatch):
-    """v0.17.5：登录线程要把「哪几扇没成」逐行写进运行日志。
-
-    实际运行中「一次点击弹出好几扇窗」时，界面上只有最后成的那扇；没有这几行，
-    事后对不出候选表里试过几个目录、每个候选被放弃的原因。
-    """
+    """浏览器启动后即使调试连接失败，也要逐条记录此前的启动失败原因。"""
     from types import SimpleNamespace
 
     from xdao import browser_login as bl
@@ -2942,8 +2825,7 @@ def test_login_worker_writes_each_failed_attempt_into_the_log(live_app, monkeypa
             self.devtools_failure_hint = ""
 
         def start(self) -> None:
-            # 起得来：候选表里的失败行在 start() 返回之后才入队（v0.17.5），
-            # 所以这里要让流程走到「日志行已入队、后一步才坏」。
+            # start() 返回后才记录此前的失败原因，因此将异常留到创建调试会话时触发。
             pass
 
         def stop(self) -> None:
@@ -2988,17 +2870,13 @@ def test_login_worker_writes_each_failed_attempt_into_the_log(live_app, monkeypa
             pass
 
 
-# ------------------------------------------- v0.17.6：失败时也要吐日志
+# 所有候选浏览器启动失败时的日志
 
 
 def test_login_worker_writes_the_attempt_notes_when_every_candidate_fails(
     live_app, monkeypatch
 ):
-    """v0.17.6：候选表全栽的时候，日志里更要有「哪几扇没成」和普查看到了什么。
-
-    v0.17.5 只把这些行放在成功路径上调队 —— 越是整条路都失败，日志里反而越空，
-    恰好丢掉事后定位最需要的那段（哪一步、第几个目录、什么死因）。
-    """
+    """所有候选均启动失败时，按顺序记录尝试结果，保留窗口探测信息并释放浏览器。"""
     from types import SimpleNamespace
 
     from xdao import browser_login as bl
@@ -3061,7 +2939,7 @@ def test_login_worker_writes_the_attempt_notes_when_every_candidate_fails(
             pass
 
 
-# ---------- 批量断点续跑（v0.18.0）----------
+# 跳过已有文件
 
 
 def test_settings_dialog_saves_skip_existing(dialog_root, artifacts_dir):
@@ -3082,7 +2960,7 @@ def test_settings_dialog_saves_skip_existing(dialog_root, artifacts_dir):
 
 
 def test_gui_export_passes_skip_existing_and_says_so(artifacts_dir, monkeypatch):
-    """开关打开时：交给导出器，并在日志里留一句，别让人误以为全都重导了。"""
+    """将跳过已有文件的选项传给导出器，并在日志中说明。"""
     _patch_gui_export(monkeypatch)
     recorded: list[dict] = []
     monkeypatch.setattr(
@@ -3114,11 +2992,11 @@ def test_gui_export_keeps_quiet_when_skip_existing_is_off(artifacts_dir, monkeyp
     assert [kwargs["skip_existing"] for kwargs in recorded] == [False]
     assert not any("已开启「跳过已有的非空文件」" in line for line in app.logs)
 
-# ------------------------------------------------------ 图片存到同名目录（v0.19.0）
+# 图片存到同名目录
 
 
 def test_the_image_dropdown_offers_the_folder_mode(live_app):
-    """四个选项：内嵌 / 仅链接 / 丢弃 / 存到同名目录（顺序与 IMAGE_MODES 一致）。"""
+    """图片模式下拉框的第四项「存到同名目录」对应 folder。"""
     values = tuple(live_app.image_mode_box.cget("values"))
     assert values == gui.IMAGE_MODE_LABELS
     assert len(values) == 4
@@ -3133,12 +3011,12 @@ def test_choosing_the_folder_mode_sticks_in_the_settings(live_app):
 
 
 def test_the_edit_dialog_accepts_the_folder_mode():
-    """编辑监控的下拉框与主窗口共用一份选项，别漏了第四个。"""
+    """编辑监控项时也能选择「存到同名目录」。"""
     assert "folder" in gui.WatchEditDialog.IMAGE_KEYS
 
 
 def test_folder_mode_with_a_non_html_format_says_it_falls_back(live_app):
-    """PDF / EPUB 没有同名成品可写：开跑时说清楚这次按内嵌处理。"""
+    """PDF 选择同名目录时，提示此选项仅对 HTML 和 Markdown 生效。"""
     live_app.image_mode_box.current(3)
     live_app.format_box.current(live_app._format_keys.index("pdf"))
     live_app._log_image_mode_note()
@@ -3147,16 +3025,14 @@ def test_folder_mode_with_a_non_html_format_says_it_falls_back(live_app):
 
 
 def test_folder_mode_with_html_says_nothing(live_app):
-    """HTML 是能用这个模式的格式，别多打一行废话。"""
+    """HTML 支持同名目录，无需提示回退。"""
     live_app.image_mode_box.current(3)
     live_app.format_box.current(live_app._format_keys.index("html"))
     live_app._log_image_mode_note()
     assert "只对 HTML 生效" not in live_app.log_text.get("1.0", "end-1c")
 
 
-# ---------------------------------------------------------------------------
-# 从文件读串号清单（v0.20.0）
-# ---------------------------------------------------------------------------
+# 从文件导入串号清单
 
 
 def _listing(tmp_path: Path, body: str) -> Path:
@@ -3182,7 +3058,7 @@ def test_load_thread_list_appends_what_the_file_lists(
 def test_load_thread_list_keeps_a_newline_before_the_new_entries(
     live_app, tmp_path, monkeypatch
 ) -> None:
-    """输入框里已有内容且末尾没有换行时，别把新串号粘在过去那一行后面。"""
+    """原有输入末尾缺少换行时，从新行追加串号。"""
     live_app.urls_text.insert("1.0", "https://www.nmbxd1.com/t/50000001")
     chosen = _listing(tmp_path, "7001002\n")
     monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kwargs: str(chosen))
@@ -3262,13 +3138,11 @@ def test_load_thread_list_does_nothing_when_the_dialog_is_cancelled(
 
     assert live_app.urls_text.get("1.0", "end-1c").strip() == ""
 
-# ---------------------------------------------------------------------------
-# 合并导出（v0.21.0）：默认一个串一份文件，勾了才合并
-# ---------------------------------------------------------------------------
+# 合并导出（默认每串一份文件）
 
 
 def _drain_logs(app) -> list[str]:
-    """把导出线程塞进队列的日志取出来（假窗口的 ``after`` 不会自己轮询）。"""
+    """模拟窗口没有事件循环，需手动读取导出队列中的日志。"""
     lines: list[str] = []
     while not app._export_queue.empty():
         kind, payload = app._export_queue.get_nowait()
@@ -3278,7 +3152,7 @@ def _drain_logs(app) -> list[str]:
 
 
 class _MergeExporter:
-    """记录 save / save_many 各被叫了几次。"""
+    """分别记录 save 和 save_many 的调用次数。"""
 
     supports_merge = True
 
@@ -3311,7 +3185,7 @@ def test_settings_dialog_saves_the_merge_flag(dialog_root, artifacts_dir):
 
     dialog = _open_settings(dialog_root, settings)
     try:
-        assert dialog.merge_export_var.get() is False  # 默认关
+        assert dialog.merge_export_var.get() is False
         dialog.merge_export_var.set(True)
         dialog._save()
     finally:
@@ -3458,11 +3332,11 @@ def test_gui_export_says_why_a_format_cannot_merge(artifacts_dir, monkeypatch):
 
 
 
-# ---------- 监控开关与移除选中（v0.21.7） ----------
+# 启动和停止监控、移除选中项
 
 
 class _WatchLoopApp(_WatchApp):
-    """记下「开始监控」被怎么调用的，另加 `check_watch_once`。"""
+    """记录开始监控的参数、停止次数和单轮检查次数。"""
 
     def __init__(self, settings, targets, root=None) -> None:
         super().__init__(settings, targets, root)
@@ -3662,11 +3536,11 @@ def test_watch_dialog_check_now_triggers_one_round(dialog_root, artifacts_dir) -
     assert app.checked == 1
     assert "正在检查监控列表" in text
 
-# ---------- 监控窗口：编辑选中（v0.21.9）----------
+# 编辑选中的监控项
 
 
 def test_edit_selected_asks_to_pick_one_first(dialog_root, artifacts_dir, monkeypatch) -> None:
-    """一行都没选中时只提示，不开编辑窗。"""
+    """未选中监控项时只显示提示。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _AddTargetApp(settings, [], dialog_root)
     dialog = _open_watch(dialog_root, app)
@@ -3687,7 +3561,7 @@ def test_edit_selected_asks_to_pick_one_first(dialog_root, artifacts_dir, monkey
 def test_edit_selected_opens_the_editor_for_the_chosen_row(
     dialog_root, artifacts_dir, monkeypatch
 ) -> None:
-    """选中一行：按 id 找到那条目标，把对话框和它一起交出去。"""
+    """按选中行的 ID 查找监控项并打开编辑对话框。"""
     target = gui.WatchTarget("7001234", format_key="html")
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _AddTargetApp(settings, [target], dialog_root)
@@ -3714,7 +3588,7 @@ def test_edit_selected_opens_the_editor_for_the_chosen_row(
 def test_edit_selected_ignores_a_row_that_is_no_longer_in_the_list(
     dialog_root, artifacts_dir, monkeypatch
 ) -> None:
-    """列表刚被刷新、树里还留着一个旧 iid 时：安静返回，不抛异常。"""
+    """监控列表刷新后忽略已失效的行 ID。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _AddTargetApp(settings, [], dialog_root)
     dialog = _open_watch(dialog_root, app)
@@ -3729,11 +3603,11 @@ def test_edit_selected_ignores_a_row_that_is_no_longer_in_the_list(
 
     assert opened == []
 
-# ---------- 主窗口几个动作的角落分支（v0.21.10）----------
+# 主窗口操作
 
 
 class _Var:
-    """最小的 StringVar / BooleanVar 替身：只记值。"""
+    """模拟 StringVar 和 BooleanVar 的值读写。"""
 
     def __init__(self, value="") -> None:
         self._value = value
@@ -3773,12 +3647,12 @@ def test_retry_failed_hands_the_list_back_to_start(monkeypatch) -> None:
 
     assert started == [["50000001", "12345678"]]
     assert logs == ["重试 2 个失败项。"]
-    # 传下去的是副本：start() 里再改也不会动到 _last_failed
+    # 传入副本，避免 start() 修改原失败清单。
     assert started[0] is not app._last_failed
 
 
 def test_poll_export_swallows_a_broken_log_and_keeps_polling() -> None:
-    """日志写入抛异常不该让整条轮询断掉；还在导出就继续排下一次。"""
+    """写日志失败时，尚未结束的导出任务仍需继续轮询。"""
     import queue
 
     scheduled: list[tuple] = []
@@ -3991,7 +3865,7 @@ def test_refresh_cache_info_counts_threads_and_images(tmp_path, monkeypatch) -> 
     assert str(cache_dir) in text
     assert "已自动切换目录" not in text
 
-# ---------- 致命错误兜底、监控窗复用、下载页（v0.21.10）----------
+# 启动错误、监控窗口复用与下载页
 
 
 def test_report_fatal_puts_the_original_error_in_a_plain_dialog(monkeypatch) -> None:
@@ -4019,7 +3893,7 @@ def test_report_fatal_never_raises_even_if_the_dialog_is_broken(monkeypatch) -> 
 
     monkeypatch.setattr(_mb, "showerror", boom)
 
-    gui._report_fatal("界面起不来", ValueError("随便什么错"))  # 不该抛
+    gui._report_fatal("界面起不来", ValueError("随便什么错"))
 
 
 def test_open_watch_reuses_the_dialog_that_is_already_on_screen() -> None:
@@ -4090,11 +3964,11 @@ def test_open_download_page_logs_the_url_when_the_browser_refuses(monkeypatch) -
 
     assert logs == ["下载页：https://example.invalid/releases"]
 
-# ---------- 工作线程内层函数的成败两分支（v0.21.11）----------
+# 工作线程的结果处理
 
 
 class _ImmediateThread:
-    """替身线程：start() 就地跑完，用例里不用等、也不用 join。"""
+    """在 start() 中同步执行线程任务。"""
 
     def __init__(self, target=None, daemon=None, **kwargs) -> None:  # noqa: ANN001
         self._target = target
@@ -4387,11 +4261,11 @@ def test_pick_cookies_restores_button_when_thread_cannot_start(monkeypatch) -> N
     assert not app.root.after_calls and app._cookie_queue.empty()
     assert messages == [("showerror", "读取失败", "无法启动线程")]
 
-# ---------- 监控窗与设置窗的角落分支（v0.21.12）----------
+# 监控与设置对话框的输入校验
 
 
 class _SilentApp(_AddTargetApp):
-    """能改「输入框里有什么」「饼干框里有什么」的假 App。"""
+    """模拟主窗口的串号和饼干输入。"""
 
     def __init__(
         self,
@@ -4414,7 +4288,7 @@ class _SilentApp(_AddTargetApp):
 
 
 def test_watch_add_from_input_refuses_with_an_empty_box(dialog_root, artifacts_dir, monkeypatch):
-    """输入框空着就点「添加」：提示一句，别往列表里塞空气。"""
+    """输入为空时提示用户，监控列表保持不变。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     app = _SilentApp(settings, [], dialog_root, urls=[])
     calls = _messagebox_calls(monkeypatch)
@@ -4566,7 +4440,7 @@ def test_watch_import_does_nothing_when_the_open_dialog_is_cancelled(
 
 
 def test_watch_import_lists_at_most_ten_skipped_entries(dialog_root, artifacts_dir, monkeypatch):
-    """跳过 12 条时只列前 10 条，末尾交代还剩几条——免得对话框被撑到屏幕外。"""
+    """导入时最多列出十条跳过的记录，其余只显示数量。"""
     import json
 
     settings = AppSettings(_path=artifacts_dir / "config.json")
@@ -4611,7 +4485,7 @@ def test_watch_import_of_an_empty_file_says_so(dialog_root, artifacts_dir, monke
 
 
 def test_watch_edit_refuses_the_hashes_scope_without_any_hash(dialog_root, artifacts_dir, monkeypatch):
-    """选了「指定饼干」但主窗口一个串号都没填：当场说清楚，别存下去。"""
+    """选择「指定饼干」但未填写饼干时提示用户并停止保存。"""
     target = gui.WatchTarget("7001234", format_key="html")
     app, dialog, edit, target = _open_watch_edit(dialog_root, artifacts_dir, [target])
     calls = _messagebox_calls(monkeypatch)
@@ -4644,7 +4518,7 @@ def test_watch_edit_refuses_a_negative_page_cap(dialog_root, artifacts_dir, monk
 
 
 def test_settings_dialog_keeps_good_numbers_when_the_input_is_junk(dialog_root, artifacts_dir):
-    """超时/重试填了非数字：回落到默认值，而不是把配置写成 0 或 NaN。"""
+    """超时和重试次数无法解析时恢复默认值。"""
     from xdao.settings import DEFAULT_RETRIES, DEFAULT_TIMEOUT
 
     settings = AppSettings(_path=artifacts_dir / "config.json")
@@ -4673,7 +4547,7 @@ def test_settings_dialog_picks_the_cache_and_browser_folders(dialog_root, artifa
         assert dialog.cache_var.get() == "E:\\缓存目录"
         assert dialog.browser_var.get() == "C:\\浏览器.exe"
 
-        # 取消（返回空串）时保留原值
+        # 取消文件选择时返回空字符串，保留原值。
         monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: "")
         monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: "")
         dialog._choose_cache()
@@ -4684,11 +4558,11 @@ def test_settings_dialog_picks_the_cache_and_browser_folders(dialog_root, artifa
 
 
 def test_update_button_text_survives_a_missing_or_dead_button(monkeypatch):
-    """按钮没了（窗口关了）或底层窗口已销毁：写文案要悄悄放过，不能抛。"""
+    """更新按钮不存在或已销毁时跳过文本更新。"""
     import tkinter as tk
 
     app = _bare_app(_update_button=None)
-    app._update_button_text("随便")  # 没有按钮：直接返回
+    app._update_button_text("随便")
 
     class _Dead:
         def winfo_exists(self) -> bool:
@@ -4841,9 +4715,7 @@ def test_offer_download_logs_the_line_when_there_is_no_url(dialog_root, monkeypa
     gui.App._offer_download(app, _Result())
 
     assert app.logged == ["有新版本，但找不到下载地址"]
-# ---------------------------------------------------------------------------
-# 并行抓页：设置面板与两处调用（v0.21.21，可选项，默认 1）
-# ---------------------------------------------------------------------------
+# 手动导出与监控的并发抓页设置
 
 
 def test_settings_dialog_starts_from_the_saved_page_workers(dialog_root, artifacts_dir):
@@ -4872,7 +4744,7 @@ def test_settings_dialog_saves_the_page_workers(dialog_root, artifacts_dir):
 
 @pytest.mark.parametrize("value", ("99", "0", "-3"))
 def test_settings_dialog_clamps_the_page_workers(dialog_root, artifacts_dir, value):
-    """越界也存得下来（夹到 1~6），不要在界面上留一个「看上去生效」的假值。"""
+    """保存时将同时抓页数限制在 1 至 6 之间。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     dialog = _open_settings(dialog_root, settings)
     try:
@@ -4888,7 +4760,7 @@ def test_settings_dialog_clamps_the_page_workers(dialog_root, artifacts_dir, val
 def test_settings_dialog_keeps_a_good_page_workers_when_the_input_is_bad(
     dialog_root, artifacts_dir, bad
 ):
-    """填坏了就沿用原值，别把用户的设置冲成默认 1。"""
+    """同时抓页数无法解析为整数时保留原值。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.page_workers = 5
     dialog = _open_settings(dialog_root, settings)
@@ -4904,7 +4776,7 @@ def test_settings_dialog_keeps_a_good_page_workers_when_the_input_is_bad(
 def test_gui_export_opens_the_fetcher_with_the_configured_page_workers(
     artifacts_dir, monkeypatch
 ):
-    """界面导出要把并发数交给抓取层 —— 设在界面里、只有命令行生效就不算做到。"""
+    """手动导出使用设置中的同时抓页数创建抓取器。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
     settings.page_workers = 4
@@ -4934,7 +4806,7 @@ def test_gui_export_opens_the_fetcher_with_the_configured_page_workers(
 
 
 def test_gui_watch_check_hands_page_workers_to_the_check(artifacts_dir, monkeypatch):
-    """监控那条路也要用上并发数：长串每轮把所有页走一遍，串行时一轮能拖很久。"""
+    """单轮监控检查使用设置中的同时抓页数。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.page_workers = 3
     calls: list[dict] = []
@@ -4955,13 +4827,11 @@ def test_gui_watch_check_hands_page_workers_to_the_check(artifacts_dir, monkeypa
     assert calls[0]["page_workers"] == 3
 
 
-# ---------------------------------------------------------------------------
-# 导出报告 / 预计剩余 / 并行抓页被限流后的记忆（v0.22.0）
-# ---------------------------------------------------------------------------
+# 导出报告、预计剩余时间与限流后的并发设置
 
 
 def _patch_gui_export_with_note(monkeypatch, note: str = ""):
-    """把抓取换成「带一句缺页说明」的替身，返回记录下来的 fetch 参数。"""
+    """模拟可附带缺页说明的抓取结果，记录抓取参数。"""
     calls: list[tuple[str, dict]] = []
 
     class RecordingFetcher:
@@ -4988,7 +4858,7 @@ def _patch_gui_export_with_note(monkeypatch, note: str = ""):
 
 
 def _drain(app) -> list[tuple[str, object]]:
-    """把导出线程投进队列的消息取出来（假窗口不跑事件循环）。"""
+    """手动读取导出队列中的全部消息。"""
     messages: list[tuple[str, object]] = []
     while True:
         try:
@@ -5000,7 +4870,7 @@ def _drain(app) -> list[tuple[str, object]]:
 def test_gui_export_writes_a_report_when_a_thread_is_incomplete(
     artifacts_dir, monkeypatch
 ):
-    """缺页的串要在产物旁边留一份清单：程序一关，日志里的「缺了第 3 页」就没了。"""
+    """有缺页时在导出目录写入报告，列出串号和缺页原因。"""
     note = "第 3 页抓了 2 次都没成功"
     _patch_gui_export_with_note(monkeypatch, note=note)
     out = artifacts_dir / "out"
@@ -5044,7 +4914,7 @@ def test_gui_does_not_attach_new_notes_to_skipped_documents(artifacts_dir, monke
 
 
 def test_gui_export_writes_no_report_when_everything_is_clean(artifacts_dir, monkeypatch):
-    """一次干净的导出不留空文件：导出目录里只该有产物。"""
+    """导出完整时跳过生成空报告。"""
     _patch_gui_export_with_note(monkeypatch)
     out = artifacts_dir / "out"
     out.mkdir()
@@ -5060,7 +4930,7 @@ def test_gui_export_writes_no_report_when_everything_is_clean(artifacts_dir, mon
 
 
 def test_gui_export_puts_the_estimate_into_the_progress_line():
-    """进度行要带上「约剩 X」：批量导出最难熬的是不知道还要等多久。"""
+    """导出进度显示预计剩余时间。"""
     app = _FakeApp(AppSettings(), Path("."))
     app._exporting = True
     app._finish = lambda *a, **k: None
@@ -5073,7 +4943,7 @@ def test_gui_export_puts_the_estimate_into_the_progress_line():
 
 
 def test_gui_export_progress_without_an_estimate_still_works():
-    """老格式（三元组，没有估时）也要照常显示 —— 队列里可能还压着旧消息。"""
+    """兼容不含剩余时间的三元组进度消息。"""
     app = _FakeApp(AppSettings(), Path("."))
     app._exporting = True
     app._finish = lambda *a, **k: None
@@ -5086,11 +4956,11 @@ def test_gui_export_progress_without_an_estimate_still_works():
 
 
 def test_a_rate_limited_export_remembers_the_serial_fallback(artifacts_dir, monkeypatch):
-    """抓页被限流退回串行后，要把这个结果记进配置，别下次又先并发再被限流一遍。"""
+    """同时抓页数从 4 降至 2 后，保存调整后的设置。"""
     _patch_gui_export_with_note(monkeypatch)
     settings = AppSettings(_path=artifacts_dir / "config.json")
     settings.userhash = "TESTHASH"
-    settings.page_workers = 4  # 抓取替身只会给 2，于是算「退回了」
+    settings.page_workers = 4  # 模拟抓取器返回的并发数为 2
 
     app = _FakeApp(settings, artifacts_dir / "out")
     persisted: list[int] = []
@@ -5102,7 +4972,7 @@ def test_a_rate_limited_export_remembers_the_serial_fallback(artifacts_dir, monk
     gui.App._poll_export(app)
 
     assert settings.page_workers == 2
-    # 开跑前会先存一次（里面还是 4），退回之后又存一次 —— 最后一次才是结果。
+    # 开始导出时会保存初始值，此处检查调整后的最后一次保存。
     assert persisted[-1] == 2
     assert any("同时抓页数" in line and "2" in line for line in app.logs)
     assert not any("并保存设置" in line for line in app.logs)
