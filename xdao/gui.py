@@ -693,6 +693,9 @@ class BrowserLoginDialog(BrowserDialogView):
                 if not value and leaf_now >= next_leaf:
                     jar_note = self._jar_summary(backend, session)
                     if jar_note and jar_note != self._jar_note:
+                        # 登录期间浏览器饼干可能变化，超时详情只保留最新状态。
+                        if self._jar_note in leaf_hints:
+                            leaf_hints.remove(self._jar_note)
                         self._jar_note = jar_note
                         if jar_note not in leaf_hints:
                             leaf_hints.append(jar_note)
@@ -792,10 +795,14 @@ class BrowserLoginDialog(BrowserDialogView):
                                 value = http_value
                                 next_leaf = leaf_now + BROWSER_LEAF_SECONDS
                             elif http_detail:
-                                self._http_note = http_detail
-                                if http_detail not in leaf_hints:
-                                    leaf_hints.append(http_detail)
-                                self._queue.put(("http", http_detail))
+                                # 页面诊断可能占多行。末行说明跳过验证时，只记日志。
+                                if http_detail.rpartition("\n")[2] in _QUIET_HTTP_NOTES:
+                                    self._queue.put(("log", http_detail))
+                                else:
+                                    self._http_note = http_detail
+                                    if http_detail not in leaf_hints:
+                                        leaf_hints.append(http_detail)
+                                    self._queue.put(("http", http_detail))
                     if not value:
                         forensics = getattr(backend, "jar_forensics", None)
                         if callable(forensics):
@@ -1175,7 +1182,7 @@ def _joined_leaf_notes(page_note: str, http_note: str) -> str:
         return http_note
     if not http_note:
         return page_note
-    if not http_note.startswith(("站点响应：", "站点请求失败：")):
+    if http_note not in _QUIET_HTTP_NOTES and not http_note.startswith(("站点响应：", "站点请求失败：")):
         http_note = f"站点响应：{http_note}"
     return f"{page_note}\n{http_note}"
 

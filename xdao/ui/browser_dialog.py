@@ -289,7 +289,7 @@ class BrowserDialogView(tk.Toplevel):
             if kind == "http":
                 self._set_http_note(str(payload))
                 continue
-            if kind in {"forensics", "census"}:
+            if kind in {"forensics", "census", "log"}:
                 if kind == "forensics" and not str(payload).startswith("轮询诊断："):
                     payload = f"登录诊断：{payload}"
                 self._say_log(str(payload))

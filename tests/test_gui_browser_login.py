@@ -1841,6 +1841,15 @@ def test_page_fetch_failure_falls_back_to_http_replay_with_the_browsers_ua() -> 
     assert backend.user_agents == [ua]
 
 
+def test_skipped_site_check_is_not_a_site_response() -> None:
+    """页面未就绪且没有饼干时，跳过验证的原因来自本地。"""
+    backend = _PageFetchBackend([], page_detail="页面正在加载。")
+    value, note = gui.BrowserLoginDialog._try_leaf_cookie_http(backend, object())
+    assert value is None
+    assert backend.handed == []
+    assert note == f"页面请求：页面正在加载。\n{gui.BROWSER_HTTP_NO_COOKIES_NOTE}"
+
+
 def test_both_leaf_paths_failing_shows_the_whole_picture() -> None:
     """两次请求均失败时，诊断应保留各自的响应，便于区分失败原因。"""
     jar = [{"name": "PHPSESSID", "value": "abc", "domain": ".nmbxd1.com"}]
@@ -1965,15 +1974,15 @@ def test_http_leaf_cookie_rescues_a_tab_parked_on_the_login_form(
 def test_http_leaf_cookie_detail_reaches_the_timeout_message(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """登录超时时，站点原文应保留在失败详情中，主提示保持简短。"""
+    """首轮跳过验证，下一轮收到站点响应后，超时详情只显示实际响应。"""
     monkeypatch.setattr(gui, "BROWSER_LOGIN_TIMEOUT", 3.0)
     # 关闭额外等待轮次，避免延长文案测试。
     monkeypatch.setattr(gui, "BROWSER_LOGIN_EXTRA_ROUNDS", 0)
-    dialog = open_dialog()
     home = f"{browser_login.COOKIE_SITE}/Member/User/Index/index.html"
     pages = {home: {"url": home, "login": False, "jump": "", "kind": "other", "ids": []}}
-    urls = {"home": home}
     marker = "当前饼干已过期"
+    skipped = gui.BROWSER_HTTP_NO_COOKIES_NOTE
+    logged: list[str] = []
 
     monkeypatch.setattr(
         browser_login,
@@ -1981,14 +1990,18 @@ def test_http_leaf_cookie_detail_reaches_the_timeout_message(
         lambda cookies, **kwargs: browser_login.LeafCookie(None, marker),
     )
 
+    # 先等到没有饼干的轮询完成，再更新模拟会话，消除启动时序对结果的影响。
+    dialog = open_dialog(log=logged.append)
     assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
+    assert _wait_for(root_window, lambda: any(skipped in line for line in logged)), logged
+    assert not dialog._http_note and not dialog.http_var.get()
     session = _dialog_sessions()[0]
     session.cookies = [
         {"name": "PHPSESSID", "value": "abc123"},
         {"name": "memberUserspapapa", "value": "logged-in"},
     ]
     session.pages = pages
-    session.current_url_value = urls["home"]
+    session.current_url_value = home
     assert _wait_for(
         root_window, lambda: "登录超时" in dialog.status_var.get(), timeout=15.0
     )
@@ -1997,6 +2010,10 @@ def test_http_leaf_cookie_detail_reaches_the_timeout_message(
     assert status.count(marker) == 1, status
     assert status.count("站点响应：") == 1, status
     assert status.count("浏览器饼干：") == 1, status
+    assert status.count("页面请求：") == 1, status
+    assert "未检测到 X 岛饼干。" not in status, status
+    assert skipped not in status, status
+    assert all(f"站点响应：{skipped}" not in line for line in logged), logged
     assert "。；" not in status and "\n\n" not in status
     # 按实际尝试顺序，站点响应应排在浏览器诊断之后。
     assert status.index(marker) > status.index("userhash"), status
