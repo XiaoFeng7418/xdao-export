@@ -30,6 +30,48 @@ def write_payload(path: Path, payload) -> Path:
 # ---------- 导出 ----------
 
 
+def test_failed_flush_preserves_the_previous_list(list_file, monkeypatch):
+    import os
+
+    list_file.write_bytes(b'previous')
+
+    def disk_full(_fd):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(os, 'fsync', disk_full)
+    with pytest.raises(watch_list.WatchListError, match='写入'):
+        watch_list.export_targets([target()], list_file)
+    assert list_file.read_bytes() == b'previous'
+    assert list(list_file.parent.glob('xdao-*.tmp')) == []
+
+
+def test_export_checks_encoded_file_size_before_replacing_backup(list_file, monkeypatch):
+    entries = [target(include_hashes=['示例' * 40])]
+    watch_list.export_targets(entries, list_file, stamp=1)
+    size = list_file.stat().st_size
+    monkeypatch.setattr(watch_list, 'MAX_FILE_BYTES', size)
+    watch_list.export_targets(entries, list_file, stamp=1)
+    assert watch_list.read_targets(list_file)[0].thread_id == 7001234
+    list_file.write_bytes(b'previous')
+    monkeypatch.setattr(watch_list, 'MAX_FILE_BYTES', size - 1)
+    with pytest.raises(watch_list.WatchListError, match='大小|太大|超过'):
+        watch_list.export_targets(entries, list_file, stamp=1)
+    assert list_file.read_bytes() == b'previous'
+
+
+def test_nested_json_reports_a_list_error(list_file):
+    list_file.write_text('[' * 5000 + ']' * 5000, encoding='utf-8')
+    with pytest.raises(watch_list.WatchListError, match='嵌套'):
+        watch_list.read_targets(list_file)
+
+
+def test_unencodable_text_cannot_truncate_the_previous_list(list_file):
+    list_file.write_bytes(b'previous')
+    with pytest.raises(watch_list.WatchListError):
+        watch_list.export_targets([target(include_hashes=[chr(0xd800)])], list_file)
+    assert list_file.read_bytes() == b'previous'
+
+
 def test_export_then_read_gives_back_the_same_settings(tmp_path, list_file):
     """导出后重新读取应保留各条目的监控配置。"""
     targets = [
@@ -412,6 +454,82 @@ def test_watch_entry_accepts_the_folder_image_mode() -> None:
 
     got = target_from_entry({"url_or_id": "7001234", "image_mode": "folder"})
     assert got.image_mode == "folder"
+
+
+def test_saved_targets_keep_positions_duplicates_and_original_records():
+    legacy = {"thread_id": "12", "site": " BOG ", "include_hashes": " AA，BB, ", "extra": 5}
+    records = [None, legacy, {"url_or_id": "7001", "hashes": 123}, {"url_or_id": 12}, legacy]
+    before = json.dumps(records)
+    targets = watch_list.saved_targets(records)
+    assert [t.label if t else None for t in targets] == [None, "B岛 12", None, "12", "B岛 12"]
+    assert targets[1].include_hashes == ["AA", "BB"]
+    assert targets[1] is not targets[4]
+    assert json.dumps(records) == before
+    assert watch_list.saved_targets([]) == []
+
+
+@pytest.mark.parametrize("fields", [
+    {"image_mode": "dir"},
+    {"image_mode": "folder"},
+    {"image_mode": "folder", "format_key": "txt"},
+    {"image_mode": "folder", "format_key": "html"},
+    {"image_mode": "folder", "format_key": "markdown"},
+    {"image_mode": "other"},
+    {"max_pages": " ０２ "},
+    {"max_pages": "1_2"},
+    {"max_pages": True},
+    {"max_pages": 2.5},
+])
+def test_saved_target_preserves_legacy_image_and_page_settings(fields):
+    record = {"url_or_id": "7001", **fields}
+    assert watch_list.saved_target(record) == WatchTarget.from_dict(record)
+
+
+def test_saved_target_does_not_relax_file_import_validation():
+    for options in ({"image_mode": "dir"}, {"max_pages": "+3"}):
+        record = {"url_or_id": "7001", **options}
+        assert watch_list.saved_target(record).thread_id == 7001
+        with pytest.raises(watch_list.WatchListError):
+            watch_list.target_from_entry(record)
+
+
+def test_saved_target_uses_the_same_address_and_author_rules_as_import():
+    for record in [
+        {"url_or_id": "https://bog.ac/t/12/3?tag=test", "thread_id": 345, "hashes": "AA,BB"},
+        {"url_or_id": "broken", "site": "bog", "thread_id": 12, "hashes": [" AA ", "", "BB"]},
+        {"thread_id": "7001", "scope": " PO ", "format_key": "HTML", "include_hashes": ["AA"]},
+    ]:
+        assert watch_list.saved_target(record) == watch_list.target_from_entry(record)
+
+
+@pytest.mark.parametrize("entry", [
+    None, False, 7001, "private-value", [], {},
+    {"url_or_id": "private-value"},
+    {"url_or_id": "7001", "site": "private-value"},
+    {"url_or_id": "7001", "scope": "private-value"},
+    {"url_or_id": "7001", "format_key": "private-value"},
+    {"url_or_id": "7001", "hashes": True},
+    {"url_or_id": "7001", "include_hashes": {"private-value": 1}},
+    {"url_or_id": "https://bog.ac/t/12", "site": "xdao", "thread_id": 12},
+    {"thread_id": "9" * 5000},
+])
+def test_bad_saved_target_does_not_disclose_its_contents(entry):
+    with pytest.raises(watch_list.WatchListError) as excinfo:
+        watch_list.saved_target(entry)
+    assert "private-value" not in str(excinfo.value)
+    assert watch_list.saved_targets([entry]) == [None]
+
+
+def test_saved_targets_isolate_conversion_errors():
+    class BrokenValue:
+        def __str__(self):
+            raise ValueError("private-value")
+
+    entry = {"url_or_id": "7001", "hashes": [BrokenValue()]}
+    with pytest.raises(watch_list.WatchListError) as excinfo:
+        watch_list.saved_target(entry)
+    assert "private-value" not in str(excinfo.value)
+    assert watch_list.saved_targets([entry, {"url_or_id": "7002"}]) == [None, WatchTarget("7002")]
 
 
 # ---------- 可选站点字段与旧版列表兼容性 ----------

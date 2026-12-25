@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from xdao import settings as settings_module
 from xdao.client import XdaoClient
 from xdao.exporters import EXPORTERS, HtmlBuilder, create_exporter
 from xdao.exporters._shared import Post, ThreadData, render_filename
@@ -80,11 +79,36 @@ def test_unknown_keys_are_dropped_on_save_but_extra_survives(tmp_path: Path) -> 
     assert saved["extra"] == {"keep": 1}, "extra 是唯一被原样保留的自由字典"
 
 
-def test_unknown_extra_is_not_read_by_anything(tmp_path: Path) -> None:
-    """``extra`` 只是存着，程序里没有一处读它（钉住现状，免得误以为它在生效）。"""
-    source = (Path(settings_module.__file__)).read_text(encoding="utf-8")
-    uses = [line for line in source.splitlines() if ".extra" in line or '"extra"' in line]
-    assert len(uses) == 2, f"extra 只应在读写两处出现，实际 {len(uses)} 处：{uses}"
+def test_unknown_preferences_survive_a_theme_change(tmp_path: Path) -> None:
+    from xdao.desktop.options import set_mode
+
+    extras = {"custom": {"palette": ["a", "b"]}, "prefer_classic": True}
+    path = write_config(tmp_path / "config.json", {"extra": extras})
+    config = set_mode(load_config(path), "dark")
+    assert config.save()
+    assert load_config(path).extra == {**extras, "desktop_follow_system": False}
+
+
+@pytest.mark.parametrize("value", [None, True, 1, "dark", [], [1]])
+def test_invalid_extension_data_cannot_be_overwritten(tmp_path: Path, value) -> None:
+    from xdao.desktop.options import set_mode
+
+    path = write_config(tmp_path / "config.json", {"extra": value})
+    original = path.read_bytes()
+    config = load_config(path)
+    assert config.extra == {} and config.load_failed
+    assert not set_mode(config, "dark").save()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("value", [False, "false", "off", "0"])
+def test_false_follow_system_keeps_the_saved_palette(tmp_path: Path, value) -> None:
+    from xdao.desktop.options import appearance
+
+    path = write_config(tmp_path / "config.json", {
+        "theme": "dark", "extra": {"desktop_follow_system": value},
+    })
+    assert appearance(load_config(path)) == "dark"
 
 
 # ---------------------------------------------------------------- 配置：写错的枚举值

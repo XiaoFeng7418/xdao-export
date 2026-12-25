@@ -6,6 +6,7 @@ Windows 默认使用 %APPDATA%\\xdao-export\\config.json。登录信息只保存
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import tempfile
@@ -24,6 +25,7 @@ DEFAULT_TIMEOUT = 20.0
 DEFAULT_RETRIES = 2
 DEFAULT_THROTTLE = 0.08
 DEFAULT_WATCH_INTERVAL = 300.0
+MAX_WATCH_INTERVAL = 365 * 24 * 60 * 60
 # 同一串两次桌面通知的最短间隔（秒）。
 DEFAULT_NOTIFY_INTERVAL = 900.0
 DEFAULT_PAGE_WORKERS = 2
@@ -70,7 +72,7 @@ _SAVE_LOCK = Lock()
 
 
 def _copy_windows_dacl(source: Path, destination: Path) -> None:
-    """写入登录信息前为临时文件保留原配置的访问权限及继承保护。"""
+    """写入前为临时文件保留原文件的访问权限及继承保护。"""
     import ctypes
     from ctypes import byref, wintypes
 
@@ -97,8 +99,8 @@ def _copy_windows_dacl(source: Path, destination: Path) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _write_config(path: Path, text: str) -> None:
-    """在配置所在目录独占创建临时文件，写完关闭后再替换，保留符号链接。"""
+def write_atomic_text(path: Path, text: str, *, newline: str | None = None) -> None:
+    """在同一目录写完临时文件再替换原文件，保留原权限和符号链接。"""
     target = path.resolve()
     try:
         original = target.stat()
@@ -106,7 +108,7 @@ def _write_config(path: Path, text: str) -> None:
         original = None
     else:
         mode = original.st_mode
-        # POSIX 只要求目录可写就能替换文件，不能因此覆盖只读配置或特殊文件。
+        # POSIX 只要求目录可写就能替换文件，不能因此覆盖只读文件或特殊文件。
         if not stat.S_ISREG(mode) or not mode & 0o222:
             raise PermissionError(target)
         # Windows 的 os.access 只检查只读属性。用不截断文件的方式确认有实际写权限。
@@ -118,7 +120,7 @@ def _write_config(path: Path, text: str) -> None:
     pending = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=target.parent,
+            mode="w", encoding="utf-8", newline=newline, dir=target.parent,
             prefix="xdao-", suffix=".tmp", delete=False,
         ) as handle:
             pending = Path(handle.name)
@@ -206,7 +208,8 @@ class AppSettings:
     # 监控
     watch_interval: float = DEFAULT_WATCH_INTERVAL
     verify_cached: bool = False
-    watch_targets: list[dict] = field(default_factory=list)
+    # 未识别的旧记录也要原样保留，以免修改其他偏好时丢失。
+    watch_targets: list[object] = field(default_factory=list)
     notify: bool = True
     notify_interval: float = DEFAULT_NOTIFY_INTERVAL
 
@@ -217,23 +220,38 @@ class AppSettings:
 
     _path: Path = field(default_factory=_default_config_path, repr=False, compare=False)
 
+    # dataclasses.replace 也必须保留读取失败状态，避免写回空白配置。
+    load_failed: bool = field(default=False, repr=False, compare=False, kw_only=True)
+
     @classmethod
     def load(cls) -> "AppSettings":
         settings = cls()
         try:
-            if settings._path.exists():
-                data = json.loads(settings._path.read_text(encoding="utf-8"))
-                settings._apply(data)
+            text = settings._path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return settings
+        except (OSError, UnicodeError):
+            settings.load_failed = True
+            return settings
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError
+            settings._apply(data)
         except Exception:
-            # 配置读取失败时允许继续启动。
-            pass
+            # 解析中断时丢弃已赋值的部分，仍可用默认设置启动。
+            return cls(_path=settings._path, load_failed=True)
         return settings
 
     def _apply(self, data: dict) -> None:
         if not isinstance(data, dict):
             return
-        self.userhash = data.get("userhash") or None
-        self.output_dir = data.get("output_dir") or None
+        for name in ("userhash", "output_dir"):
+            value = data.get(name)
+            if value is not None and (not isinstance(value, str) or "\x00" in value):
+                self.load_failed = True
+                value = None
+            setattr(self, name, value if value and value.strip() else None)
         self.proxy = str(data.get("proxy") or "")
         self.timeout = _as_float(data.get("timeout"), DEFAULT_TIMEOUT)
         self.retries = _as_int(data.get("retries"), DEFAULT_RETRIES)
@@ -283,21 +301,29 @@ class AppSettings:
         )
         self.use_cache = bool(data.get("use_cache", True))
         self.cache_dir = str(data.get("cache_dir") or "")
-        self.watch_interval = _as_float(data.get("watch_interval"), DEFAULT_WATCH_INTERVAL)
+        self.watch_interval = normalize_watch_interval(data.get("watch_interval"))
         self.verify_cached = bool(data.get("verify_cached", False))
-        raw_targets = data.get("watch_targets")
+        raw_targets = data.get("watch_targets", [])
         if isinstance(raw_targets, list):
-            self.watch_targets = [t for t in raw_targets if isinstance(t, dict)]
+            self.watch_targets = list(raw_targets)
+        else:
+            self.load_failed = True
         self.notify = bool(data.get("notify", True))
         self.notify_interval = _as_float(
             data.get("notify_interval"), DEFAULT_NOTIFY_INTERVAL
         )
         theme_name = str(data.get("theme") or "light")
         self.theme_name = theme_name if theme_name in PALETTE_NAMES else "light"
-        self.extra = data.get("extra") or {}
+        extra = data.get("extra", {})
+        if isinstance(extra, dict):
+            self.extra = extra
+        else:
+            self.load_failed = True
 
     def save(self) -> bool:
         """返回配置是否写入成功，供调用方区分登录成功与登录信息已保存。"""
+        if self.load_failed:
+            return False
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             data = {
@@ -340,7 +366,7 @@ class AppSettings:
             }
             text = json.dumps(data, ensure_ascii=False, indent=2)
             with _SAVE_LOCK:
-                _write_config(self._path, text)
+                write_atomic_text(self._path, text)
         except Exception:
             return False
         return True
@@ -375,9 +401,22 @@ class AppSettings:
 def _as_float(value, fallback: float) -> float:
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
-    return result if result > 0 else fallback
+    return result if math.isfinite(result) and result > 0 else fallback
+
+
+def normalize_watch_interval(value: object) -> float:
+    """限制监控等待时间，避免计时器收到无穷大或超出系统范围的秒数。"""
+    if isinstance(value, bool):
+        return DEFAULT_WATCH_INTERVAL
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_WATCH_INTERVAL
+    if not math.isfinite(seconds):
+        return DEFAULT_WATCH_INTERVAL
+    return min(float(MAX_WATCH_INTERVAL), max(15.0, seconds))
 
 
 def _as_int(value, fallback: int) -> int:

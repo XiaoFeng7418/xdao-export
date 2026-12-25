@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .exporters import EXPORTERS
-from .settings import parse_max_pages
+from .settings import parse_max_pages, write_atomic_text
 from .sites import get_site_adapter, resolve_thread_ref
 from .watcher import WatchTarget, target_key
 
@@ -27,6 +28,10 @@ _IMAGE_MODES = ("embed", "url", "drop", "folder")
 
 class WatchListError(Exception):
     """监控列表读写或校验失败，异常消息可直接显示给用户。"""
+
+
+class WatchListDestinationError(WatchListError):
+    """可在桌面窗口直接显示的导出限制，不包含用户路径或字段值。"""
 
 
 @dataclass
@@ -158,6 +163,40 @@ def target_from_entry(entry: dict) -> WatchTarget:
     )
 
 
+def saved_target(entry: object) -> WatchTarget:
+    """读取配置中的监控规则，沿用旧版的图片模式和页数回退规则。"""
+    if not isinstance(entry, dict):
+        raise WatchListError("已保存的监控规则应为 JSON 对象。")
+
+    try:
+        mode = _normalize_text(entry.get("image_mode")).lower()
+        if mode == "dir":
+            mode = "folder"
+        elif mode == "folder" and _normalize_text(entry.get("format_key")).lower() not in ("html", "markdown"):
+            mode = "embed"
+        elif mode not in _IMAGE_MODES:
+            mode = "embed"
+        return target_from_entry({
+            **entry,
+            "image_mode": mode,
+            "max_pages": parse_max_pages(entry.get("max_pages")) or 0,
+        })
+    except (WatchListError, TypeError, ValueError, OverflowError, RecursionError):
+        # 配置可能含有私密链接，避免在错误消息中显示字段原值。
+        raise WatchListError("已保存的监控规则无效，请检查串号和设置。") from None
+
+
+def saved_targets(records: Iterable[object]) -> list[WatchTarget | None]:
+    """按原顺序读取监控规则。无效项保留位置，便于按原下标修改或移除。"""
+    targets: list[WatchTarget | None] = []
+    for record in records:
+        try:
+            targets.append(saved_target(record))
+        except WatchListError:
+            targets.append(None)
+    return targets
+
+
 def _target_record(target: WatchTarget) -> dict:
     """只导出监控规则和串号，运行状态和本地路径留在原目录。"""
     record = target.to_dict()
@@ -170,6 +209,7 @@ def export_targets(
     path: str | Path,
     *,
     stamp: float | None = None,
+    config_path: Path | None = None,
 ) -> Path:
     """将监控列表写入 JSON 文件并返回路径。允许导出空列表。"""
     target_path = Path(path)
@@ -183,9 +223,17 @@ def export_targets(
         "targets": [_target_record(t) for t in targets],
     }
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
+        if config_path is not None and target_path.resolve() == config_path.resolve():
+            raise WatchListDestinationError("不能用监控列表覆盖当前配置文件，请另选保存位置。")
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        target_path.write_text(text, encoding="utf-8")
+        if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+            raise WatchListDestinationError(
+                f"监控列表超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB，无法重新导入。请减少条目后再导出。"
+            )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic_text(target_path, text, newline="\n")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise WatchListError("监控列表包含无法保存的内容，请检查条目。") from exc
     except OSError as exc:
         raise WatchListError(f"无法写入监控列表：{exc}") from exc
     return target_path
@@ -213,6 +261,8 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
 
     try:
         payload = json.loads(text)
+    except RecursionError as exc:
+        raise WatchListError("监控列表的 JSON 嵌套过深，请检查文件格式。") from exc
     except json.JSONDecodeError as exc:
         raise WatchListError(f"监控列表不是有效的 JSON（第 {exc.lineno} 行）：{exc.msg}") from exc
     except ValueError as exc:

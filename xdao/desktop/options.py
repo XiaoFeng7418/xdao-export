@@ -8,7 +8,9 @@ from dataclasses import replace
 from .. import pdf_opts
 from ..cache import PAGE_WORKERS_MAX, until_thread_text
 from ..exporters import EXPORTERS
-from ..settings import EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings
+from ..settings import (
+    EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, MAX_WATCH_INTERVAL, AppSettings, _as_bool, normalize_watch_interval,
+)
 from ..threadlist import ThreadListError, parse_thread_list
 from .bridge import identify
 
@@ -21,7 +23,7 @@ WATCH = ('watch_interval', 'use_cache', 'verify_cached', 'notify', 'notify_inter
 LIMITS = {
     'export_font_size': (EXPORT_FONT_SIZE_MIN, EXPORT_FONT_SIZE_MAX), 'page_workers': (1, PAGE_WORKERS_MAX),
     'max_pages': (0, 1000000), 'timeout': (1, 3600), 'retries': (0, 100), 'throttle': (0.001, 3600),
-    'watch_interval': (15, 365 * 24 * 60 * 60), 'notify_interval': (1, 365 * 24 * 60 * 60),
+    'watch_interval': (15, MAX_WATCH_INTERVAL), 'notify_interval': (1, 365 * 24 * 60 * 60),
 }
 FIELD_LABELS = {
     'export_font_size': '正文字号（px）', 'page_workers': '同时读取页数', 'max_pages': '每串最多页数',
@@ -52,7 +54,7 @@ def parse_entries(text: str) -> list[str]:
 
 def appearance(settings: AppSettings) -> str:
     extra = settings.extra if isinstance(settings.extra, dict) else {}
-    if extra.get('desktop_follow_system', not settings.config_path.exists()):
+    if _as_bool(extra.get('desktop_follow_system'), not settings.config_path.exists()):
         return 'system'
     return settings.theme_name
 
@@ -70,7 +72,7 @@ def public_settings(settings: AppSettings) -> dict:
     for key, options in CHOICES.items():
         if data[key] not in options:
             data[key] = options[0]
-    data['watch_interval'] = max(15, settings.watch_interval)
+    data['watch_interval'] = normalize_watch_interval(settings.watch_interval)
     return dict(data, appearance=appearance(settings), signed_in=bool(settings.userhash))
 
 

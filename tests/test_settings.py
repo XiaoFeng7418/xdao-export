@@ -1,20 +1,7 @@
-"""配置读写的测试：重点是 PDF 纸张 / 边距这 7 个新键。
+"""配置迁移、默认值和读写保护。
 
-用户给这条功能的硬要求是「老配置文件必须与 v0.7.0 行为完全一致」，所以这里
-的断言分三层：
-1. 没有这些键的老配置读进来，得到的值**等于**内置默认值（不是"看起来差不多"）；
-2. 由它算出来的 :class:`~xdao.pdf_opts.PdfOptions` 落在「跟随网页样式」那条路上
-   （``is_default`` 且 ``needs_cdp`` 为假），也就是 PDF 渲染不套任何纸张参数；
-3. 存回去时只是多出这 7 个键，别的键一个字都不许动。
-
-坏值一律回落默认；配置文件整体损坏也不能让程序起不来。
-
-**这一条最要紧**：所有读写都必须落在临时目录。``AppSettings._path`` 的
-default_factory 在类创建时就绑进了 ``__init__``，monkeypatch 模块里的
-``_default_config_path`` 不起作用 —— 写这份测试时正是踩了这个坑，把用户真实的
-``%APPDATA%\\xdao-export\\config.json`` 读写了一遍。现在统一用
-:func:`settings_type` 造一个把 ``_path`` 指向临时文件的子类，而
-:func:`load_config` / :func:`fresh_config` 里都带一句「路径必须是临时目录」的断言。
+dataclass 会在类定义时绑定路径工厂。测试通过子类指定临时配置文件，
+避免读写用户目录。
 """
 
 from __future__ import annotations
@@ -25,7 +12,7 @@ import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Barrier
 
@@ -346,8 +333,89 @@ def test_broken_config_file_falls_back_to_defaults(config_path: Path, broken: st
     assert {name: getattr(loaded, name) for name in RANGE_FIELDS} == RANGE_DEFAULTS
 
 
-# ---------------------------------------------------------------- 导出范围
+# 配置读取失败与监控设置
 
+
+@pytest.mark.parametrize("content", [b"{", b"[]", b"null", b"\xff", b'{"watch_targets": {}}', b'{"watch_targets": null}'])
+def test_unreadable_settings_do_not_replace_the_original(config_path: Path, content: bytes) -> None:
+    config_path.write_bytes(content)
+    settings = load_config(config_path)
+    assert not settings.save()
+    assert settings.load_failed
+    assert not replace(settings, scope="po").save()
+    assert config_path.read_bytes() == content
+
+
+def test_read_error_is_distinct_from_first_run(config_path: Path, monkeypatch) -> None:
+    new = load_config(config_path)
+    assert not new.load_failed and new.save()
+    original = config_path.read_bytes()
+    with monkeypatch.context() as patch:
+        def denied(*args, **kwargs):
+            raise PermissionError
+        patch.setattr(Path, "read_text", denied)
+        settings = load_config(config_path)
+    assert settings.load_failed and not settings.save()
+    assert config_path.read_bytes() == original
+    assert load_config(config_path).save()
+
+
+def test_apply_error_discards_partial_values(config_path: Path, monkeypatch) -> None:
+    write_config(config_path, {"scope": "po"})
+    def broken(settings, data):
+        settings.scope = "po"
+        raise ValueError
+    monkeypatch.setattr(AppSettings, "_apply", broken)
+    settings = load_config(config_path)
+    assert settings.load_failed and settings.scope == "all" and not settings.save()
+
+
+@pytest.mark.parametrize("key", ["userhash", "output_dir"])
+@pytest.mark.parametrize("value", [True, False, 0, 42, [1], {"id": 2}, "invalid\x00value"])
+def test_invalid_login_or_path_keeps_the_original_configuration(config_path: Path, key, value) -> None:
+    write_config(config_path, {key: value, "theme": "dark"})
+    original = config_path.read_bytes()
+    settings = load_config(config_path)
+    assert getattr(settings, key) is None
+    assert settings.theme_name == "dark"
+    assert settings.load_failed and not settings.save()
+    assert config_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("blank", [None, "", " \t"])
+def test_unset_login_and_output_directory_are_valid(config_path: Path, blank) -> None:
+    write_config(config_path, {"userhash": blank, "output_dir": blank})
+    settings = load_config(config_path)
+    assert settings.userhash is None and settings.output_dir is None
+    assert settings.save()
+
+
+def test_mixed_watch_records_survive_other_preference_changes(config_path: Path) -> None:
+    items = [None, {"thread_id": "12", "site": "bog"}, 7, "unknown", [3], {"x": True}]
+    write_config(config_path, {"watch_targets": items})
+    settings = load_config(config_path)
+    assert settings.watch_targets == items
+    assert replace(settings, scope="po").save()
+    assert load_config(config_path).watch_targets == items
+    assert "load_failed" not in json.loads(config_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("1e999", 300), ("nan", 300), (float("inf"), 300), (10**500, 300),
+    (12, 15), ("15.5", 15.5), (1e300, 31_536_000), (True, 300), (None, 300),
+])
+def test_watch_interval_is_safe_for_timer(config_path: Path, value, expected) -> None:
+    write_config(config_path, {"watch_interval": value})
+    assert load_config(config_path).watch_interval == expected
+
+
+@pytest.mark.parametrize("key", ["timeout", "throttle", "notify_interval"])
+def test_invalid_infinite_durations_revert_to_default(config_path: Path, key: str) -> None:
+    write_config(config_path, {key: "1e999"})
+    assert getattr(load_config(config_path), key) == getattr(fresh_config(config_path), key)
+
+
+# 导出范围
 
 def test_export_range_defaults_are_unlimited(config_path: Path) -> None:
     """默认使用安全页数上限，不限制串号。"""
@@ -882,7 +950,7 @@ def test_config_still_loads_when_tkinter_is_missing(tmp_path: Path) -> None:
     }
     expected = {key: value for key, value in config.items() if key != "schema"}
     expected["theme_name"] = expected.pop("theme")
-    assert set(expected) == set(AppSettings.__dataclass_fields__) - {"_path"}
+    assert set(expected) == set(AppSettings.__dataclass_fields__) - {"_path", "load_failed"}
     config_dir = tmp_path / "xdao-export"
     config_dir.mkdir()
     (config_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -904,7 +972,7 @@ from xdao.settings import AppSettings
 
 loaded = AppSettings.load()
 print(json.dumps({
-    "values": {f.name: getattr(loaded, f.name) for f in fields(loaded) if f.name != "_path"},
+    "values": {f.name: getattr(loaded, f.name) for f in fields(loaded) if f.name not in ("_path", "load_failed")},
     "theme_imported": "xdao.theme" in sys.modules,
     "tkinter_attempted": attempted,
 }))
