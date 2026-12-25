@@ -536,7 +536,7 @@ def test_cleanup_backups_requires_exact_install_name_and_timestamp(artifacts_dir
         _old_backup(live, "20000230-090000"),
         _old_backup(live, "20000101-255959"),
         _old_backup(live, "200011-090000"),
-        _old_backup(live, "２００００１０１-090000"),
+        _old_backup(live, "20000101-０９００００"),
     ]
 
     assert updater.cleanup_backups(live) == []
