@@ -350,11 +350,7 @@ _FIND_APPLY_JS = r"""
     try { return new URL(raw, location.href).href; } catch (err) { return raw; }
   };
   if (jump) state.jump = absolute(jump);
-  // 站点自己的倒计时页（真机上是「饼干切换成功!」+「页面自动跳转 等待时间：1」）：
-  // userhash 是在**它跳完之后**那一跳的响应里由主站种下的。这一页上既没有 a#href
-  // 也没有 meta refresh，认不出来就等于「没什么可等的」——调用方会直接去读饼干罐、
-  // 再去导出页，把还在倒数的标签页拽走，那一跳就永远不发生了（复现截图：
-  // 标签页停在倒计时页，程序却报「还没登录」）。
+  // 倒计时结束后主站才会更新登录信息。等待期间不要离开当前页面。
   const bodyText = (document.body ? document.body.innerText : '') || '';
   state.countdown = /等待时间|自动\s*跳转|跳转提示/.test(bodyText);
   // 列表行的「应用」链接：同一个 id 会有 switchTo 与 export 两个链接，
@@ -1402,8 +1398,8 @@ WATCH_BANNER_ID = "__xdaoWatchBanner"
 def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
     """生成站内登录横幅，在窗口底部提示用户登录及返回方式。
 
-    重复执行时更新已有横幅，避免保留上次登录的窗口号和端口。仅关闭按钮接收点击，
-    避免遮挡站点操作。登录完成后移除横幅，显示或移除失败均不应中断登录。
+    同一页面轮询期间保留隐藏状态，窗口号或端口变化时重新显示。
+    仅关闭按钮接收点击。登录完成后移除横幅。
     """
     text = "X 岛串导出 · 请在此窗口登录。登录后会自动返回导出工具。"
     stamp = str(stamp or "").strip()
@@ -1423,7 +1419,10 @@ def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
         "    const existing = document.getElementById(id);\n"
         "    if (existing) {\n"
         "      const label = existing.querySelector('span');\n"
-        "      if (label && label.textContent !== text) label.textContent = text;\n"
+        "      if (label && label.textContent !== text) {\n"
+        "        label.textContent = text;\n"
+        "        existing.hidden = false;\n"
+        "      }\n"
         "      return 'present';\n"
         "    }\n"
         "    const bar = document.createElement('div');\n"
@@ -1435,11 +1434,13 @@ def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
         "    label.textContent = text;\n"
         "    const close = document.createElement('button');\n"
         "    close.textContent = '×';\n"
-        "    close.title = '收起这条横条（程序还在读这扇窗）';\n"
+        "    close.type = 'button';\n"
+        "    close.title = '隐藏提示，不影响登录';\n"
+        "    close.setAttribute('aria-label', '隐藏登录提示');\n"
         "    close.setAttribute('style', 'pointer-events:auto;position:absolute;right:4px;"
         "top:50%;transform:translateY(-50%);background:transparent;border:0;color:#ffffff;"
         "font:15px/1 sans-serif;cursor:pointer;padding:2px 6px;');\n"
-        "    close.onclick = function () { try { bar.remove(); } catch (e) { } };\n"
+        "    close.onclick = function () { bar.hidden = true; };\n"
         "    bar.appendChild(label);\n"
         "    bar.appendChild(close);\n"
         "    document.documentElement.appendChild(bar);\n"

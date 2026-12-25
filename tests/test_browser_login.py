@@ -2154,14 +2154,17 @@ def test_watch_banner_script_carries_the_identity_line() -> None:
     script = bl.build_watch_banner_script()
     assert bl.WATCH_BANNER_ID in script
     assert 'const text = "X 岛串导出 · 请在此窗口登录。登录后会自动返回导出工具。"' in script
-    assert "窗口号" not in script, "没传号不许凭空造一个"
+    assert "窗口号" not in script, "没有窗口号时应省略标签"
     assert "nmbxd1" in script, "站外的页面不该出现横幅"
     assert "getElementById" in script, "重复注入时应识别已有横幅"
     assert "label.textContent = text" in script, "已有横幅应更新为最新状态文案。"
     # 横幅固定在窗口底部，仅关闭按钮接收点击。
-    assert "bottom:0" in script and "top:0;" not in script, "别再把页面顶上的操作区压住"
-    assert "close" in script and "bar.remove()" in script, "横幅应提供关闭操作。"
-    assert "pointer-events:auto" in script, "横条本体不吃点击，只有那个「×」吃"
+    assert "bottom:0" in script and "top:0;" not in script, "横幅应避开页面顶部操作区"
+    assert "pointer-events:auto" in script, "关闭按钮应能接收点击"
+    assert "'aria-label', '隐藏登录提示'" in script
+    assert "bar.hidden = true" in script, "同一页重复检查时应保留隐藏状态"
+    assert script.index("label.textContent !== text") < script.index("existing.hidden = false")
+    assert "bar.remove()" not in script, "直接移除会导致轮询时重新创建横幅"
 
 
 def test_watch_banner_script_carries_the_window_stamp() -> None:
