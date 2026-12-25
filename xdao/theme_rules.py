@@ -17,10 +17,9 @@ FONT_SCALE_MAX = 2.0
 
 
 def normalize_font_scale(value: object, fallback: float = 1.0) -> float:
-    """把读来的比例收进 ``[FONT_SCALE_MIN, FONT_SCALE_MAX]``。
+    """将字号比例限制在 ``[FONT_SCALE_MIN, FONT_SCALE_MAX]``。
 
-    认不出来（``None``／空串／非数字／``NaN``）时给 ``fallback`` —— 配置是纯
-    文本、用户会手改，坏值只该回落，不该让程序起不来。
+    解析失败或值为 NaN 时返回 fallback。
     """
     try:
         number = float(value)  # type: ignore[arg-type]

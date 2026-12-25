@@ -51,7 +51,7 @@ class BrowserDialogView(tk.Toplevel):
         self._queue: queue.Queue = queue.Queue()
         self._stop = gui.threading.Event()
         self._thread: gui.threading.Thread | None = None
-        self._browser = None  # backend.LoginBrowser，启动后才有
+        self._browser = None
         self._session = None
         self._browser_note = ""
         self._hint = ""

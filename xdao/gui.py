@@ -1275,12 +1275,12 @@ class App(
         # 抓取和导出共用当前批次的取消信号。
         self._export_stop: threading.Event | None = None
         self._last_failed: list[str] = []
-        # 低频筛选与范围默认收起；换肤/字号重建时保留用户当前选择。
+        # 配置了指定饼干、页数上限或截止串号时展开筛选区。更换主题或字号时保留当前状态。
         self._advanced_options_open = bool(
             self.settings.include_hashes or self.settings.max_pages or self.settings.until_thread_id
         )
         self._error_cursor = "1.0"
-        # 本次导出真正用的目录（prepare_export_dir 的结果），收尾提示要用
+        # 保留本次实际使用的导出目录，供完成提示显示。
         self._output_dir = ""
         # 手动选择的目录不可写时直接报错，只有默认目录允许自动替换。
         self._dir_pinned = False

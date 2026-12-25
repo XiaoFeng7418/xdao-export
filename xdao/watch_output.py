@@ -61,7 +61,7 @@ def file_stamp(path: Path) -> list[int] | None:
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(info.st_mode):
-        return []  # 目录或符号链接也占用这个名字，但永远不认作自己的成品。
+        return []  # 目录和符号链接等非普通文件占用名称，不能作为已导出的文件复用。
     return [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino]
 
 

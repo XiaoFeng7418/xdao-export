@@ -92,7 +92,6 @@ class ExportForm:
         bind_form_text(self.urls_text, self._start_from_input)
         self._add_context_menu(self.urls_text)
 
-        # 筛选条件默认折叠，优先显示常用选项。
         fields = ttk.Frame(input_card.body, style="Card.TFrame")
         fields.pack(fill="x", pady=(theme.gap(2.5), 0))
         fields.columnconfigure(1, weight=1)

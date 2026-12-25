@@ -1,6 +1,4 @@
-"""EPUB 3 导出器：只用标准库手写 epub 结构。
-
-为了让生成的 .epub 能被主流阅读器打开，这里严格按 EPUB 3 的约定组织：
+"""使用标准库生成 EPUB 3 电子书。
 
     mimetype                     必须第一个写入，且不压缩
     META-INF/container.xml       指向 OEBPS/content.opf
@@ -8,9 +6,8 @@
     OEBPS/nav.xhtml              EPUB 3 目录
     OEBPS/toc.ncx                EPUB 2 兼容目录
     OEBPS/text/post-0001.xhtml   每楼一个文件
-    图片以 data URI 写入楼层 XHTML，不再另存 images/ 或登记冗余 manifest 项。
 
-文本处理、文件名推导、图片解析都复用 ``._shared``，避免各导出器各写一套。
+内嵌模式将图片以 data URI 写入楼层 XHTML，无需单独打包图片文件。也可保留原链接或忽略图片。
 """
 
 from __future__ import annotations
@@ -37,14 +34,14 @@ from ._shared import (
 from .base import Exporter, staged_output
 
 
-# 没有 PO 饼干时给一个固定的作者名兜底。
+# PO 饼干缺失时使用的作者名。
 DEFAULT_CREATOR = "X岛"
 EPUB_MIMETYPE = "application/epub+zip"
 LANGUAGE = "zh-CN"
 TEXT_DIR = "OEBPS/text"
 IMAGE_DIR = "OEBPS/images"
 
-# EPUB 3 的固定外壳。
+# 指定 EPUB 包文档的位置。
 CONTAINER_XML = """<?xml version="1.0" encoding="utf-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
@@ -71,7 +68,7 @@ h1, .post-title { font-size: 1.25em; line-height: 1.4; font-weight: bold; page-b
 
 
 def _font_size(value, fallback=None):
-    """认一下传进来的字号；非数字、0、负数一律回落（回落值默认是 None＝没设）。"""
+    """将字号转换为整数。转换失败或结果非正时返回 fallback。"""
     try:
         size = int(value)
     except (TypeError, ValueError):
@@ -80,10 +77,7 @@ def _font_size(value, fallback=None):
 
 
 def _style_css(font_size) -> str:
-    """按字号生成样式表。
-
-    没设字号时交给阅读器控制，设了就只在 body 规则里增加字号。
-    """
+    """仅在指定字号时设置 body 的 font-size，默认由阅读器控制。"""
     if font_size is None:
         return STYLE_CSS
     return STYLE_CSS.replace(
@@ -102,7 +96,7 @@ def _iso_utc(moment: _datetime.datetime) -> str:
 
 
 def _epub_title(thread: ThreadData) -> str:
-    """书名：优先标题，无标题时退回文件名推导结果。"""
+    """优先使用串标题作为书名，缺少标题时采用推导出的文件名。"""
     title = plain_text(thread.title)
     if title and title not in ("无标题",):
         return title
@@ -110,12 +104,12 @@ def _epub_title(thread: ThreadData) -> str:
 
 
 class EpubBuilder(Exporter):
-    """把串导出成 epub 文件。"""
+    """将单串导出为 EPUB 电子书。"""
 
     key = "epub"
     display = "EPUB（电子书）"
     suffix = ".epub"
-    # 进度提示在 build 里（「正在生成 EPUB 文件…」）。
+    # build 已报告生成进度，保存时无需重复提示。
     save_message = ""
 
     def __init__(
@@ -127,15 +121,13 @@ class EpubBuilder(Exporter):
         **options,
     ) -> None:
         super().__init__(client, progress, filename_template, **options)
-        # 构造函数里的设置作为 build()/save() 未显式传参时的默认值。
+        # build 和 save 未指定图片模式时使用此设置。
         self.image_mode = image_mode if image_mode in ("embed", "url", "drop") else "embed"
         self._reference_targets: dict[int, str] = {}
-        # 正文字号（px）；None ＝ 没设过，此时 style.css 保持旧样子（见 _style_css）。
+        # 正文字号以像素为单位，None 表示沿用阅读器设置。
         self.font_size = _font_size(options.get("font_size"))
-        # url -> data URI。
+        # 按 URL 缓存 data URI，空串表示下载失败。
         self._uri_cache: dict[str, str] = {}
-
-    # ---------- 基础工具 ----------
 
     def build(
         self,
@@ -179,7 +171,7 @@ class EpubBuilder(Exporter):
         include_hashes: list[str] | None = None,
     ) -> Path:
         """在 output_dir 下按文件名模板（或推导结果）保存。"""
-        # 先确认目录可写，避免抓了几分钟才在最后一步失败。
+        # 下载图片和打包前先检查输出目录是否可写。
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self._save_path(thread, output_dir)
@@ -193,10 +185,8 @@ class EpubBuilder(Exporter):
             include_hashes=include_hashes,
         )
 
-    # ---------- 图片 ----------
-
     def _report_missing_images(self) -> None:
-        """把没下到的图片汇总成一句（单张失败不再刷屏）。"""
+        """报告缺图总数，仅列出前三个地址。"""
         count = len(self.missing_images)
         if not count:
             return
@@ -222,8 +212,6 @@ class EpubBuilder(Exporter):
             return self._uri_cache[url]
         return url
 
-    # ---------- 正文 ----------
-
     @staticmethod
     def _anchor(thread: ThreadData, post: Post, index: int) -> str:
         return f"p{post.id}" if thread.site != "xdao" else f"post-{index:04d}"
@@ -241,7 +229,7 @@ class EpubBuilder(Exporter):
     def _render_post_xhtml(
         self, index: int, post: Post, thread: ThreadData, image_mode: str
     ) -> str:
-        """一楼一页的 XHTML 5。"""
+        """为每个楼层生成独立的 XHTML 5 文档。"""
         is_po = thread.is_po_post(post)
         meta: list[str] = []
         if is_po:
@@ -283,11 +271,9 @@ class EpubBuilder(Exporter):
             "</html>\n"
         )
 
-    # ---------- 目录与包文档 ----------
-
     @staticmethod
     def _entries(posts: list[Post], thread: ThreadData) -> list[tuple[str, str]]:
-        """目录项：(标题, xhtml 文件名)。"""
+        """按楼层顺序返回各目录项的标题和 XHTML 文件名。"""
         items: list[tuple[str, str]] = []
         for index, post in enumerate(posts, start=1):
             label = f"{index}. "
@@ -391,11 +377,9 @@ class EpubBuilder(Exporter):
             "</package>\n"
         )
 
-    # ---------- 写盘 ----------
-
     @staticmethod
     def _write(archive: zipfile.ZipFile, name: str, text: str, moment) -> None:
-        """写一个文本条目（UTF-8、带固定时间戳，保证体积稳定）。"""
+        """以 UTF-8 写入文本条目，同一电子书的各条目共用生成时间。"""
         info = zipfile.ZipInfo(name, date_time=moment.timetuple()[:6])
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o600 << 16

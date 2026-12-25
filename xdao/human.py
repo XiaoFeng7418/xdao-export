@@ -1,14 +1,10 @@
-"""人话版的时长格式（界面进度、命令行剩余时间都用它）。
-
-单独拎出来是因为两处都要用，而 ``xdao/gui.py`` 里面有 Tk 的导入，命令行那边
-不能顺着它把 tkinter 拖进来。
-"""
+"""图形界面和命令行共用的时长格式化工具，无需导入 Tk。"""
 
 from __future__ import annotations
 
 
 def duration(seconds: float) -> str:
-    """把秒数写成「3 分 20 秒」这样的说法；不足一秒按一秒算，负数按 0 算。"""
+    """用 round 将时长取整到秒，负值按零处理。满一小时后省略秒数。"""
     try:
         total = int(round(float(seconds)))
     except (TypeError, ValueError):
