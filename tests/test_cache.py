@@ -448,6 +448,55 @@ def test_growth_after_limited_export_requires_a_new_tail_id(artifacts_dir, old_i
     assert not recovered.truncated and recovered.new_posts == 1 and recovered.posts[-1].id == 107
 
 
+@pytest.mark.parametrize("remaining,limit,refresh", [([], 0, False), ([101], 1, False), ([], 0, True)])
+def test_missing_first_page_replies_preserve_cached_snapshot(artifacts_dir, remaining, limit, refresh):
+    api = build_three_page_api()
+    original = make_fetcher(api, artifacts_dir).fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    files = [cache.path, cache.page_path(1), cache.page_path(3)]
+    snapshot = [p.read_bytes() for p in files]
+    replies = api.pages[1]["Replies"]
+    api.pages[1]["Replies"] = [make_reply(i) for i in remaining]
+    api.requests.clear()
+
+    with pytest.raises(XdaoError, match="第 1 页"):
+        make_fetcher(api, artifacts_dir).fetch(7001, max_pages=limit, refresh_pages=refresh)
+    assert api.requests == [(7001, 1)]
+    assert [p.read_bytes() for p in files] == snapshot
+
+    api.pages[1]["Replies"] = replies
+    api.requests.clear()
+    restored = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert not restored.truncated and [p.id for p in restored.posts] == [p.id for p in original.posts]
+    assert api.requests == [(7001, 1)]
+
+
+def test_cache_hit_remembers_newly_visible_first_page_replies(artifacts_dir):
+    api = build_three_page_api()
+    replies = api.pages[1]["Replies"]
+    api.pages[1]["Replies"] = []
+    hidden = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert not hidden.truncated and len(hidden.posts) == 5
+
+    api.requests.clear()
+    api.pages[1]["Replies"] = replies
+    visible = make_fetcher(api, artifacts_dir).fetch(7001)
+    assert len(visible.posts) == 7 and api.requests == [(7001, 1)]
+
+    api.pages[1]["Replies"] = []
+    with pytest.raises(XdaoError, match="第 1 页"):
+        make_fetcher(api, artifacts_dir).fetch(7001)
+
+
+def test_fewer_replies_allow_the_first_page_to_lose_visible_posts(artifacts_dir):
+    api = build_three_page_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    fetcher.fetch(7001)
+    api.pages[1].update(ReplyCount=1, PageCount=1, Replies=[make_reply(101)])
+    result = fetcher.fetch(7001)
+    assert not result.truncated and [p.id for p in result.posts] == [7001, 101]
+
+
 def test_main_post_edit_is_not_reported_again_from_old_middle_pages(artifacts_dir):
     api = build_three_page_api()
     fetcher = make_fetcher(api, artifacts_dir)
@@ -1005,6 +1054,43 @@ def test_conflicting_last_page_count_cannot_finish_a_long_thread(artifacts_dir, 
     assert len({post.id for post in recovered.posts}) == 5333
     if use_cache:
         assert sorted(p for _, p in api.requests) == [1, *range(101, 282)]
+
+
+@pytest.mark.parametrize("source", [99, 100])
+def test_conflicting_count_survives_a_subsequent_matching_short_response(artifacts_dir, source):
+    api = FakeApi(long_thread_pages(104))
+    for number, payload in api.pages.items():
+        if number != source:
+            payload["PageCount"] = 100
+    first = make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0)
+    assert first.truncated and first.meta.pages == 100
+
+    for payload in api.pages.values():
+        payload["PageCount"] = 100
+    api.requests.clear()
+    second = make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0)
+    assert api.requests == ([(7001, 1), (7001, 100)] if source == 100 else [(7001, 1)])
+    assert second.truncated and not second.failed_pages and not second.suggest_login
+    assert "104" in second.retry_note and "100" in second.retry_note
+
+    limited = make_fetcher(api, artifacts_dir).fetch(7001, max_pages=99)
+    assert limited.truncated and limited.meta.pages == 99
+    assert make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0).truncated
+
+    api.pages = long_thread_pages(104)
+    api.requests.clear()
+    recovered = make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0)
+    assert not recovered.truncated and len(recovered.posts) == 1970
+    assert sorted(page for _, page in api.requests) == [1, 101, 102, 103, 104]
+
+
+def test_deletions_can_resolve_a_previous_page_count_conflict(artifacts_dir):
+    api = FakeApi(long_thread_pages(104))
+    api.pages[1]["PageCount"] = 100
+    assert make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0).truncated
+    api.pages = long_thread_pages(100)
+    result = make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0)
+    assert not result.truncated and len(result.posts) == 1894
 
 
 def test_matching_100_page_count_allows_hidden_replies(artifacts_dir):
