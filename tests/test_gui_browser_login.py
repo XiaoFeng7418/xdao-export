@@ -1974,7 +1974,7 @@ def test_http_leaf_cookie_rescues_a_tab_parked_on_the_login_form(
 def test_http_leaf_cookie_detail_reaches_the_timeout_message(
     root_window, browser_shim, open_dialog, monkeypatch
 ):
-    """首轮跳过验证，下一轮收到站点响应后，超时详情只显示实际响应。"""
+    """首次检查跳过验证后，超时详情只显示后续收到的站点响应。"""
     monkeypatch.setattr(gui, "BROWSER_LOGIN_TIMEOUT", 3.0)
     # 关闭额外等待轮次，避免延长文案测试。
     monkeypatch.setattr(gui, "BROWSER_LOGIN_EXTRA_ROUNDS", 0)
