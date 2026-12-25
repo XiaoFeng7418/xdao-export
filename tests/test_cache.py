@@ -179,6 +179,17 @@ def test_cache_ignores_corrupt_state(artifacts_dir):
     assert cache.pages == 0  # 损坏时静默回退到空缓存
 
 
+def test_cache_ignores_an_overflowing_declared_page_count(artifacts_dir):
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    cache.pages = 3
+    cache.save()
+    record = json.loads(cache.path.read_text(encoding="utf-8"))
+    record["declared_pages"] = float("inf")
+    cache.path.write_text(json.dumps(record), encoding="utf-8")
+    loaded = ThreadCache.load(artifacts_dir, 7001)
+    assert loaded.pages == 3 and loaded.declared_pages == 0
+
+
 def test_cache_ignores_old_version(artifacts_dir):
     path = artifacts_dir / "threads" / "7001.json"
     path.parent.mkdir(parents=True)
@@ -920,6 +931,43 @@ def test_page_count_dropping_to_100_without_deletions_protects_the_snapshot(arti
     recovered = fetcher.fetch(7001)
     assert not recovered.truncated and len(recovered.posts) == 1970
     assert [page for _, page in api.requests] == ([1, 101, 102, 103, 104] if first_limit else [1])
+
+
+def test_raising_page_limit_preserves_the_known_length_for_unlimited_export(artifacts_dir):
+    api = FakeApi(long_thread_pages(104))
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    first = fetcher.fetch(7001, max_pages=99)
+    assert first.truncated and first.meta.pages == 99
+
+    for payload in api.pages.values():
+        payload["PageCount"] = 100
+    limited = fetcher.fetch(7001, max_pages=100)
+    assert limited.truncated and limited.meta.pages == 100 and not limited.failed_pages
+
+    api.requests.clear()
+    with pytest.raises(XdaoError, match="104"):
+        make_fetcher(api, artifacts_dir).fetch(7001, max_pages=0)
+    assert api.requests == [(7001, 1)]
+
+
+def test_fewer_replies_allow_a_long_thread_to_shrink_to_100_pages(artifacts_dir):
+    api = FakeApi(long_thread_pages(104))
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    fetcher.fetch(7001, max_pages=99)
+    api.pages = long_thread_pages(100)
+    result = fetcher.fetch(7001, max_pages=0)
+    assert result.meta.pages == 100 and not result.truncated
+    assert len(result.posts) == result.meta.reply_count + 1 == 1894
+
+
+def test_conflicting_page_counts_above_100_without_cache(artifacts_dir):
+    pages = long_thread_pages(104)
+    pages[1]["PageCount"] = 101
+    api = FakeApi(pages)
+    result = make_fetcher(api, artifacts_dir, page_workers=1, use_cache=False).fetch(7001, max_pages=0)
+    assert result.truncated and result.meta.pages == 101 and not result.failed_pages
+    assert all(text in result.retry_note for text in ("101", "104", "不一致"))
+    assert max(page for _, page in api.requests) == 101
 
 
 @pytest.mark.parametrize("workers,use_cache", [(1, False), (4, True)])

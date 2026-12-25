@@ -246,7 +246,11 @@ def check_once(
             if not isinstance(tail, list) or not all(type(pid) is int and pid > 0 for pid in tail):
                 tail = []
             fetch_options["previous_export"] = PreviousExport(pages, replies, frozenset(tail))
-        if use_cache and refresh:
+        upgrade_tail = (
+            target.resolved_site == "xdao" and target.scope == "all" and not target.include_hashes
+            and "tail" not in previous and isinstance(previous.get("floors"), dict)
+        )
+        if use_cache and (refresh or upgrade_tail):
             fetch_options["refresh_pages"] = True
         if target.site != "auto":
             fetch_options["site"] = target.site
@@ -292,6 +296,15 @@ def check_once(
         if type(exports) is int and exports >= 0:
             target.exports = exports
         receipt = watch_output.snapshot(thread, scope_posts, target.format_key, font_size, pdf_options, stop_event)
+        pages = getattr(fetched.meta, "pages", 0)
+        receipt.update(pages=pages, replies=getattr(fetched.meta, "reply_count", None))
+        if thread.site == "xdao" and pages and target.scope == "all" and not target.include_hashes:
+            receipt["tail"] = [p.id for p in scope_posts if p.page == pages and p.id != thread.thread_id]
+            # 旧记录没有末页编号，首次刷新时用所选范围内的全部楼号核对。
+            if (upgrade_tail and type(replies) is int and replies > 0
+                    and receipt["replies"] is not None and receipt["replies"] >= replies
+                    and receipt["floors"].keys() < previous["floors"].keys()):
+                raise XdaoError("回复数未减少，但只读到上次导出的部分楼层。已保留原文件，请稍后重试。")
         refresh_next = not use_cache or bool(getattr(fetched, "cache_warning", ""))
         if refresh_next:
             receipt["refresh_pages"] = True
@@ -313,7 +326,9 @@ def check_once(
                 repair = not watch_output.folder_intact(expected, previous, stop_event)
         if not updated and owned and not repair:
             # 重建分页不算导出，保留原文件的时间和导出次数。
-            if refresh != refresh_next:
+            if refresh != refresh_next or upgrade_tail:
+                if upgrade_tail:
+                    previous.update(receipt)
                 previous["refresh_pages"] = refresh_next
                 _write_export_state(cache_dir, target, state)
             target.last_export_path = str(expected)
@@ -364,12 +379,7 @@ def check_once(
                 result.image_note = f"，缺图 {len(exporter.missing_images)} 张，下次检查时重试"
         if target.format_key == "pdf" and path.suffix.lower() != ".pdf":
             raise XdaoError(f"PDF 渲染失败，已改存 {path.name}。下次检查将重试 PDF。")
-        pages = getattr(fetched.meta, "pages", 0)
-        receipt.update(slot=slot, file=written,
-                       pages=pages, replies=getattr(fetched.meta, "reply_count", None))
-        if (thread.site == "xdao" and pages > 1 and not getattr(fetched, "truncated", False)
-                and target.scope == "all" and not target.include_hashes):
-            receipt["tail"] = [p.id for p in scope_posts if p.page == pages]
+        receipt.update(slot=slot, file=written)
         result.exported = path
         result.changed = True
         result.first_run = not previous and not state.get("posts")

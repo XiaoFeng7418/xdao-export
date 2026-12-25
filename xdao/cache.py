@@ -90,7 +90,7 @@ class ThreadMeta:
 
 @dataclass(frozen=True)
 class PreviousExport:
-    """监控上次成功导出的范围。仅在未筛选的完整串中记录末页回复编号。"""
+    """监控上次成功导出的范围。未按作者筛选时记录所选范围最后一页的回复编号。"""
 
     pages: int
     replies: int
@@ -139,6 +139,8 @@ class ThreadCache:
     # 单独记录权限错误，便于提示用户更换缓存目录。
     fetch_error: str = ""
     site: str = "xdao"
+    # 主动限页只缩短本次抓取范围，保留首页已确认的总页数供下次比对。
+    declared_pages: int = 0
 
     @property
     def cache_key(self) -> str:
@@ -213,12 +215,13 @@ class ThreadCache:
             cache.reply_count = int(data.get("reply_count") or 0)
             cache.pages = int(data.get("pages") or 0)
             cache.last_page_count = int(data.get("last_page_count") or 0)
-        except (TypeError, ValueError):
+            cache.declared_pages = int(data.get("declared_pages") or 0)
+        except (TypeError, ValueError, OverflowError):
             pass
         cache.last_page_hash = str(data.get("last_page_hash") or "")
         try:
             cache.last_fetch_at = float(data.get("last_fetch_at") or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             cache.last_fetch_at = 0.0
         raw_fp = data.get("fingerprints")
         if isinstance(raw_fp, dict):
@@ -233,6 +236,7 @@ class ThreadCache:
                 "thread_id": self.thread_id,
                 "reply_count": self.reply_count,
                 "pages": self.pages,
+                "declared_pages": self.declared_pages,
                 "last_page_hash": self.last_page_hash,
                 "last_page_count": self.last_page_count,
                 "last_fetch_at": self.last_fetch_at,
@@ -492,13 +496,15 @@ class CachedThreadFetcher:
     def _incomplete_tail(self, number: int, payload: dict, first: dict) -> bool:
         """分页缓存关闭、被清理或共用时，仍可核对上次完整导出的末页。"""
         previous = self._previous_export
-        if not previous or not previous.tail or number != previous.pages or number != self._adapter.page_count(first):
+        if not previous or not previous.tail or number != previous.pages:
             return False
         replies = self._adapter.reply_count(first)
         if replies < previous.replies:
             return False
         ids = self._tail_ids(number, payload)
-        return ids < previous.tail or (ids == previous.tail and replies > previous.replies)
+        # 限页时新回复可能出现在范围之外，只有真正的末页才应同步增长。
+        last = number == self._adapter.page_count(first)
+        return ids < previous.tail or (last and ids == previous.tail and replies > previous.replies)
 
     def _record_replies(self, number: int, payload: dict) -> int | None:
         """X 岛可能乱序返回旧回复或只返回其中一部分。有新 ID 就允许局部重叠。"""
@@ -543,6 +549,8 @@ class CachedThreadFetcher:
                 break
             if number > 1:
                 # 限页或补抓失败时，串的计数可能先于页面更新，须核对页面原始计数。
+                if self._incomplete_tail(number, payload, first):
+                    break
                 old_pages = self._adapter.page_count(payload)
                 if number == pages:
                     # 部分旧缓存的指纹已更新，正文仍是旧内容。
@@ -551,8 +559,6 @@ class CachedThreadFetcher:
                         and cache.last_page_hash != ThreadCache.hash_payload(payload)
                     ):
                         cache.pages = number - 1
-                        break
-                    if self._incomplete_tail(number, payload, first):
                         break
                     old_replies = self._adapter.reply_count(payload)
                     if old_pages != pages or old_replies != replies:
@@ -620,12 +626,16 @@ class CachedThreadFetcher:
 
         reply_count = parse_reply_count(first)
         page_count = self._adapter.page_count(first)
-        if self._adapter.name == "xdao" and page_count == _XDAO_PAGE_BOUNDARY:
+        if self._adapter.name == "xdao":
             # 只比较回复数未减少的记录，避免删帖导致的正常缩页触发保护。
             known_pages = 0
             if cache.pages and reply_count >= cache.reply_count > 0:
-                previous = cache.load_page(1) or {}
-                known_pages = max(cache.pages, self._adapter.page_count(previous))
+                known_pages = max(cache.pages, cache.declared_pages)
+                if not cache.declared_pages:
+                    # 旧索引只记录了缓存页数。仅从同一串的首页补读总页数。
+                    previous = cache.load_page(1) or {}
+                    if str(previous.get("id")) == str(thread_id):
+                        known_pages = max(known_pages, self._adapter.page_count(previous))
             if previous_export and reply_count >= previous_export.replies > 0:
                 known_pages = max(known_pages, previous_export.pages)
             if known_pages > page_count:
@@ -635,6 +645,8 @@ class CachedThreadFetcher:
                         "请稍后重试。"
                     )
                 page_count = known_pages
+        if self._incomplete_tail(1, first, first):
+            raise XdaoError("第 1 页只返回了旧回复，已保留上次导出。请稍后重试。")
         self._record_replies(1, first)
         # 以本次抓取前的缓存区分新增和编辑的楼层。
         previous_ids = cache.known_post_ids()
@@ -1066,6 +1078,7 @@ class CachedThreadFetcher:
             if previous_reply_count is not None:
                 cache.store_page(1, payloads[1])
             cache.reply_count = reply_count
+            cache.declared_pages = page_count
             if cache.write_error:
                 cache.pages = 0
                 cache.last_page_hash = ""
@@ -1088,10 +1101,10 @@ class CachedThreadFetcher:
         # 写入失败的提示优先于目录变更说明。
         warning = cache.write_error or self.cache_note
 
-        # 首页偶尔只报 100 页。以第 100 页的总页数交叉核对，不能按可见回复数推算缺页。
+        # 隐藏的回复也可能计入总数。直接核对首页与末页的页数，避免用楼层数推算。
         tail_pages = self._adapter.page_count(payloads[last_page]) if payloads else 0
         conflicting_count = (
-            self._adapter.name == "xdao" and page_count == last_page == _XDAO_PAGE_BOUNDARY
+            self._adapter.name == "xdao" and page_count == last_page
             and tail_pages > page_count
         )
         truncated = bool(missing) or last_page < page_count or conflicting_count
