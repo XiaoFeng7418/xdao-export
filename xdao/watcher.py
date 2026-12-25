@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -143,9 +144,7 @@ class WatchResult:
         return not self.error
 
 
-def target_key(target: WatchTarget) -> str:
-    """同一串按站点、页数上限、筛选条件、格式和图片模式分别记录导出结果。"""
-    hashes = "-".join(sorted(target.include_hashes)) or "-"
+def _target_prefix(target: WatchTarget) -> str:
     thread_key = str(target.thread_id)
     if target.resolved_site != "xdao":
         thread_key = f"{target.resolved_site}_{thread_key}"
@@ -153,26 +152,89 @@ def target_key(target: WatchTarget) -> str:
     limit = _target_max_pages(target.max_pages)
     if limit:
         thread_key = f"{thread_key}_p{limit}"
-    return f"{thread_key}-{target.scope}-{target.format_key}-{target.image_mode}-{hashes}"
+    return f"{thread_key}-{target.scope}-{target.format_key}-{target.image_mode}"
+
+
+def _authors(hashes: list[str]) -> list[str]:
+    """与 ThreadData.filter_posts 一致，忽略顺序和重复项，区分大小写。"""
+    return sorted({h.strip() for h in hashes if h and h.strip()})
+
+
+def target_key(target: WatchTarget) -> str:
+    """未筛选作者时沿用原文件名。作者列表用定长摘要，避免分隔符和文件名大小写冲突。"""
+    prefix = _target_prefix(target)
+    authors = _authors(target.include_hashes)
+    if not authors:
+        return f"{prefix}--"
+    rule = json.dumps([prefix, authors], separators=(",", ":")).encode("ascii")
+    return "v2_" + hashlib.sha256(rule).hexdigest()
 
 
 def _export_state_path(cache_dir: Path, target: WatchTarget) -> Path:
     return Path(cache_dir) / "watch" / f"{target_key(target)}.json"
 
 
-def load_export_state(cache_dir: Path, target: WatchTarget) -> dict:
-    """读取这个监控条目上次导出时的状态。"""
+def _matches_target(data: object, target: WatchTarget) -> bool:
+    """旧文件名可能对应多个筛选条件。核对写入时的规则后才能沿用计数和成品。"""
+    if not isinstance(data, dict):
+        return False
+    limit = data.get("max_pages", 0)
+    if (
+        type(data.get("thread_id")) is not int or data["thread_id"] != target.thread_id
+        or type(limit) is not int or limit != _target_max_pages(target.max_pages)
+        or data.get("scope") != target.scope or data.get("format_key") != target.format_key
+    ):
+        return False
+    filters = [data[key] for key in ("hashes", "include_hashes") if key in data]
+    authors = _authors(target.include_hashes)
+    if not filters or any(
+        not isinstance(values, list) or not all(isinstance(h, str) for h in values) or _authors(values) != authors
+        for values in filters
+    ):
+        return False
+    # 早期 X 岛记录把图片模式写在文件名里，只能继承计数。
+    if "url_or_id" not in data:
+        return (
+            "include_hashes" in data and "receipt" not in data and "image_mode" not in data
+            and "site" not in data and target.resolved_site == "xdao"
+        )
+    ref = resolve_thread_ref(data.get("url_or_id"), site=data.get("site", "auto"))
+    mode = data.get("image_mode")
+    return (
+        ref is not None and ref.thread_id == target.thread_id and ref.site == target.resolved_site
+        and ("folder" if mode == "dir" else mode) == target.image_mode
+    )
+
+
+def _read_export_state(cache_dir: Path, target: WatchTarget) -> tuple[dict, bool]:
+    """返回匹配的记录，并标明是否需在检查成功后迁移旧文件名。"""
     path = _export_state_path(cache_dir, target)
     if target._unsaved and target._unsaved[0] == path:
-        return target._unsaved[1]
+        saved = target._unsaved[1]
+        return (saved if _matches_target(saved, target) else {}), False
+    legacy = False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        # 旧版限页记录可能仍占用全串规则的文件名，不能据此覆盖旧成品。
-        if not isinstance(data, dict) or data.get("max_pages", 0) != _target_max_pages(target.max_pages):
-            return {}
-        return data
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if not target.include_hashes:
+                return {}, False
+            old_hashes = "-".join(sorted(target.include_hashes)) or "-"
+            name = f"{_target_prefix(target)}-{old_hashes}.json"
+            # 旧版直接拼入作者名，只尝试读取同一目录下的普通文件名。
+            if len(name) > 255 or any(c in '/\\:*?"<>|' or ord(c) < 32 for c in name):
+                return {}, False
+            text = path.with_name(name).read_text(encoding="utf-8")
+            legacy = True
+        data = json.loads(text)
+        return (data, legacy) if _matches_target(data, target) else ({}, False)
     except (OSError, ValueError, RecursionError):
-        return {}
+        return {}, False
+
+
+def load_export_state(cache_dir: Path, target: WatchTarget) -> dict:
+    """读取这个监控条目上次导出时的状态。"""
+    return _read_export_state(cache_dir, target)[0]
 
 
 def save_export_state(
@@ -223,7 +285,7 @@ def check_once(
     result = WatchResult(target=target)
     cache_dir = Path(cache_dir) if cache_dir else default_cache_dir()
     try:
-        state = load_export_state(cache_dir, target)
+        state, legacy_state = _read_export_state(cache_dir, target)
         previous = state.get("receipt")
         if not isinstance(previous, dict):
             previous = {}
@@ -323,10 +385,12 @@ def check_once(
                 repair = not watch_output.folder_intact(expected, previous, stop_event)
         if not updated and owned and not repair:
             # 重建分页不算导出，保留原文件的时间和导出次数。
-            if refresh != refresh_next or upgrade_tail:
-                if upgrade_tail:
-                    previous.update(receipt)
+            if upgrade_tail:
+                previous.update(receipt)
+            refresh_state = refresh != refresh_next or upgrade_tail
+            if refresh_state:
                 previous["refresh_pages"] = refresh_next
+            if refresh_state or legacy_state:
                 _write_export_state(cache_dir, target, state)
             target.last_export_path = str(expected)
             target.last_check = time.time()

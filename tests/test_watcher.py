@@ -1274,6 +1274,155 @@ def test_watch_export_states_are_isolated_by_site(tmp_path: Path) -> None:
     assert (tmp_path / "watch" / "bog_12345678-all-html-embed--.json").is_file()
 
 
+def test_watch_author_keys_follow_the_case_sensitive_filter():
+    from pathlib import PureWindowsPath
+
+    from xdao.watcher import target_key
+
+    def key(*authors):
+        return PureWindowsPath(target_key(WatchTarget("7001", include_hashes=list(authors))))
+
+    assert key("abc", "DEF") == key("DEF", " abc ", "", "abc")
+    assert key() == key(" ", "")
+    assert len({key(), key("-"), key("abc", "def"), key("abc-def"), key("ABC-def")}) == 5
+
+
+@pytest.mark.parametrize("extra", [[f"user{i:03}" for i in range(50)], ["示例" * 50], ["A/B", r"C\D", "E:F"]])
+def test_watch_author_state_uses_a_single_short_filename(artifacts_dir, extra):
+    from xdao.watcher import load_export_state, target_key
+
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt", include_hashes=["userA", *extra])
+    name = target_key(target) + ".json"
+    assert len(name.encode("utf-8")) <= 255 and not set('/\\:*?"<>|').intersection(name)
+    first = check_once(api, target, artifacts_dir, artifacts_dir)
+    assert first.ok and first.first_run and (artifacts_dir / "watch" / name).is_file()
+    restarted = WatchTarget.from_dict(target.to_dict())
+    assert load_export_state(artifacts_dir, restarted)["hashes"] == ["userA", *extra]
+    second = check_once(api, restarted, artifacts_dir, artifacts_dir)
+    assert second.ok and not second.changed and restarted.last_export_path == str(first.exported)
+
+
+def test_watch_migrates_matching_legacy_authors_without_rewriting_document(artifacts_dir):
+    from xdao.watcher import load_export_state, target_key
+
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt", include_hashes=["userB", "userA"], max_pages=2)
+    first = check_once(api, target, artifacts_dir, artifacts_dir)
+    assert first.ok and first.first_run
+    saved = first.exported.read_bytes(), first.exported.stat().st_mtime_ns
+    current = artifacts_dir / "watch" / f"{target_key(target)}.json"
+    legacy = current.with_name("7001_p2-all-txt-embed-userA-userB.json")
+    record = json.loads(current.read_text(encoding="utf-8"))
+    record["include_hashes"] = record.pop("hashes")
+    current.unlink()
+    legacy.write_text(json.dumps(record), encoding="utf-8")
+
+    again = WatchTarget(
+        "https://www.nmbxd1.com/t/7001", format_key="txt", include_hashes=["userA", "userB"], max_pages=2,
+    )
+    result = check_once(api, again, artifacts_dir, artifacts_dir)
+    assert result.ok and not result.changed and again.exports == 1
+    assert again.last_export_path == str(first.exported)
+    assert (first.exported.read_bytes(), first.exported.stat().st_mtime_ns) == saved
+    assert current != legacy and current.is_file() and legacy.is_file()
+    legacy.unlink()
+    assert load_export_state(artifacts_dir, again)["receipt"] == record["receipt"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"hashes": ["userA-userB"]}, {"hashes": ["UserA", "userB"]}, {"hashes": None},
+    {"include_hashes": ["userA-userB"]},
+    {"site": "bog"}, {"thread_id": 7002}, {"url_or_id": "7002"}, {"scope": "po"},
+    {"format_key": "html"}, {"image_mode": "drop"}, {"max_pages": False},
+])
+def test_watch_legacy_authors_cannot_claim_another_document(artifacts_dir, bad):
+    from xdao.watcher import target_key
+
+    api = build_three_page_api()
+    target = WatchTarget("7001", format_key="txt", include_hashes=["userA", "userB"])
+    first = check_once(api, target, artifacts_dir, artifacts_dir)
+    assert first.ok and first.first_run
+    original = first.exported.read_bytes()
+    current = artifacts_dir / "watch" / f"{target_key(target)}.json"
+    legacy = current.with_name("7001-all-txt-embed-userA-userB.json")
+    record = json.loads(current.read_text(encoding="utf-8"))
+    record.update(bad)
+    current.unlink()
+    legacy.write_text(json.dumps(record), encoding="utf-8")
+
+    api.pages[1]["Replies"][0]["content"] = "第一条回复已修改"
+    result = check_once(api, WatchTarget.from_dict(target.to_dict()), artifacts_dir, artifacts_dir, use_cache=False)
+    assert result.ok and result.first_run and result.exported != first.exported
+    assert first.exported.read_bytes() == original
+    assert "第一条回复已修改" in result.exported.read_text(encoding="utf-8")
+    assert json.loads(legacy.read_text(encoding="utf-8")) == record
+
+
+def test_watch_unfiltered_rule_cannot_claim_legacy_dash_author(artifacts_dir):
+    from xdao.watcher import load_export_state
+
+    api = build_three_page_api()
+    api.pages[1]["Replies"][0]["user_hash"] = "-"
+    filtered = WatchTarget("7001", format_key="txt", include_hashes=["-"])
+    first = check_once(api, filtered, artifacts_dir, artifacts_dir)
+    assert first.ok and first.first_run
+    original = first.exported.read_bytes()
+    legacy = artifacts_dir / "watch" / "7001-all-txt-embed--.json"
+    next(legacy.parent.glob("*.json")).replace(legacy)
+    full = WatchTarget("7001", format_key="txt")
+    assert load_export_state(artifacts_dir, full) == {}
+    result = check_once(api, full, artifacts_dir, artifacts_dir)
+    assert result.ok and result.first_run and result.exported != first.exported
+    assert first.exported.read_bytes() == original
+
+
+@pytest.mark.parametrize("mode,authors,suffix", [("embed", ["userA"], "userA"), ("url", [], "-"), ("drop", [], "-")])
+def test_watch_author_preserves_old_counts_without_an_output_receipt(artifacts_dir, mode, authors, suffix):
+    from xdao.watcher import load_export_state
+
+    legacy = artifacts_dir / "watch" / f"7001-all-txt-{mode}-{suffix}.json"
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({
+        "thread_id": 7001, "scope": "all", "format_key": "txt", "include_hashes": authors,
+        "posts": 7, "exports": 3,
+    }), encoding="utf-8")
+    old = artifacts_dir / "测试串标题.txt"
+    old.write_bytes(b"old export")
+    target = WatchTarget("7001", format_key="txt", image_mode=mode, include_hashes=authors)
+    result = check_once(build_three_page_api(), target, artifacts_dir, artifacts_dir)
+    assert result.ok and not result.first_run and target.exports == 4
+    assert result.exported != old and old.read_bytes() == b"old export"
+    assert load_export_state(artifacts_dir, target)["exports"] == 4
+    if authors:
+        assert json.loads(legacy.read_text(encoding="utf-8"))["exports"] == 3
+
+
+def test_watch_author_ignores_invalid_current_record_even_with_matching_legacy_state(artifacts_dir):
+    from xdao.watcher import load_export_state, save_export_state, target_key
+
+    target = WatchTarget("7001", include_hashes=["userA"])
+    save_export_state(artifacts_dir, target, 7, 1)
+    current = artifacts_dir / "watch" / f"{target_key(target)}.json"
+    legacy = current.with_name("7001-all-html-embed-userA.json")
+    legacy.write_bytes(current.read_bytes())
+    record = json.loads(current.read_text(encoding="utf-8"))
+    del record["hashes"]
+    current.write_text(json.dumps(record), encoding="utf-8")
+    assert load_export_state(artifacts_dir, target) == {}
+
+
+def test_watch_author_rechecks_unsaved_state_after_case_change(artifacts_dir):
+    from xdao.watcher import load_export_state, save_export_state
+
+    (artifacts_dir / "watch").write_bytes(b"not a directory")
+    target = WatchTarget("7001", include_hashes=["userA"])
+    save_export_state(artifacts_dir, target, 7, 1)
+    assert load_export_state(artifacts_dir, target)["exports"] == 1
+    target.include_hashes = ["UserA"]
+    assert load_export_state(artifacts_dir, target) == {}
+
+
 def test_check_once_preserves_bog_site_into_fetching_and_exporting(monkeypatch, tmp_path: Path) -> None:
     from types import SimpleNamespace
 
