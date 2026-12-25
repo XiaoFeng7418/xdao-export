@@ -40,10 +40,10 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4256 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
+单元测试 4277 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
 其中 8 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中经典界面相关的 466 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
+其中经典界面相关的 477 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
 在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。下面那张测试表的数字由 `tests/test_docs_facts.py`
 对着真实收集数把关：加删测试文件、用例数量变了，它就会红，照报红的位置改表即可。
 
@@ -111,8 +111,8 @@ xdao-export/
 │  ├─ test_license_docs.py 开源协议 / 版权 / 免责都在，且随包发出（8）
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
-│  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（59）
-│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（95）
+│  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（60）
+│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（96）
 │  ├─ test_desktop_tasks.py 临时登录复用、缺页与缺图、取消及导出汇总（23）
 │  ├─ test_docs_facts.py   测试统计及发布索引与实际文件一致（4）
 │  ├─ test_browser_check.py 「浏览器实际行不行」的探测（10）
@@ -134,12 +134,12 @@ xdao-export/
 │  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（49）
 │  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆、监控停止状态、批量同名成品（240）
 │  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（90，需真 Tk）
-│  ├─ test_login_layout.py 登录窗口布局与键盘操作（16）
+│  ├─ test_login_layout.py 登录窗口布局与键盘操作（20）
 │  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（57）
 │  ├─ test_offline_quotes.py X 岛离线楼层跳转、外链共存、筛选与重复合并隔离（20）
 │  ├─ test_exporters.py    HTML 行内样式与链接/TXT 外链与正文/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘/正文图片地址归一化/图片目录刷新/内嵌图片缓存/写盘中断保护/批内文件名冲突（287；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
 │  ├─ test_watcher.py      监控、抓页和保存时取消、缺页保护、成品比对与恢复、配置（158）
-│  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（94）
+│  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（102）
 │  ├─ test_epub.py         EPUB，含书名兜底、正文链接、图片识别与分批内嵌（50）
 │  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（9）
 │  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（51）
@@ -162,7 +162,7 @@ xdao-export/
 │  ├─ test_widgets.py      自绘控件：圆角矩形、徽章、输入框、链接、进度条（61，需真 Tk）
 │  ├─ test_sites.py        站点 URL 识别与协议归一化（55）
 │  ├─ test_threadlist.py   清单文件：解析、去重、注释、认不出就报错（16）
-│  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变、单轮检查与监控收尾（239，需真 Tk）
+│  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变、单轮检查与监控收尾（246，需真 Tk）
 │  ├─ test_activity_layout.py 进度详情、日志筛选与错误定位（13）
 │  ├─ test_watch_layout.py 监控窗口布局、选择状态和规则保存（48）
 │  ├─ test_watch_dialog.py 监控规则展示、添加反馈和检查间隔（11）
