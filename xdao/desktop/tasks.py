@@ -170,7 +170,10 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 note = "" if limited else incomplete_note(result)
                 thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
                                     has_failed_pages=bool(note))
-                task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
+                report = ReportEntry.for_thread(
+                    thread, settings.scope, hashes, label=thread_label(thread.thread_id, thread.site), note=note,
+                )
+                task.log(f"[{index}/{total}] No.{thread.thread_id} · {report.post_summary} · {result.reason}")
                 if limited:
                     task.log(f"已按设置读取前 {settings.max_pages} 页。")
                 elif note:
@@ -182,8 +185,6 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(result.retry_note)
                 if result.cache_warning:
                     task.log(result.cache_warning, "warn")
-                report = ReportEntry(label=thread_label(thread.thread_id, thread.site), title=thread.title,
-                                     posts=len(thread.posts), note=note)
                 cancel.check(task.stop)
                 if merge:
                     pending.append(thread)

@@ -56,6 +56,24 @@ class ReportEntry:
     # 未收录的串已计入失败。合并文件的缺图无法归属到具体串，另行统计。
     merged_file: bool = False
     omitted_threads: tuple[str, ...] = ()
+    filter_summary: str = ""
+
+    @classmethod
+    def for_thread(
+        cls, thread: ThreadData, scope: str, include_hashes: list[str] | None, *, label: str, note: str,
+    ) -> ReportEntry:
+        """保留抓取总数，筛选数量按导出器的规则统计。"""
+        entry = cls(label=label, title=thread.title, posts=len(thread.posts), note=note)
+        if include_hashes or scope == "po":
+            selected = len(thread.filter_posts(scope, include_hashes))
+            mode = "指定作者" if include_hashes else "仅 PO"
+            entry.filter_summary = f"筛选后 {selected} 楼（{mode}）"
+        return entry
+
+    @property
+    def post_summary(self) -> str:
+        total = f"抓取 {self.posts} 楼"
+        return f"{total} · {self.filter_summary}" if self.filter_summary else total
 
     @property
     def has_problem(self) -> bool:
@@ -149,7 +167,9 @@ def render(
             lines.append(f"   标题：{entry.title}")
         if entry.output:
             lines.append(f"   成品：{entry.output}")
-        if entry.posts:
+        if entry.filter_summary:
+            lines.append(f"   {entry.post_summary}")
+        elif entry.posts:
             lines.append(f"   楼层：{entry.posts}")
         if entry.note:
             lines.append(f"   缺页：{entry.note}")

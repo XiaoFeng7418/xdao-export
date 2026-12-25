@@ -779,6 +779,7 @@ def run_cli(args: argparse.Namespace) -> int:
     format_key = args.format or settings.format_key or "html"
     scope = args.scope or settings.scope or "all"
     hashes = _collect_hashes(args.hashes) or settings.parse_hashes()
+    scope_label = "指定作者" if hashes else scope
     template = args.template if args.template is not None else (settings.filename_template or None)
     use_cache = not args.no_cache and settings.use_cache
     cache_dir = Path(args.cache_dir) if args.cache_dir else settings.resolved_cache_dir(output_dir)
@@ -791,7 +792,7 @@ def run_cli(args: argparse.Namespace) -> int:
         client.image_cache_dir = cache_dir / "images"
 
     print(f"导出目录：{output_dir}")
-    print(f"格式：{format_key}（{EXPORTERS[format_key][1]}）｜范围：{scope}"
+    print(f"格式：{format_key}（{EXPORTERS[format_key][1]}）｜范围：{scope_label}"
           f"｜缓存：{'启用' if use_cache else '关闭'}｜缓存目录：{cache_dir}")
     if format_key == "pdf":
         # 仅指定页码或关闭背景打印时也应显示实际设置。
@@ -802,8 +803,6 @@ def run_cli(args: argparse.Namespace) -> int:
             pass
     if cache_note:
         print(f"注意：{cache_note}")
-    if hashes:
-        print(f"只看饼干：{'、'.join(hashes)}")
     # 输出配置和命令行合并后实际生效的范围，避免误将限页结果视为全串。
     range_text = f"默认最多 {SAFETY_MAX_PAGES} 页" if max_pages <= 0 else f"最多 {max_pages} 页"
     if until_thread_id is None:
@@ -911,7 +910,7 @@ def run_cli(args: argparse.Namespace) -> int:
     log_lines: list[str] = [
         f"开始时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
         f"导出目录：{output_dir}",
-        f"格式：{format_key}｜范围：{scope}｜缓存：{'启用' if use_cache else '关闭'}",
+        f"格式：{format_key}｜范围：{scope_label}｜缓存：{'启用' if use_cache else '关闭'}",
         f"导出范围：{range_text}，{until_text}",
         f"正文字号：{font_size}px（只影响 HTML / PDF / EPUB）",
         "已存在就跳过：开启（跳过同名非空文件）" if skip_existing else "已存在就跳过：关闭",
@@ -962,8 +961,13 @@ def run_cli(args: argparse.Namespace) -> int:
                 site=getattr(result.meta, "site", "xdao"),
                 has_failed_pages=bool(missing),
             )
-            print(f"    {len(thread.posts)} 楼 · {result.reason}")
-            log_lines.append(f"    抓取：{len(thread.posts)} 楼 · {result.reason}")
+            report = ReportEntry.for_thread(
+                thread, scope, hashes, note=missing,
+                label=f"B岛 No.{thread.thread_id}" if thread.site == "bog" else str(thread.thread_id),
+            )
+            summary = f"    {report.post_summary} · {result.reason}"
+            print(summary)
+            log_lines.append(summary)
             if limited:
                 limited_note = f"    已按设置抓取前 {max_pages} 页。"
                 print(limited_note)
@@ -978,11 +982,6 @@ def run_cli(args: argparse.Namespace) -> int:
                 # 缓存目录变更或写入失败会影响下次续传。
                 print(f"    提示：{result.cache_warning}", file=sys.stderr)
                 log_lines.append(f"    提示：{result.cache_warning}")
-            report = ReportEntry(
-                label=f"B岛 No.{thread.thread_id}" if thread.site == "bog" else str(thread.thread_id),
-                title=thread.title, posts=len(thread.posts),
-                note=missing,
-            )
             if merge_export:
                 merged_threads.append(thread)
                 report_entries.append(report)

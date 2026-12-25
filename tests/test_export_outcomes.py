@@ -7,6 +7,9 @@ from unittest.mock import Mock
 import pytest
 
 from xdao import gui
+from xdao.cache import CachedThread, CachedThreadFetcher, ThreadMeta
+from xdao.client import Post
+from xdao.settings import AppSettings
 
 from .test_gui_entry import _SyncThread, _drain, _fake_app, _patch_gui_export_with_note
 
@@ -31,6 +34,59 @@ def partial_export(artifacts_dir, monkeypatch):
     app.start = Mock()
     app.open_login = Mock()
     return app, result
+
+
+@pytest.fixture
+def filtered_thread():
+    return CachedThread(ThreadMeta(7001001, "测试串", "PO", 2), [
+        Post(7001001, "PO", "", "", "主帖", "", "", "", 0, is_po=True),
+        Post(7001002, "other123", "", "", "回复", "", "", "", 0),
+        Post(7001003, "PO", "", "", "补充", "", "", "", 0),
+    ])
+
+
+def test_classic_logs_po_count_in_partial_report(partial_export, artifacts_dir, filtered_thread):
+    app, result = partial_export
+    result.posts = filtered_thread.posts
+    app.scope_var.set("po")
+    gui.App.start(app, ["7001001"])
+    gui.App._poll_export(app)
+
+    expected = "抓取 3 楼 · 筛选后 2 楼（仅 PO）"
+    assert expected in "\n".join(app.logs)
+    report, = artifacts_dir.glob("导出报告-*.txt")
+    assert expected in report.read_text(encoding="utf-8")
+    saved, = artifacts_dir.glob("*（未完整）.txt")
+    assert "楼层数：2" in saved.read_text(encoding="utf-8")
+
+
+def test_desktop_logs_author_count_when_po_scope_is_also_set(tmp_path, monkeypatch, filtered_thread):
+    from xdao.desktop import tasks
+    from xdao.desktop.service import Task
+
+    monkeypatch.setattr(CachedThreadFetcher, "fetch", lambda *a, **kw: filtered_thread)
+    settings = AppSettings(format_key="txt", scope="po", include_hashes="other123", use_cache=False,
+                           filename_template="{count}楼")
+    task = Task("export", settings)
+    tasks.export(settings, ["7001001"], tmp_path, True, task)
+
+    log = "\n".join(event[3] for event in task.snapshot()["events"])
+    assert "抓取 3 楼 · 筛选后 1 楼（指定作者）" in log and "other123" not in log
+    assert "楼层数：1" in (tmp_path / "3楼.txt").read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("导出报告-*.txt"))
+
+
+def test_cli_logs_zero_matches_without_printing_author(tmp_path, monkeypatch, capsys, filtered_thread):
+    from main import main
+
+    monkeypatch.setattr(CachedThreadFetcher, "fetch", lambda *a, **kw: filtered_thread)
+    monkeypatch.setattr(AppSettings, "load", lambda: AppSettings(use_cache=False))
+    assert main(["7001001", "--hashes", "unknown456", "-f", "txt", "-o", str(tmp_path)]) == 0
+
+    for text in (capsys.readouterr().out, (tmp_path / "xdao-export.log").read_text(encoding="utf-8")):
+        assert "抓取 3 楼 · 筛选后 0 楼（指定作者）" in text and "unknown456" not in text
+    assert "楼层数：0" in (tmp_path / "测试串.txt").read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("导出报告-*.txt"))
 
 
 @pytest.mark.parametrize("urls", [[], ["7001003"], ["7001003", "https://bog.ac/t/7001001"]])
@@ -210,6 +266,7 @@ def test_classic_only_treats_the_requested_page_range_as_complete(
         gui.messagebox.showwarning.assert_not_called()
         logs = "\n".join(app.logs)
         assert "前 100 页" in logs and "缺页" not in logs
+        assert "筛选后" not in logs
         assert app._activity_state[2:5] == ("ok", 1, 1)
         assert not list(artifacts_dir.glob("导出报告-*.txt"))
     else:

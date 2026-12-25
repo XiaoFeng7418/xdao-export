@@ -274,10 +274,10 @@ class ExportController:
                         site=getattr(result.meta, "site", "xdao"),
                         has_failed_pages=bool(missing),
                     )
-                    queue_log(
-                        f"[{index}/{len(urls)}] No.{thread.thread_id} "
-                        f"{len(thread.posts)} 楼 · {result.reason}"
+                    report = ReportEntry.for_thread(
+                        thread, scope, include_hashes, label=thread_label(thread.thread_id, thread.site), note=missing,
                     )
+                    queue_log(f"[{index}/{len(urls)}] No.{thread.thread_id} · {report.post_summary} · {result.reason}")
                     if limited:
                         queue_log(f"[{index}/{len(urls)}] 已按设置抓取前 {max_pages} 页。")
                     elif missing:
@@ -287,10 +287,6 @@ class ExportController:
                     if getattr(result, "cache_warning", ""):
                         # 缓存写入失败会影响断点续传。
                         queue_log(f"[{index}/{len(urls)}] 提示：{result.cache_warning}")
-                    report = ReportEntry(
-                        label=thread_label(thread.thread_id, thread.site), title=thread.title,
-                        posts=len(thread.posts), note=missing,
-                    )
                     if merge_export:
                         merged_threads.append(thread)
                         queue_log(f"[{index}/{len(urls)}] 已加入合并队列")
