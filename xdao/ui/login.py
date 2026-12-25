@@ -151,7 +151,7 @@ class PasteCookieDialog(tk.Toplevel):
         self.text.bind("<Button-3>", show_menu)
 
         buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(theme.gap(3), 0))
+        buttons.pack(side="bottom", before=card, fill="x", pady=(theme.gap(3), 0))
         ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy).pack(
             side="right", padx=(theme.gap(1), 0)
         )
@@ -225,8 +225,18 @@ class LoginDialog(tk.Toplevel):
 
         self.form = None
 
-        outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
-        outer.pack(fill="both", expand=True)
+        frame = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
+        frame.pack(fill="both", expand=True)
+        holder = ttk.Frame(frame)
+        viewport = tk.Canvas(
+            holder, bg=gui._PAL.bg, highlightthickness=0, borderwidth=0, takefocus=False,
+        )
+        viewport.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(holder, orient="vertical", command=viewport.yview, takefocus=False)
+        viewport.configure(yscrollcommand=scrollbar.set)
+        max_width = self.winfo_screenwidth() - 40 - 2 * theme.gap(4)
+        outer = ttk.Frame(viewport)
+        window = viewport.create_window(0, 0, anchor="nw", window=outer)
 
         ttk.Label(outer, text="登录 X 岛", style="Section.TLabel").pack(
             anchor="w", pady=(0, theme.gap(2))
@@ -243,9 +253,14 @@ class LoginDialog(tk.Toplevel):
         browser_title.pack(anchor="w")
         ttk.Label(browser_title, text="浏览器登录", style="CardHeading.TLabel").pack(side="left")
         ttk.Label(browser_title, text="推荐", style="Badge.TLabel").pack(side="left", padx=(theme.gap(2), 0))
-        ttk.Label(
+        browser_hint = ttk.Label(
             browser_info, text="使用独立的 Edge 或 Chrome 窗口。", style="CardMuted.TLabel",
-        ).pack(anchor="w", pady=(theme.gap(1), 0))
+        )
+        browser_hint.pack(fill="x", pady=(theme.gap(1), 0))
+        # 窄屏才需要换行，避免通常宽度下最后一个标点被单独挤到下一行。
+        row_width = browser_hint.winfo_reqwidth() + self.browser_button.winfo_reqwidth() + theme.gap(10)
+        if row_width > max_width - scrollbar.winfo_reqwidth():
+            gui.wrap_to_width(browser_hint)
 
         card = Card(outer, padding=theme.gap(3))
         card.pack(fill="x")
@@ -303,7 +318,7 @@ class LoginDialog(tk.Toplevel):
         can_remember = not self.settings.load_failed
         self.remember_var = tk.BooleanVar(master=self, value=can_remember)
         remember_row = ttk.Frame(outer)
-        remember_row.pack(anchor="w", pady=(theme.gap(2), 0))
+        remember_row.pack(fill="x", pady=(theme.gap(2), 0))
         ttk.Checkbutton(
             remember_row,
             text="记住登录状态（在本机保存饼干）" if can_remember else "记住登录状态",
@@ -311,12 +326,13 @@ class LoginDialog(tk.Toplevel):
             state="normal" if can_remember else "disabled",
         ).pack(side="left")
         if not can_remember:
-            ttk.Label(remember_row, text="配置文件读取失败，登录仅本次有效。").pack(
-                side="left", padx=(theme.gap(2), 0),
-            )
+            notice = ttk.Label(remember_row, text="配置文件读取失败，登录仅本次有效。")
+            notice.pack(side="left", fill="x", expand=True, padx=(theme.gap(2), 0))
+            gui.wrap_to_width(notice)
 
-        buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(theme.gap(2), 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(theme.gap(2), 0))
+        holder.pack(fill="both", expand=True)
         self.paste_button = ttk.Button(
             buttons,
             text="直接粘贴饼干登录",
@@ -327,6 +343,25 @@ class LoginDialog(tk.Toplevel):
         ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy).pack(
             side="right", padx=(theme.gap(1), 0)
         )
+
+        # 标题栏和任务栏预留 80 像素。验证码改变表单高度时也要重新判断是否需要滚动。
+        max_height = self.winfo_screenheight() - 80 - 2 * theme.gap(3) - theme.gap(2)
+
+        def fit_form(_event: tk.Event) -> None:
+            height = outer.winfo_reqheight()
+            available = max(1, max_height - buttons.winfo_reqheight())
+            if height > available:
+                if not scrollbar.winfo_manager():
+                    scrollbar.pack(side="right", fill="y", before=viewport)
+            elif scrollbar.winfo_manager():
+                scrollbar.pack_forget()
+            reserve = scrollbar.winfo_reqwidth() if height > available else 0
+            width = max(1, min(outer.winfo_reqwidth(), max_width - reserve))
+            viewport.itemconfigure(window, width=width)
+            viewport.configure(width=width, height=min(height, available), scrollregion=(0, 0, width, height))
+
+        outer.bind("<Configure>", fit_form)
+        bind_scroll_area(viewport)
         self.browser_button.focus_set()
         self.bind("<Escape>", lambda _event: self.destroy())
         self._pending_poll = self.after(50, self._load_form)

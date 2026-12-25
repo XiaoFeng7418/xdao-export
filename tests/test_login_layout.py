@@ -50,6 +50,75 @@ def _visible(dialog, widget):
         assert widget.winfo_width() >= widget.winfo_reqwidth()
 
 
+@pytest.fixture
+def small_screen(large_root, monkeypatch):
+    previous = theme.dpi_scale()
+    previous_scaling = large_root.tk.call("tk", "scaling")
+    monkeypatch.setattr(tk.Misc, "winfo_screenwidth", lambda self: 1280)
+    monkeypatch.setattr(tk.Misc, "winfo_screenheight", lambda self: 720)
+    try:
+        large_root.tk.call("tk", "scaling", 1.5 * 96 / 72)
+        theme.set_dpi_scale(1.5)
+        gui.apply_theme(large_root, theme.PALETTE)
+        gui.refresh_fonts(large_root)
+        yield large_root
+    finally:
+        large_root.tk.call("tk", "scaling", previous_scaling)
+        theme.set_dpi_scale(previous)
+
+
+def test_high_dpi_login_keeps_footer_visible_and_scrolls_to_focus(small_screen, tmp_path):
+    dialog = gui.LoginDialog(small_screen, object(), AppSettings(_path=tmp_path / "config.json"))
+    dialog.geometry("+3000+3000")
+    dialog.update()
+    assert dialog.winfo_height() <= 640
+    assert dialog.winfo_width() <= 1240
+    widgets = list(gui.Card._walk(dialog))
+    cancel = next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "取消")
+    remember = next(w for w in widgets if isinstance(w, ttk.Checkbutton))
+    footer = [dialog.paste_button, cancel]
+    positions = [w.winfo_rooty() for w in footer]
+    for widget in footer:
+        _visible(dialog, widget)
+    assert remember.tk_focusNext() is dialog.paste_button
+    for target in (remember, dialog.browser_button):
+        target.event_generate("<FocusIn>")
+        dialog.update()
+        _visible(dialog, target)
+        assert target.winfo_rooty() + target.winfo_height() <= min(positions)
+        assert positions == [w.winfo_rooty() for w in footer]
+
+
+def test_high_dpi_paste_actions_stay_reachable_after_shrinking(small_screen):
+    dialog = gui.PasteCookieDialog(small_screen)
+    dialog.geometry("+3000+3000")
+    dialog.update()
+    dialog.geometry("560x430")
+    dialog.update()
+    _visible(dialog, dialog.text)
+    buttons = [w for w in gui.Card._walk(dialog) if isinstance(w, ttk.Button)]
+    for button in buttons:
+        _visible(dialog, button)
+    assert dialog.text.tk_focusNext() in buttons
+    assert dialog.text.tk_focusPrev() in buttons
+
+
+def test_narrow_login_wraps_browser_and_temporary_login_notices(small_screen, monkeypatch, tmp_path):
+    monkeypatch.setattr(tk.Misc, "winfo_screenwidth", lambda self: 1024)
+    small_screen.tk.call("tk", "scaling", 2 * 96 / 72)
+    theme.set_dpi_scale(2)
+    gui.apply_theme(small_screen, theme.PALETTE)
+    gui.refresh_fonts(small_screen)
+    settings = AppSettings(_path=tmp_path / "config.json", load_failed=True)
+    dialog = gui.LoginDialog(small_screen, object(), settings)
+    dialog.geometry("+3000+3000")
+    dialog.update()
+    assert dialog.winfo_width() <= 984
+    for widget in gui.Card._walk(dialog):
+        if isinstance(widget, ttk.Label):
+            assert widget.winfo_width() >= widget.winfo_reqwidth(), widget.cget("text")
+
+
 def test_login_renders_account_fields_and_distinct_actions(large_root, tmp_path):
     dialog = gui.LoginDialog(large_root, object(), AppSettings(_path=tmp_path / "config.json"))
     dialog.geometry("+3000+3000")
