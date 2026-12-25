@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from xdao.exporters.pdf import PdfError, find_browser, render_html_to_pdf
+from tests import FakeClient, sample_thread
+from xdao.exporters.pdf import PdfBuilder, PdfError, find_browser, render_html_to_pdf
 from xdao.pdf_opts import PdfOptions
 
 SAMPLE_HTML = """<!DOCTYPE html>
@@ -125,6 +126,29 @@ def test_real_browser_honours_the_margins(artifacts_dir: Path) -> None:
         counts[margin] = page_count(target)
         assert counts[margin] == expected, (margin, counts)
     assert counts["none"] < counts["wide"], counts
+
+
+def test_real_export_template_respects_custom_margins(artifacts_dir: Path) -> None:
+    """用实际导出样式打印等高正文，检查模板是否覆盖了用户的边距。"""
+    assert _REAL_BROWSER is not None
+    for mm, expected in ((4, 1), (34, 2)):
+        options = PdfOptions(paper="a4", margin_mm=mm)
+        builder = PdfBuilder(FakeClient(), pdf_options=options, browser_path=str(_REAL_BROWSER.path))
+        head = builder._html.build(sample_thread()).split("</head>")[0]
+        html = head + '</head><body><div style="height:250mm">正文</div></body></html>'
+        target = artifacts_dir / f"export-{mm}.pdf"
+        builder.render_pdf(html, artifacts_dir, target)
+        assert page_count(target) == expected, mm
+
+
+def test_real_export_landscape_with_default_paper(artifacts_dir: Path) -> None:
+    assert _REAL_BROWSER is not None
+    builder = PdfBuilder(
+        FakeClient(), pdf_options=PdfOptions(orientation="landscape"), browser_path=str(_REAL_BROWSER.path)
+    )
+    target = builder.build(sample_thread(), output_pdf=artifacts_dir / "landscape.pdf")
+    _, _, width, height = media_box(target)
+    assert width > height, (width, height)
 
 
 def test_real_browser_waits_for_the_requested_document(artifacts_dir: Path, monkeypatch) -> None:

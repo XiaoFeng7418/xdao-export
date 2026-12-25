@@ -714,12 +714,9 @@ def test_custom_options_go_through_cdp(out_dir, artifacts_dir, monkeypatch):
     assert seen == [options]
 
 
-def test_page_ranges_alone_also_go_through_cdp(out_dir, monkeypatch):
-    """只填页码也必须走 CDP。
-
-    ``is_default`` 不看 ``page_ranges``，用它判断的话「用户填了 1-3 页」会被
-    当成没改过而走命令行，页码被静默丢掉 —— 这条用例钉的就是这个。
-    """
+@pytest.mark.parametrize("params", [{"page_ranges": "1-3"}, {"background": False}])
+def test_non_layout_options_also_go_through_cdp(out_dir, monkeypatch, params):
+    """仅指定页码或关闭背景时，仍需传入浏览器打印参数。"""
     import xdao.exporters.pdf as pdf_module
     from xdao.pdf_opts import PdfOptions
 
@@ -734,14 +731,46 @@ def test_page_ranges_alone_also_go_through_cdp(out_dir, monkeypatch):
         "<html></html>",
         out_dir / "页码.pdf",
         browser_path="C:/随便.exe",
-        options=PdfOptions(page_ranges="1-3"),
+        options=PdfOptions(**params),
     )
 
-    assert len(seen) == 1, "只填页码时也必须走 CDP"
+    assert seen == [PdfOptions(**params)]
+
+
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("params", [{"margin": "none"}, {"margin": "wide"}, {"margin_mm": 34}])
+def test_pdf_template_leaves_explicit_margins_to_the_browser(merged, params):
+    from xdao.pdf_opts import PdfOptions
+
+    template = PdfBuilder(FakeClient(), pdf_options=PdfOptions(**params))._html
+    doc = template.build_many([sample_thread()]) if merged else template.build(sample_thread())
+    assert "@page" not in doc
+    assert "print-color-adjust: exact" in doc
+
+
+def test_pdf_without_background_keeps_badges_readable():
+    from xdao.pdf_opts import PdfOptions
+
+    template = PdfBuilder(FakeClient(), pdf_options=PdfOptions(background=False))._html
+    style = template.build(sample_thread()).split("@media print")[1].split("</style>")[0]
+    assert "print-color-adjust: economy" in style
+    assert ".badge-po, .badge-admin, .badge-sage { color: var(--text)" in style
+    assert "@page { margin: 16mm; }" in style
+
+
+def test_default_html_and_pdf_keep_the_same_print_style():
+    from xdao.exporters.html import HtmlBuilder
+    from xdao.pdf_opts import PdfOptions
+
+    template = PdfBuilder(FakeClient(), pdf_options=PdfOptions())._html
+    for builder in (HtmlBuilder(FakeClient()), template):
+        style = builder.build(sample_thread()).split("@media print")[1].split("</style>")[0]
+        assert "@page { margin: 16mm; }" in style
+        assert "print-color-adjust: exact" in style
 
 
 def test_builder_passes_pdf_options_to_the_renderer(monkeypatch):
-    """PdfBuilder 必须把它拿到的选项交给渲染层，不然界面上改了也白改。"""
+    """渲染器应收到界面传给 PdfBuilder 的选项。"""
     import xdao.exporters.pdf as pdf_module
     from xdao.pdf_opts import PdfOptions
 

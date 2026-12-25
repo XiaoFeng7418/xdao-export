@@ -116,8 +116,7 @@ def render_html_to_pdf(
 ) -> Path:
     """将 HTML 渲染为 PDF，返回输出路径。
 
-    使用 ``PdfOptions.needs_cdp`` 选择渲染方式。仅指定页码范围时也需要 CDP，
-    而 ``is_default`` 不检查页码范围。
+    改动排版、页码或背景时通过 CDP 打印。
     """
     if options is None or not options.needs_cdp:
         return _render_with_command_line(
@@ -505,6 +504,7 @@ class PdfBuilder(Exporter):
             progress=progress,
             filename_template=filename_template,
             font_size=options.get("font_size"),
+            print_options=pdf_options,
             image_mode=options.get("image_mode"),
             stop=options.get("stop"),
         )

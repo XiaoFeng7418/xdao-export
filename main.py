@@ -815,7 +815,7 @@ def run_cli(args: argparse.Namespace) -> int:
     if format_key == "pdf":
         # 仅指定页码或关闭背景打印时也应显示实际设置。
         try:
-            if pdf_options.needs_cdp or not pdf_options.background:
+            if pdf_options.needs_cdp:
                 print(f"PDF 设置：{pdf_options.describe()}")
         except Exception:  # noqa: BLE001 - 设置摘要异常时仍可导出。
             pass

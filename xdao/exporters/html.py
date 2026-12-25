@@ -9,6 +9,7 @@ from typing import TextIO
 
 from ..client import Post, XdaoClient
 from ..paths import ensure_writable
+from ..pdf_opts import PdfOptions, margin_inches
 from ._embedded import EmbeddedImages, fetch_data_uri
 from ._shared import (
     ImageFolderWriter,
@@ -51,12 +52,19 @@ def _image_mode(value, fallback: str = "embed") -> str:
     return mode if mode in IMAGE_MODES else fallback
 
 
-def _style_block(body_px: int) -> str:
+def _style_block(body_px: int, print_options: PdfOptions | None = None) -> str:
     """生成阅读器的主题和打印样式。"""
     h1_px = _font_px(body_px, 22)
     sub_px = _font_px(body_px, 13)
     meta_px = _font_px(body_px, 11)
     print_px = _font_px(body_px, 13)
+    # Chromium 会优先采用 @page 边距。用户指定边距时由打印参数控制。
+    page_rule = "@page { margin: 16mm; }"
+    if print_options and margin_inches(print_options.margin, print_options.margin_mm) is not None:
+        page_rule = ""
+    background = print_options is None or print_options.background
+    color_adjust = "exact" if background else "economy"
+    badge_rule = "" if background else "\n    .badge-po, .badge-admin, .badge-sage { color: var(--text); }"
     # 公告与引用在浅色、打印时沿用原色，深色时避免暗绿文字融入楼层背景。
     light_ink = "--post-green: green; --post-red: red; --post-quote: #789922;"
     dark_ink = "--post-green: #88db9b; --post-red: #ff918a; --post-quote: #b5d97a;"
@@ -158,12 +166,12 @@ def _style_block(body_px: int) -> str:
   }}
   @media (prefers-reduced-motion: reduce) {{ html {{ scroll-behavior: auto; }} }}
   @media print {{
-    @page {{ margin: 16mm; }}
+    {page_rule}
     :root, :root[data-theme] {{ color-scheme: light; --accent: #005fb8; --link: #005fb8;
       {light_ink}
       --accent-soft: #edf4ff; --po: #a45a08; --page: #fff; --surface: #fff; --surface-alt: #fff;
       --line: #d5d9df; --text: #1b1f24; --muted: #4a5361; --po-soft: #fff8ef; }}
-    body {{ background: #fff; font-size: {print_px}px; line-height: 1.55; print-color-adjust: exact; }}
+    body {{ background: #fff; font-size: {print_px}px; line-height: 1.55; print-color-adjust: {color_adjust}; }}{badge_rule}
     .content {{ font-size: {print_px}px; line-height: 1.6; }}
     .reader-tools, .lightbox {{ display: none !important; }}
     .wrap {{ max-width: none; padding: 0; }}
@@ -294,6 +302,7 @@ class HtmlBuilder(Exporter):
         self._images = ImageFolderWriter(self._notify)
         self.saved_images = self._images.saved_files
         self.font_size = _font_size(options.get("font_size"))
+        self._print_options = options.get("print_options")
         # 目录模式由图片写入器记录失败地址。
         if self.image_mode == "folder":
             self.missing_images = self._images.missing
@@ -446,7 +455,7 @@ class HtmlBuilder(Exporter):
     def _single_head(
         self, thread: ThreadData, total: int, heading: str, scope_label: str
     ) -> str:
-        style_block = _style_block(self.font_size)
+        style_block = _style_block(self.font_size, self._print_options)
         return (
             "<!DOCTYPE html>\n"
             '<html lang="zh-CN">\n'
@@ -478,7 +487,7 @@ class HtmlBuilder(Exporter):
     def _merged_head(self, threads: list[ThreadData], scope_label: str, prefixes: list[str]) -> str:
         first = plain_text(threads[0].title) or f"串 {threads[0].thread_id}"
         heading_title = f"{first} 等 {len(threads)} 个串"
-        style_block = _style_block(self.font_size)
+        style_block = _style_block(self.font_size, self._print_options)
         return (
             "<!DOCTYPE html>\n"
             '<html lang="zh-CN">\n'

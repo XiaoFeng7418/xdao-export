@@ -194,7 +194,7 @@ class ExportController:
             self.log("已开启「跳过已有的非空文件」。同名空文件仍会重新导出。")
         self._log_image_mode_note()
         if format_key == "pdf":
-            if pdf_options.needs_cdp or not pdf_options.background:
+            if pdf_options.needs_cdp:
                 self.log(f"PDF 设置：{pdf_options.describe()}")
 
         def queue_log(message: str) -> None:
