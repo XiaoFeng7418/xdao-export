@@ -208,6 +208,103 @@ def test_large_font_keeps_room_for_the_log_and_export_options(compact_app: gui.A
         assert widget.winfo_width() >= widget.winfo_reqwidth()
 
 
+def test_watch_summary_fits_whole_entries_and_restores_details(compact_app: gui.App) -> None:
+    app = compact_app
+    app.watch_targets = [gui.WatchTarget("7001234"), gui.WatchTarget("7001235", format_key="markdown", max_pages=80)]
+    app.root.minsize(940, 680)
+    app.refresh_watch_status()
+    for width in (940, 1340, 940):
+        app.root.geometry(f"{width}x680")
+        _settle(app)
+        text = app.watch_status_var.get()
+        full = gui.describe_targets(app.watch_targets)
+        assert text in {full, "监控 2 个串：No.7001234.html、…", "监控 2 个串"}
+        row = app._login_hint.master
+        for label in row.winfo_children():
+            if isinstance(label, ttk.Label):
+                assert label.winfo_width() >= label.winfo_reqwidth()
+        needed = int(app.root.tk.call("font", "measure", gui.SMALL_FONT, full))
+        if row.winfo_width() >= app._login_hint.winfo_reqwidth() + needed + theme.gap(3):
+            assert text == full
+
+
+def test_watch_summary_handles_large_lists_and_state_changes(compact_app: gui.App) -> None:
+    app = compact_app
+    app.watch_targets = [gui.WatchTarget(str(i)) for i in range(7001, 8001)]
+    app.refresh_watch_status()
+    app.switch_theme("dark", persist=False)
+    _settle(app)
+    text = app.watch_status_var.get()
+    assert text.startswith("监控 1000 个串") and len(text) < 80
+    app._watching = True
+    app.refresh_watch_status()
+    assert app.watch_status_var.get() == "监控中（1000 个串）"
+    app._watching = False
+    app._watch_stopping = True
+    app.refresh_watch_status()
+    assert app.watch_status_var.get() == "正在停止监控…"
+    app._watch_stopping = False
+    app.watch_targets.clear()
+    app.refresh_watch_status()
+    assert app.watch_status_var.get() == ""
+
+
+def test_stacked_form_labels_align_with_the_first_control(compact_app: gui.App) -> None:
+    app = compact_app
+    app.root.minsize(940, 680)
+    app.root.geometry("940x680")
+    # 增大两行的首个控件，确保使用较窄的系统字体时也能触发换行。
+    app.format_box.configure(width=25)
+    app.max_pages_entry.configure(width=25)
+    _settle(app)
+    assert app.image_mode_box.winfo_rooty() > app.format_box.winfo_rooty()
+    assert app.until_thread_entry.winfo_rooty() > app.max_pages_entry.winfo_rooty()
+    for text, control in (("导出格式", app.format_box), ("最多页数", app.max_pages_entry)):
+        label = next(w for w in _widgets(scroll_canvas(app)) if isinstance(w, ttk.Label) and w.cget("text") == text)
+        label_y = label.winfo_rooty() + label.winfo_height() / 2
+        control_y = control.winfo_rooty() + control.winfo_height() / 2
+        assert abs(label_y - control_y) <= 2, text
+
+
+def test_large_dpi_keeps_collapsed_form_inside_viewport(app: gui.App) -> None:
+    root = app.root
+    scaling = root.tk.call("tk", "scaling")
+    dpi, font = theme.dpi_scale(), theme.font_scale()
+    try:
+        root.tk.call("tk", "scaling", 2.0)
+        theme.set_dpi_scale(1.5)
+        app.watch_targets = [gui.WatchTarget("7001234")]
+        app.settings.userhash = "DEMO"
+        app.switch_font_scale(1.5, persist=False)
+        root.minsize(940, 680)
+        root.geometry("940x680")
+        app.urls_text.insert("1.0", "7001\n7002\n7003")
+        app.cache_info_var.set("缓存估算：3 个串 · 28 页 · 42 张图片 · 8.6 MB · 演示目录")
+        for filters in (("", "", ""), ("DEMO", "120", "7500"), ("", "-5", "-4")):
+            app.hashes_var.set(filters[0])
+            app.max_pages_var.set(filters[1])
+            app.until_thread_var.set(filters[2])
+            _settle(app)
+            canvas = scroll_canvas(app)
+            assert canvas.winfo_children()[0].winfo_width() == canvas.winfo_width()
+            for control in (app.load_list_button, app.image_mode_box, app._advanced_toggle):
+                assert control.winfo_rootx() + control.winfo_width() <= canvas.winfo_rootx() + canvas.winfo_width()
+                assert control.winfo_width() >= control.winfo_reqwidth()
+            assert app.cache_label.winfo_width() >= canvas.winfo_width() / 2
+            assert "3 行" in app._input_hint.get()
+            assert app.load_list_button.master.winfo_height() <= app.load_list_button.winfo_height() + theme.gap(1)
+            for label in app._login_hint.master.winfo_children():
+                if isinstance(label, ttk.Label):
+                    assert label.winfo_width() >= label.winfo_reqwidth()
+            assert "监控 1 个串" in app.watch_status_var.get()
+        assert "无效" in app._advanced_toggle_var.get()
+        assert app.status_pill.winfo_width() >= app.status_pill.winfo_reqwidth()
+    finally:
+        root.tk.call("tk", "scaling", scaling)
+        theme.set_dpi_scale(dpi)
+        theme.set_font_scale(font)
+
+
 def test_settings_focus_follows_keyboard_traversal(compact_app: gui.App) -> None:
     app = compact_app
     canvas = scroll_canvas(app)

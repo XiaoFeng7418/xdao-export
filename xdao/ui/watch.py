@@ -6,7 +6,7 @@ import queue
 from pathlib import Path
 from tkinter import messagebox
 
-from .. import cancel, pdf_opts
+from .. import cancel, pdf_opts, theme
 from ..settings import normalize_watch_interval
 from ..watcher import describe_targets
 
@@ -104,14 +104,32 @@ class WatchController:
     # ---------- 监控 ----------
 
     def refresh_watch_status(self) -> None:
+        from .. import gui
+
+        count = len(self.watch_targets)
+        status = f"监控 {count} 个串" if count else ""
         if self._watching:
-            self.watch_status_var.set(f"· 监控中（{len(self.watch_targets)} 个串）")
+            status = f"监控中（{count} 个串）"
         elif self._watch_stopping:
-            self.watch_status_var.set("· 正在停止监控…")
-        elif self.watch_targets:
-            self.watch_status_var.set(f"· {describe_targets(self.watch_targets)}")
-        else:
-            self.watch_status_var.set("")
+            status = "正在停止监控…"
+
+        def measure(text: str) -> int:
+            return int(self.root.tk.call("font", "measure", gui.SMALL_FONT, text))
+
+        width = self._login_hint.master.winfo_width() - theme.gap(3)
+        room = width - measure(status)
+        hints = ("公开串可直接导出，受限版块请先登录。", "受限版块请先登录。", "受限串需登录")
+        hint = next((text for text in hints if measure(text) <= room), "")
+        if count and not self._watching and not self._watch_stopping:
+            # 顶栏只预览完整的规则，避免长列表在拖动窗口时反复拼接所有串号。
+            available = width - measure(hint)
+            for limit in range(min(count, 3), 0, -1):
+                sample = describe_targets(self.watch_targets, limit=limit)
+                if measure(sample) <= available:
+                    status = sample
+                    break
+        self._login_hint.configure(text=hint)
+        self.watch_status_var.set(status)
 
     def start_watching(self, interval: float, verify_cached: bool = False) -> None:
         if not self._watching:

@@ -240,9 +240,8 @@ class WindowView:
 
         actions = ttk.Frame(header)
         actions.grid(row=0, column=1, sticky="e")
-        ttk.Button(
-            actions, text="登录 / 设置饼干", style="Ghost.TButton", command=self.open_login
-        ).pack(side="left")
+        login = ttk.Button(actions, text="登录 / 设置饼干", style="Ghost.TButton", command=self.open_login)
+        login.pack(side="left")
         ttk.Button(actions, text="设置", style="Ghost.TButton", command=self.open_settings).pack(
             side="left", padx=(theme.gap(0.5), 0)
         )
@@ -294,21 +293,26 @@ class WindowView:
 
         status_row = ttk.Frame(header)
         status_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(theme.gap(0.5), 0))
-        ttk.Label(
-            status_row,
-            text="公开串可直接导出，受限版块请先登录。",
-            style="Muted.TLabel",
-        ).pack(side="left")
-
+        self._login_hint = ttk.Label(status_row, style="Muted.TLabel")
+        self._login_hint.pack(side="left")
         self.watch_status_var = tk.StringVar(master=self.root, value="")
-        self.watch_pill = StatusPill(status_row, "", tone="accent")
         ttk.Label(status_row, textvariable=self.watch_status_var, style="Faint.TLabel").pack(
             side="right"
         )
 
+        status_row.bind("<Configure>", lambda _event: self.refresh_watch_status())
+
+        full_actions = 0
+
         def fit_header(_event: tk.Event) -> None:
-            needed = sum(box.winfo_reqwidth() for box in (title_box, actions, appearance))
-            compact = header.winfo_width() < needed + theme.gap(1)
+            nonlocal full_actions
+            # 始终按完整按钮文字判断，避免缩短后又立即切换回来。
+            full_actions = max(full_actions, actions.winfo_reqwidth())
+            room = header.winfo_width() - title_box.winfo_reqwidth() - full_actions - theme.gap(1)
+            text = "登录 / 设置饼干" if room >= 0 else "登录 / 饼干"
+            if login.cget("text") != text:
+                login.configure(text=text)
+            compact = room < appearance.winfo_reqwidth()
             if int(appearance.grid_info()["row"]) != int(compact):
                 appearance.grid_configure(row=int(compact))
                 actions.grid_configure(columnspan=2 if compact else 1)

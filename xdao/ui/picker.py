@@ -53,7 +53,7 @@ class CookiePicker(tk.Toplevel):
         hint = ttk.Label(
             card.body,
             text=(
-                f"列表末尾保留了 {len(others)} 个首页未出现的饼干，可取消勾选。"
+                f"已保留首页未出现的{len(others)}个饼干。"
                 if others else "可多选，点击「应用」填入「指定饼干」。"
             ),
             style="CardMuted.TLabel",

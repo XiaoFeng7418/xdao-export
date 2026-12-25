@@ -34,7 +34,7 @@ def _pair_fields(first: tk.Widget, second: tk.Widget, *, spacing: float = 2) -> 
                 padx=0 if stacked else (gap, 0), pady=(theme.gap(1), 0) if stacked else 0,
             )
 
-    row.bind("<Configure>", fit)
+    row.bind("<Configure>", fit, add="+")
     second.bind("<Map>", fit, add="+")
     second.bind("<Unmap>", fit, add="+")
 
@@ -79,10 +79,12 @@ class ExportForm:
         )
         self.load_list_button.pack(side="right")
         SectionHeading(heading, "输入串").pack(side="left")
+        self._input_count = 0
         self._input_hint = tk.StringVar(master=self.root, value="每行一个网址或串号")
         hint = ttk.Label(heading, textvariable=self._input_hint, style="CardMuted.TLabel")
         hint.pack(side="left", fill="x", expand=True, padx=theme.gap(2))
-        gui.wrap_to_width(hint, minimum=80)
+        self._input_label = hint
+        hint.bind("<Configure>", self._fit_input_hint)
         urls_field = FlatText(input_card.body, height=4, font=gui.BODY_FONT)
         urls_field.pack(fill="x", pady=(theme.gap(1.5), 0))
         self.urls_text = urls_field.text
@@ -97,11 +99,21 @@ class ExportForm:
 
         def field(parent: ttk.Frame, row: int, text: str) -> ttk.Frame:
             pady = (theme.gap(1), 0) if row else (0, 0)
-            ttk.Label(parent, text=text, style="Card.TLabel").grid(
-                row=row, column=0, sticky="w", padx=(0, theme.gap(2)), pady=pady
-            )
+            label = ttk.Label(parent, text=text, style="Card.TLabel")
+            label.grid(row=row, column=0, sticky="w", padx=(0, theme.gap(2)), pady=pady)
             holder = ttk.Frame(parent, style="Card.TFrame")
             holder.grid(row=row, column=1, sticky="ew", pady=pady)
+
+            def align_label(_event: tk.Event) -> None:
+                # 右边的控件换行时，标签仍对齐第一个输入框。
+                first = holder.grid_slaves(row=0, column=0)
+                if first and holder.grid_size()[1] > 1:
+                    offset = max(0, (first[0].winfo_reqheight() - label.winfo_reqheight()) // 2)
+                    label.grid_configure(sticky="nw", pady=(pady[0] + offset, 0))
+                else:
+                    label.grid_configure(sticky="w", pady=pady)
+
+            holder.bind("<Configure>", align_label)
             return holder
 
         scope_row = field(fields, 0, "抓取范围")
@@ -182,6 +194,7 @@ class ExportForm:
             command=self.toggle_advanced_options,
         )
         self._advanced_toggle.grid(row=3, column=0, columnspan=2, sticky="w", pady=(theme.gap(0.5), 0))
+        fields.bind("<Configure>", self._update_filter_label)
         advanced = ttk.Frame(fields, style="Card.TFrame")
         advanced.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(theme.gap(0.5), 0))
         advanced.columnconfigure(1, weight=1)
@@ -221,7 +234,15 @@ class ExportForm:
             justify="left",
         )
         self.range_hint.grid(row=2, column=1, sticky="ew", pady=(theme.gap(0.5), 0))
-        gui.wrap_to_width(self.range_hint, minimum=200)
+
+        def fit_range(event: tk.Event) -> None:
+            width = max(1, event.width - theme.gap(1))
+            both = gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT
+            if int(self.root.tk.call("font", "measure", gui.SMALL_FONT, both)) > width:
+                both = f"{gui.MAX_PAGES_HINT}\n{gui.UNTIL_THREAD_ID_HINT}"
+            self.range_hint.configure(text=both, wraplength=width)
+
+        self.range_hint.bind("<Configure>", fit_range)
         self._advanced_panel = advanced
         self._sync_advanced_options()
 
@@ -258,7 +279,15 @@ class ExportForm:
             style="Card.Ghost.TButton",
             command=self.clear_cache,
         ).pack(side="right", padx=(0, theme.gap(1)))
-        # 缓存信息根据剩余宽度自动换行。
+
+        def fit_cache(event: tk.Event) -> None:
+            # 操作按钮占去一半以上宽度时放到下一行，给缓存路径留出空间。
+            stacked = event.width < cache_buttons.winfo_reqwidth() * 2
+            side = "bottom" if stacked else "right"
+            if cache_buttons.pack_info()["side"] != side:
+                cache_buttons.pack_configure(side=side, anchor="e", pady=(theme.gap(1), 0) if stacked else 0)
+
+        cache_row.bind("<Configure>", fit_cache)
         self.cache_label = ttk.Label(
             cache_row,
             textvariable=self.cache_info_var,
@@ -304,8 +333,23 @@ class ExportForm:
         """按非空行计数，串号的有效性在导出时检查。"""
         if event.widget.edit_modified():
             event.widget.edit_modified(False)
-            count = len(self._collect_urls())
-            self._input_hint.set(f"已输入 {count} 行 · Ctrl+Enter 导出" if count else "每行一个网址或串号")
+            self._input_count = len(self._collect_urls())
+            self._fit_input_hint()
+
+    def _fit_input_hint(self, _event=None) -> None:
+        count = self._input_count
+        if count:
+            options = (f"已输入 {count} 行 · Ctrl+Enter 导出", f"已输入 {count} 行", f"{count} 行")
+        else:
+            options = ("每行一个网址或串号", "每行一串")
+        width = self._input_label.winfo_width() - theme.gap(1)
+        font = theme.font(theme.SIZE_SMALL)
+        text = next(
+            (value for value in options if int(self.root.tk.call("font", "measure", font, value)) <= width),
+            options[-1],
+        )
+        if self._input_hint.get() != text:
+            self._input_hint.set(text)
 
     def _start_from_input(self) -> None:
         if not self.is_busy() and self._collect_urls():
@@ -359,6 +403,7 @@ class ExportForm:
 
         inner.bind("<Configure>", sync)
         canvas.bind("<Configure>", sync)
+        canvas.bind("<Map>", sync)
 
         return inner
 
@@ -414,7 +459,17 @@ class ExportForm:
             else:
                 hint = "已启用 " + "、".join(active) if active else "指定饼干、页数、截止串号"
             label = f"+  筛选与范围  ·  {hint}"
-        self._advanced_toggle_var.set(label)
+            width = self._advanced_toggle.master.winfo_width()
+            if width > 1:
+                needed = self.root.tk.call("font", "measure", theme.font(theme.SIZE_SMALL), label)
+                if int(needed) + theme.gap(6) > width:
+                    label = "+  筛选与范围"
+                    if invalid:
+                        label += "  ·  输入无效"
+                    elif active:
+                        label += f"  ·  已启用 {len(active)} 项"
+        if label != self._advanced_toggle_var.get():
+            self._advanced_toggle_var.set(label)
 
     def toggle_advanced_options(self) -> None:
         """切换筛选区，重建窗口时保留展开状态。"""

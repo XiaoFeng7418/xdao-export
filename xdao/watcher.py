@@ -535,12 +535,15 @@ def notify_result(notifier: "Notifier | None", result: WatchResult) -> bool:
     return bool(notifier.notify(title, body, key=target_key(result.target)))
 
 
-def describe_targets(targets: list[WatchTarget]) -> str:
-    """给界面用的一行摘要。"""
+def describe_targets(targets: list[WatchTarget], *, limit: int | None = None) -> str:
+    """摘要保留监控总数，limit 只限制列出的串号数量。"""
     if not targets:
         return "未添加监控串"
     parts = []
     for target in targets:
+        if limit is not None and len(parts) >= limit:
+            parts.append("…")
+            break
         _, ext, _ = EXPORTERS.get(target.format_key, EXPORTERS["html"])
         parts.append(f"{target.rule_label}{ext}")
     return f"监控 {len(targets)} 个串：" + "、".join(parts)
