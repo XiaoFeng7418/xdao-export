@@ -1111,6 +1111,8 @@ def run_cli(args: argparse.Namespace) -> int:
         summary += "。"
     else:
         summary = f"全部处理完毕：成功 {succeeded} / {len(export_urls)} 个。"
+    if 0 < reused == len(export_urls):
+        summary += "全部跳过，同名文件未更新。要重导，请先备份，再用 --no-skip-existing 取消跳过。"
     print(summary)
     log_lines.append("")
     log_lines.append(summary)

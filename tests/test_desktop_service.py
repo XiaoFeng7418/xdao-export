@@ -319,7 +319,10 @@ def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypat
     monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
     result(desktop, 'export', text='1000\n1001', options=opts)
     state = join(desktop)
-    assert '不完整' not in state['message'] and '跳过' in state['message']
+    assert not state['failed'] and not state['incomplete'] and not state.get('suggest_login')
+    assert '全部跳过' in state['message'] and '2 个串' in state['message'] and '未更新' in state['message']
+    assert '不完整' not in state['message'] and '取消「跳过已有」' in state['message']
+    assert state['events'][-1][2:] == ('info', state['message'])
     assert not list(desktop.directory.glob('导出报告-*.txt'))
 
 
@@ -344,7 +347,7 @@ def test_merge_omits_failed_threads_without_overwriting_the_survivor(desktop, mo
     logs = '\n'.join(event[3] for event in state['events'])
     assert '合并完成' not in logs and 'B岛 No.1000' in logs
     if skip:
-        assert '跳过' in state['message'] and '不完整' not in state['message']
+        assert '跳过' in state['message'] and '不完整' not in state['message'] and '全部跳过' not in state['message']
         assert not list(desktop.directory.glob('导出报告-*.txt'))
         return
     assert '合并文件不完整' in state['message'] and '缺图' not in logs

@@ -279,3 +279,4 @@ def test_pdf_fallback_counts_only_affected_files_and_preserves_missing_pages(art
     tasks.export(settings, ['1000'], artifacts_dir, True, task)
     state = task.snapshot()
     assert not state['warning'] and not state.get('suggest_login') and not state['incomplete']
+    assert '全部跳过' in state['message'] and '1 个串' in state['message'] and '未更新' in state['message']

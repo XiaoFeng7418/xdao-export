@@ -253,6 +253,11 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(f"{label} · {report_path.name}", "warn")
             except OSError as exc:
                 task.log(f"报告写入失败，首个不完整文件：{affected[0].output} · {exc}", "warn")
+    if not warning and 0 < reused == total:
+        summary = f"全部跳过，{reused} 个串的同名文件未更新。要重导，请先备份，再到「高级选项」取消「跳过已有」。"
+        task.update(done=total, message=summary, incomplete=False, failed=False, warning=False)
+        task.log(summary)
+        return
     incomplete = bool(affected)
     if total == 1 and incomplete:
         # 下载图片时可能超出日志条数上限，结束时再次显示缺页提示。

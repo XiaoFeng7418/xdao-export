@@ -260,11 +260,17 @@ def exercise_export_warnings(window, output: Path) -> None:
         '$("#thread").value="1000\\n1002"; $("#thread").dispatchEvent(new Event("input")); $("#start").click()')
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("跳过已有成品 1 个串")')
     assert read('$("output").dataset.level === "warn" && $("output").textContent.includes("失败 1 个")')
+    previous = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in output.glob("*.txt")}
+    assert previous
+    run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input")); $("#start").click()')
+    wait_for(window, '!$("#start").disabled && $("output").textContent.includes("全部跳过")')
+    assert read('!$("output").dataset.level && $("output").textContent.includes("取消「跳过已有」") && $("#relogin").hidden')
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in output.glob("*.txt")} == previous
     run('$("[name=skip_existing]").checked=false; $("#thread").value="1000"; '
         '$("#thread").dispatchEvent(new Event("input")); $("#start").click()')
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
     assert read('!$("output").dataset.level')
-    print("PASS: PDF fallback, skipped output, partial failure and successful retry", flush=True)
+    print("PASS: PDF fallback, skipped output, partial failure, unchanged files after skipping all and successful retry", flush=True)
 
 
 def exercise_controls(window, output: Path, watching: threading.Event, attempts, exports) -> None:

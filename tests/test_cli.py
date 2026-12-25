@@ -1792,6 +1792,7 @@ def test_skipping_an_existing_file_does_not_label_it_incomplete(out_dir, monkeyp
     assert {p.name: p.read_bytes() for p in out_dir.glob("*.txt")} == old
     for text in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
         assert "新导出 0 个串，跳过已有成品 2 个串" in text and "成功 2 / 2" not in text
+        assert "全部跳过" in text and "未更新" in text and "--no-skip-existing" in text and "备份" in text
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -1804,6 +1805,7 @@ def test_cli_skip_counts_exclude_new_and_incomplete_threads(out_dir, monkeypatch
     assert original.read_bytes() == b"keep"
     for text in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
         assert "跳过已有成品 1 个串" in text and "成功 2 / 2" not in text
+        assert "全部跳过" not in text and "--no-skip-existing" not in text
         assert ("1 个串缺页" if partial else "新导出 1 个串") in text
 
 
