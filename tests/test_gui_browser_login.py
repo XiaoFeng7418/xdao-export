@@ -492,7 +492,7 @@ def test_start_opens_the_browser_and_returns_the_userhash(
                 seen.append(session)
         return dialog.userhash is not None
 
-    assert _wait_for(root_window, ready), "没能从浏览器读到 userhash"
+    assert _wait_for(root_window, ready), "未从浏览器读取到 userhash"
     assert dialog.userhash == FAKE_USERHASH
     # 确认客户端也已更新，以免界面显示成功后请求仍以匿名身份发出。
     assert _wait_for(root_window, lambda: not dialog.winfo_exists())
@@ -501,7 +501,7 @@ def test_start_opens_the_browser_and_returns_the_userhash(
     # CDPSession 需要 WebSocket 端点，不能直接连接 /json/list。
     assert session.ws_url.startswith(f"ws://127.0.0.1:{FAKE_PORT}/devtools/browser")
     assert session.closed
-    assert browser_shim.processes, "浏览器进程没有被启动过"
+    assert browser_shim.processes, "未启动浏览器进程"
     assert all(process.returncode is not None for process in browser_shim.processes)
     assert browser_shim.processes[-1].terminated
 
@@ -524,11 +524,11 @@ def test_stale_cookie_from_the_browser_is_not_reported_as_a_success(
             session.cookies = [{"name": "userhash", "value": FAKE_USERHASH}]
         return "X 岛未确认登录" in dialog.tip_var.get()
 
-    assert _wait_for(root_window, saw_note), f"界面上没说清饼干不认：{dialog.status_var.get()!r}"
+    assert _wait_for(root_window, saw_note), f"缺少登录验证失败提示：{dialog.status_var.get()!r}"
     # 验证失败后保留对话框，登录结果仍为空。
-    assert dialog.winfo_exists(), "饼干不认却把窗口关了"
-    assert dialog.userhash is None, "饼干不认却把 userhash 交出去了"
-    assert asked and asked[0] == FAKE_USERHASH, f"压根没问过服务端：{asked!r}"
+    assert dialog.winfo_exists(), "验证失败后应保留登录窗口"
+    assert dialog.userhash is None, "不应返回未通过验证的 userhash"
+    assert asked and asked[0] == FAKE_USERHASH, f"服务端验证请求不符合预期：{asked!r}"
 
 
 class _AskClient:
@@ -559,8 +559,8 @@ def test_verify_userhash_live_asks_the_cookie_page_with_that_cookie():
     # 使用模块导入时保留的函数引用。自动夹具已将 gui.verify_userhash_live 替换为模拟函数。
     live = real_verify_userhash_live
 
-    assert live(fake, FAKE_USERHASH) is None, "饼干没问题时不该报警"
-    assert fake.imported == [FAKE_USERHASH], "验之前得先把这块饼干装进客户端"
+    assert live(fake, FAKE_USERHASH) is None, "有效饼干不应触发警告"
+    assert fake.imported == [FAKE_USERHASH], "验证前应先向客户端导入饼干"
     assert fake.urls == [f"{_AskClient.SITE}/Member/User/Cookie/index.html"], fake.urls
 
     # 跳转回登录页表示站点未接受当前登录状态。
@@ -593,7 +593,7 @@ def test_the_dialog_asks_the_server_before_calling_it_a_success():
         and isinstance(node.func, ast.Name)
         and node.func.id == "verify_userhash_live"
     ]
-    assert len(calls) == 1, f"产品代码里应该有且只有一处调用，实际 {len(calls)} 处"
+    assert len(calls) == 1, f"预期只有 1 处调用，实际有 {len(calls)} 处"
     assert [ast.unparse(arg) for arg in calls[0].args] == ["self.client", "value"], ast.unparse(
         calls[0]
     )
@@ -646,7 +646,7 @@ def test_explicit_browser_in_the_settings_is_the_one_that_gets_used(
     assert dialog._browser is not None
     assert Path(dialog._browser.info.path) == chosen
     assert f"浏览器：{dialog._browser.info.name}" in dialog.browser_note_var.get()
-    assert shim.processes, "浏览器进程没有被启动过"
+    assert shim.processes, "未启动浏览器进程"
 
 
 def test_closing_the_window_stops_the_thread_the_session_and_the_browser(
@@ -654,21 +654,21 @@ def test_closing_the_window_stops_the_thread_the_session_and_the_browser(
 ):
     """关闭对话框应取消登录并清理线程、CDP 会话和浏览器进程。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     thread = dialog._thread
     process = browser_shim.processes[-1]
     session = _dialog_sessions()[0]
     assert thread is not None and thread.is_alive()
 
     handler = dialog.protocol("WM_DELETE_WINDOW")
-    assert handler, "关窗没有接到取消回调上"
+    assert handler, "关闭窗口未触发取消回调"
     dialog.tk.call(handler)  # 模拟点击窗口关闭按钮
 
     assert not dialog.winfo_exists()
-    assert session.closed, "CDP 会话没关"
-    assert all(item.closed for item in _FakeSession.instances), "还有 CDP 会话没关"
-    assert process.terminated, "浏览器进程没被结束"
-    assert not thread.is_alive(), "后台线程还在跑"
+    assert session.closed, "CDP 会话未关闭"
+    assert all(item.closed for item in _FakeSession.instances), "存在未关闭的 CDP 会话"
+    assert process.terminated, "浏览器进程未退出"
+    assert not thread.is_alive(), "后台线程未退出"
     assert dialog._ui_job is None
 
 
@@ -696,17 +696,17 @@ def test_pasting_a_cookie_while_the_browser_starts_leaves_no_orphan_process(
     )
     dialog = open_dialog()
 
-    assert shim.popen_entered.wait(timeout=10.0), "后台线程没走到起进程那一步"
+    assert shim.popen_entered.wait(timeout=10.0), "后台线程未调用进程启动接口"
     main_thread = threading.get_ident()
     # 取消会经 _shutdown() 和 _release() 清空 dialog._thread，须先保存引用以便 join。
     thread = dialog._thread
-    assert thread is not None, "对话框没有后台线程"
+    assert thread is not None, "登录窗口缺少后台线程"
 
     dialog._manual_userhash()  # 进程尚未创建，主线程无法清理
 
     assert dialog.userhash == FAKE_USERHASH
     assert dialog._stop.is_set()
-    assert not shim.processes, "取消时进程还不该被拉起来"
+    assert not shim.processes, "取消时浏览器进程尚不应启动"
     assert _wait_for(root_window, lambda: not dialog.winfo_exists())
 
     release.set()  # 允许进程启动，触发后台线程的取消检查
@@ -714,9 +714,9 @@ def test_pasting_a_cookie_while_the_browser_starts_leaves_no_orphan_process(
     assert _wait_for(root_window, lambda: bool(shim.processes), timeout=10.0)
     # 直接 join 后台线程，避免 Tk 轮询争用执行时间。确认线程退出后再检查清理结果。
     thread.join(timeout=30.0)
-    assert not thread.is_alive(), "后台线程没在收尾——进程可能真成了孤儿"
+    assert not thread.is_alive(), "取消后后台线程未退出"
     assert all(process.returncode is not None for process in shim.processes)
-    assert any(tid != main_thread for tid in stops), "收尾必须发生在后台线程上"
+    assert any(tid != main_thread for tid in stops), "应在后台线程清理浏览器进程"
 
 
 def test_user_closing_the_browser_window_offers_a_reopen(
@@ -724,7 +724,7 @@ def test_user_closing_the_browser_window_offers_a_reopen(
 ):
     """用户关闭浏览器后，对话框应提示下一步并允许重试。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
 
     browser_shim.processes[-1].exit(1)
 
@@ -741,7 +741,7 @@ def test_leaf_cookie_comes_over_http_without_touching_the_users_tab(
 ):
     """HTTP 请求返回有效结果时，登录应完成且当前标签页保持不变。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.pages = {}
     # 模拟已登录的浏览器会话。
@@ -756,10 +756,10 @@ def test_leaf_cookie_comes_over_http_without_touching_the_users_tab(
     )
     assert _wait_for(
         root_window, lambda: dialog.userhash == FAKE_USERHASH, timeout=10.0
-    ), "HTTP 那条路领到的饼干没被采纳"
+    ), "未使用 HTTP 请求返回的饼干"
     assert not [
         url for url in session.navigations if "/Cookie/" in url
-    ], f"程序动了用户的标签页：{session.navigations}"
+    ], f"登录期间不应切换页面：{session.navigations}"
     assert _wait_for(root_window, lambda: not dialog.winfo_exists())
 
 
@@ -788,10 +788,10 @@ def test_leaf_cookie_does_not_steal_the_page_while_the_login_form_is_open(
             and "登录" in dialog.hint_var.get()
         )
 
-    assert _wait_for(root_window, on_the_form), "诊断行没有写出来"
+    assert _wait_for(root_window, on_the_form), "未显示登录诊断"
     session = _dialog_sessions()[0]
-    assert login_url in session.navigations, "没把标签页带到登录页"
-    assert list_url not in session.navigations, "用户还在登录页，程序却把页面拖走了"
+    assert login_url in session.navigations, "未打开登录页"
+    assert list_url not in session.navigations, "等待登录时不应离开登录页"
     assert "登录" in dialog.hint_var.get()
     dialog._on_cancel()
 
@@ -801,7 +801,7 @@ def test_the_dialog_never_navigates_the_users_tab(
 ):
     """多轮等待期间持续读取 Cookie，避免反复导航打断用户操作。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.pages = {}
     session.cookies = []
@@ -809,14 +809,14 @@ def test_the_dialog_never_navigates_the_users_tab(
     reads = len(session.cookie_reads)
     assert _wait_for(
         root_window, lambda: len(session.cookie_reads) > reads + 5, timeout=10.0
-    ), "后面几轮连饼干罐都不读了"
+    ), "后续轮询未继续读取饼干"
     assert not [
         url for url in session.navigations if "/Cookie/" in url
-    ], f"程序动了用户的标签页：{session.navigations}"
+    ], f"登录期间不应切换页面：{session.navigations}"
     # 主线程消费队列后才会更新 hint_var，需单独等待提示出现。
     assert _wait_for(
         root_window, lambda: bool(dialog.hint_var.get()), timeout=10.0
-    ), "诊断行没有写出来"
+    ), "未显示登录诊断"
     dialog._on_cancel()
 
 
@@ -834,7 +834,7 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
         "ids": [],
     }
 
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.pages = {login_url: login_page}
     session.cookies = []
@@ -843,14 +843,14 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
     # 明确等待登录页提示，避免把其他非空消息当作目标状态。
     assert _wait_for(
         root_window, lambda: "页面停在登录页" in dialog.hint_var.get(), timeout=10.0
-    ), f"诊断行没写出「还没登录」：{dialog.hint_var.get()!r}"
+    ), f"诊断未显示页面仍停在登录页：{dialog.hint_var.get()!r}"
     assert _wait_for(
         root_window, lambda: len(session.cookie_reads) > 6, timeout=10.0
-    ), "轮询没跑起来"
+    ), "未持续轮询浏览器饼干"
     session = _dialog_sessions()[0]
     assert not [
         url for url in session.navigations if "/Cookie/" in url
-    ], "用户还在登录页，程序却把页面拖走了"
+    ], "等待登录时不应离开登录页"
     assert "还没登录" in dialog.hint_var.get()
 
     # 只更新一次模拟登录状态，防止测试反复重设地址，干扰对话框自身的页面判断。
@@ -869,10 +869,10 @@ def test_login_finished_late_still_gets_a_chance_to_apply_the_cookie(
 
     assert _wait_for(
         root_window, lambda: dialog.userhash == FAKE_USERHASH, timeout=10.0
-    ), "登录晚了就领不到饼干了"
+    ), "延迟登录后未读取到饼干"
     assert not [
         url for url in _dialog_sessions()[0].navigations if "/Cookie/" in url
-    ], "登录成功之后程序又去动用户的标签页了"
+    ], "登录成功后不应切换页面"
 
 
 def test_timeout_message_lists_the_steps_the_program_tried(
@@ -885,7 +885,7 @@ def test_timeout_message_lists_the_steps_the_program_tried(
     dialog = open_dialog()
     login_url = browser_login.LOGIN_URL
 
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.pages = {
         login_url: {
@@ -900,7 +900,7 @@ def test_timeout_message_lists_the_steps_the_program_tried(
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window, lambda: "还没登录" in dialog.hint_var.get(), timeout=5.0
-    ), "第一句诊断没出来"
+    ), "未显示未登录提示"
 
     assert _wait_for(
         root_window, lambda: "登录超时" in dialog.status_var.get(), timeout=10.0
@@ -918,7 +918,7 @@ def test_the_dialog_keeps_working_after_the_http_path_fails(
 ):
     """HTTP 请求失败后应保留诊断，继续轮询且不打断当前页面。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.pages = {}
     session.cookies = [
@@ -934,14 +934,14 @@ def test_the_dialog_keeps_working_after_the_http_path_fails(
     )
     assert _wait_for(
         root_window, lambda: "服务端说" in dialog.http_var.get(), timeout=10.0
-    ), "HTTP 那条路说了什么，界面上一句都没有"
+    ), "未显示站点请求结果"
     reads = len(session.cookie_reads)
     assert _wait_for(
         root_window, lambda: len(session.cookie_reads) > reads + 3, timeout=10.0
-    ), "失败之后就不再试了"
+    ), "请求失败后未继续轮询"
     assert not [
         url for url in session.navigations if "/Cookie/" in url
-    ], f"程序动了用户的标签页：{session.navigations}"
+    ], f"登录期间不应切换页面：{session.navigations}"
     dialog._on_cancel()
 
 
@@ -953,10 +953,10 @@ def test_every_round_reselects_the_tab_before_reading_it(
 ):
     """每轮读取前重新选择标签页，避免用户切换或关闭标签页后仍读取旧页面。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     assert _wait_for(root_window, lambda: session.retargets > 3, timeout=10.0), (
-        "轮询没在每轮开头重挑标签"
+        "每次轮询应重新选择标签页"
     )
     dialog._on_cancel()
 
@@ -977,22 +977,22 @@ def test_every_round_pins_the_banner_to_the_watched_tab(
         ),
     )
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     assert _wait_for(root_window, lambda: len(banners) >= 3, timeout=10.0), (
-        "横幅没有每轮都插"
+        "每次轮询应更新登录横幅"
     )
     assert all(item[0] is session for item in banners), (
         "横幅应固定在当前读取的标签上。"
     )
     stamps = {stamp for _unused, stamp, _port in banners}
-    assert len(stamps) == 1, f"一趟尝试里窗口号换了：{stamps}"
+    assert len(stamps) == 1, f"同一次登录的窗口号发生变化：{stamps}"
     assert re.fullmatch(r"[0-9A-F]{4}", stamps.pop()), f"窗口号不是 4 位十六进制：{stamps}"
     # 如提供端口，端口号应与当前浏览器一致。
     ports = {port for _unused, _stamp, port in banners}
-    assert len(ports) == 1, f"同一趟里端口变了：{ports}"
+    assert len(ports) == 1, f"同一次登录的调试端口发生变化：{ports}"
     port = ports.pop()
-    assert port is None or (isinstance(port, int) and port > 0), f"端口不对劲：{port!r}"
+    assert port is None or (isinstance(port, int) and port > 0), f"调试端口无效：{port!r}"
     dialog._on_cancel()
 
 
@@ -1012,26 +1012,26 @@ def test_a_leaf_round_without_userhash_writes_the_forensics_line(
     monkeypatch.setattr(browser_login, "jar_forensics", fake_forensics)
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: any(line.startswith("登录诊断：") for line in logged),
         timeout=10.0,
-    ), f"对账行没进运行日志：{logged}"
+    ), f"运行日志缺少登录诊断：{logged}"
     assert all(item[0] is session for item in calls), (
         "对账应读取当前附着的标签。"
     )
     line = next(text for text in logged if text.startswith("登录诊断："))
     assert "PHPSESSID" in line
-    assert "abc123" not in line, "对账行漏了饼干值"
-    assert all(tag for _unused, tag, _link in calls), "对账没拿到罐子（profile 目录名）标签"
+    assert "abc123" not in line, "登录诊断不应包含饼干值"
+    assert all(tag for _unused, tag, _link in calls), "登录诊断缺少浏览器配置目录名"
     # 端口标签用于区分不同浏览器实例。
     assert all(link.startswith("端口") for _unused, _tag, link in calls), (
-        f"对账没拿到接=端口标签：{[c[2] for c in calls]}"
+        f"登录诊断缺少端口标签：{[c[2] for c in calls]}"
     )
-    assert "挂=" not in dialog.http_var.get(), "对账不该挤进 HTTP 那一行"
+    assert "挂=" not in dialog.http_var.get(), "登录诊断不应显示在站点响应中"
     # 多轮读取结果相同时只记录一次，避免重复日志。
     _pump(root_window, 0.6)
     assert sum(1 for text in logged if text.startswith("登录诊断：")) == 1, logged
@@ -1053,17 +1053,17 @@ def test_a_userhash_found_in_another_window_is_used_and_named(
 
     monkeypatch.setattr(browser_login, "userhash_across_windows", fake_across)
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: "其他登录窗口检测到登录信息" in dialog.hint_var.get(),
         timeout=15.0,
-    ), f"逐窗找到的 userhash 没被认下来：{dialog.hint_var.get()!r}"
-    assert asked, "逐窗读一次都没被问过"
-    assert "端口7002" in dialog.hint_var.get(), "没点名 userhash 在哪一扇窗里"
-    assert "D-9691%04%02abc" not in dialog.hint_var.get(), "对话框里漏了饼干值"
+    ), f"未提示其他窗口已登录：{dialog.hint_var.get()!r}"
+    assert asked, "未检查其他登录窗口"
+    assert "端口7002" in dialog.hint_var.get(), "提示缺少已登录窗口的端口号"
+    assert "D-9691%04%02abc" not in dialog.hint_var.get(), "对话框不应显示饼干值"
     dialog._on_cancel()
 
 
@@ -1089,20 +1089,20 @@ def test_the_forensics_line_gets_the_mute_and_shared_jar_hints(
     )
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: any(line.startswith("登录诊断：") for line in logged),
         timeout=15.0,
-    ), f"对账行没进运行日志：{logged}"
-    assert seen, "对账一次都没被叫过"
+    ), f"运行日志缺少登录诊断：{logged}"
+    assert seen, "未调用登录诊断"
     assert all(item.get("stale_tag") == "browser-profile-8-9" for item in seen), (
-        f"哑窗那一段没传下去：{[item.get('stale_tag') for item in seen]}"
+        f"未传入无响应窗口的标识：{[item.get('stale_tag') for item in seen]}"
     )
     assert all(item.get("procs_tag") == "2" for item in seen), (
-        f"同罐进程数没传下去：{[item.get('procs_tag') for item in seen]}"
+        f"同一配置目录的进程数有误：{[item.get('procs_tag') for item in seen]}"
     )
     line = next(text for text in logged if text.startswith("登录诊断："))
     assert "哑窗=browser-profile-8-9" in line, line
@@ -1125,18 +1125,18 @@ def test_a_userhash_found_in_another_jar_is_used_and_named(
 
     monkeypatch.setattr(browser_login, "userhash_across_contexts", fake_aside)
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: "其他浏览器上下文检测到登录信息" in dialog.hint_var.get(),
         timeout=15.0,
-    ), f"别路找到的 userhash 没被认下来：{dialog.hint_var.get()!r}"
-    assert asked, "浏览器级那一问一次都没被问过"
-    assert asked[0].startswith("ws://"), f"问的不是浏览器级端点：{asked[0]!r}"
-    assert "上下文3f2a1b" in dialog.hint_var.get(), "没点名 userhash 在哪一份罐里"
-    assert "D-9691%04%02abc" not in dialog.hint_var.get(), "对话框里漏了饼干值"
+    ), f"未提示其他浏览器上下文已登录：{dialog.hint_var.get()!r}"
+    assert asked, "未检查浏览器上下文"
+    assert asked[0].startswith("ws://"), f"浏览器级端点有误：{asked[0]!r}"
+    assert "上下文3f2a1b" in dialog.hint_var.get(), "提示缺少已登录的浏览器上下文标识"
+    assert "D-9691%04%02abc" not in dialog.hint_var.get(), "对话框不应显示饼干值"
     dialog._on_cancel()
 
 
@@ -1161,17 +1161,17 @@ def test_the_forensics_line_names_the_other_jars(
     )
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: any(line.startswith("登录诊断：") for line in logged),
         timeout=15.0,
-    ), f"对账行没进运行日志：{logged}"
-    assert seen, "对账一次都没被叫过"
+    ), f"运行日志缺少登录诊断：{logged}"
+    assert seen, "未调用登录诊断"
     assert all("上下文3f2a1b" in str(item.get("contexts_tag", "")) for item in seen), (
-        f"别路那一段没传下去：{[item.get('contexts_tag') for item in seen]}"
+        f"缺少浏览器上下文标识：{[item.get('contexts_tag') for item in seen]}"
     )
     line = next(text for text in logged if text.startswith("登录诊断："))
     assert "别路=上下文3f2a1b" in line, line
@@ -1212,24 +1212,24 @@ def test_the_forensics_line_names_every_window_and_the_jar_path(
     )
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: any(line.startswith("登录诊断：") for line in logged),
         timeout=15.0,
-    ), f"对账行没进运行日志：{logged}"
+    ), f"运行日志缺少登录诊断：{logged}"
     tags = [str(item.get("pages_tag", "")) for item in seen]
     assert tags and all(
         "第1扇（上下文3f2a1b）" in tag and "第2扇（默认）" in tag for tag in tags
-    ), f"窗口那一段没传下去：{tags}"
+    ), f"诊断缺少窗口或上下文标识：{tags}"
     paths = [str(item.get("jar_path", "")) for item in seen]
-    assert paths and all(path for path in paths), f"罐路径没传下去：{paths}"
+    assert paths and all(path for path in paths), f"诊断缺少浏览器配置路径：{paths}"
     assert all(
         Path(path).name == str(item.get("jar_tag"))
         for path, item in zip(paths, seen, strict=True)
-    ), f"罐路径和罐名对不上：{list(zip(paths, [i.get('jar_tag') for i in seen], strict=True))}"
+    ), f"配置路径与目录名不匹配：{list(zip(paths, [i.get('jar_tag') for i in seen], strict=True))}"
     line = next(text for text in logged if text.startswith("登录诊断："))
     assert "窗口=第1扇（上下文3f2a1b）" in line, line
     dialog._on_cancel()
@@ -1249,17 +1249,17 @@ def test_the_shared_jar_count_is_written_even_when_it_is_zero(
     # 自动夹具将 profile_process_pids 的结果设为空列表。
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: any(line.startswith("登录诊断：") for line in logged),
         timeout=15.0,
-    ), f"对账行没进运行日志：{logged}"
-    assert seen, "对账一次都没被叫过"
+    ), f"运行日志缺少登录诊断：{logged}"
+    assert seen, "未调用登录诊断"
     assert all(item.get("procs_tag") == "0" for item in seen), (
-        f"数为 0 时没写这一段：{[item.get('procs_tag') for item in seen]}"
+        f"未记录零进程数：{[item.get('procs_tag') for item in seen]}"
     )
     line = next(text for text in logged if text.startswith("登录诊断："))
     assert "同罐进程=0" in line, line
@@ -1313,9 +1313,9 @@ def test_the_watch_banner_is_taken_off_once_the_userhash_lands(
             session.cookies = [{"name": "userhash", "value": FAKE_USERHASH}]
         return dialog.userhash is not None
 
-    assert _wait_for(root_window, ready), "没能从浏览器读到 userhash"
+    assert _wait_for(root_window, ready), "未从浏览器读取到 userhash"
     assert _wait_for(root_window, lambda: bool(removed), timeout=10.0), (
-        "拿到 userhash 了，横条却没摘"
+        "读取到 userhash 后未移除登录横幅"
     )
     assert all(item is _dialog_sessions()[0] for item in removed), (
         "应从当前读取的标签移除横幅。"
@@ -1330,10 +1330,10 @@ def test_the_census_note_lands_in_the_log_and_not_the_dialog(
     monkeypatch.setattr(browser_login, "live_browser_dirs", lambda profile: [])
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     assert _wait_for(
         root_window, lambda: any("开窗前普查" in line for line in logged), timeout=10.0
-    ), f"普查那句没进运行日志：{logged!r}"
+    ), f"运行日志缺少启动前的窗口检查结果：{logged!r}"
     assert not dialog.failure, dialog.failure
     assert "开窗前普查" not in dialog.status_var.get()
     assert "开窗前普查" not in dialog.hint_var.get()
@@ -1351,12 +1351,12 @@ def test_the_status_line_always_carries_the_window_number(
         lambda session, stamp="": banners.append((session, stamp)) or "added",
     )
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(banners), timeout=10.0), "横幅没插上"
+    assert _wait_for(root_window, lambda: bool(banners), timeout=10.0), "未显示登录横幅"
     stamp = banners[0][1]
     assert re.fullmatch(r"[0-9A-F]{4}", stamp), stamp
     assert _wait_for(
         root_window, lambda: stamp in dialog.status_var.get(), timeout=10.0
-    ), f"界面上没报窗口号：{dialog.status_var.get()!r}"
+    ), f"界面未显示窗口号：{dialog.status_var.get()!r}"
     dialog._on_cancel()
 
 
@@ -1365,7 +1365,7 @@ def test_one_flaky_read_retries_instead_of_killing_the_wait(
 ):
     """短暂读取失败后应继续选择标签页，并在连接恢复后完成登录。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.read_error = browser_login.BrowserLoginError("调试连接断了（演一下）")
 
@@ -1376,8 +1376,8 @@ def test_one_flaky_read_retries_instead_of_killing_the_wait(
             session.cookies = [{"name": "userhash", "value": FAKE_USERHASH}]
         return dialog.userhash == FAKE_USERHASH
 
-    assert _wait_for(root_window, recovered, timeout=10.0), "一次读挂就把等待掐死了"
-    assert session.retargets >= 2, "缓过来之前没重挑过标签"
+    assert _wait_for(root_window, recovered, timeout=10.0), "读取失败后未恢复轮询"
+    assert session.retargets >= 2, "读取失败后未重新选择标签页"
     assert _wait_for(root_window, lambda: not dialog.winfo_exists())
 
 
@@ -1401,9 +1401,9 @@ def test_the_live_check_speaks_with_the_browsers_own_user_agent(
             session.cookies = [{"name": "userhash", "value": FAKE_USERHASH}]
         return dialog.userhash is not None
 
-    assert _wait_for(root_window, ready), "没能从浏览器读到 userhash"
-    assert seen, "没验过饼干"
-    assert set(seen) == {"Edg/140.0"}, f"验饼干时客户端的 UA 不是浏览器那一张：{seen}"
+    assert _wait_for(root_window, ready), "未从浏览器读取到 userhash"
+    assert seen, "未验证饼干"
+    assert set(seen) == {"Edg/140.0"}, f"验证请求未使用浏览器的 User-Agent：{seen}"
 
 
 def test_the_wait_extends_itself_while_the_browser_is_still_open(
@@ -1414,17 +1414,17 @@ def test_the_wait_extends_itself_while_the_browser_is_still_open(
     monkeypatch.setattr(gui, "BROWSER_LOGIN_EXTRA_ROUNDS", 2)
     dialog = open_dialog()
     started = time.monotonic()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     assert _wait_for(
         root_window,
         lambda: "登录超时" in dialog.status_var.get(),
         timeout=15.0,
-    ), "续等用完也没报超时"
+    ), "延长等待结束后未提示超时"
     waited = time.monotonic() - started
     # 首轮与两次延长等待各 0.6 秒，总计至少 1.8 秒。
-    assert waited > 3 * 0.6, f"没续等，只等了 {waited:.1f} 秒就撒手"
+    assert waited > 3 * 0.6, f"等待时间过短，实际仅 {waited:.1f} 秒"
     # 上限为 Tk 事件循环和线程调度预留余量，避免高负载下产生误报。
-    assert waited < 4 * 0.6 + 6.0, f"续等越过了上限：{waited:.1f} 秒"
+    assert waited < 4 * 0.6 + 6.0, f"等待时间超过上限：{waited:.1f} 秒"
 
 
 def test_the_diagnosis_joins_what_the_program_learned() -> None:
@@ -1449,7 +1449,7 @@ def test_the_failure_reason_carries_the_diagnosis(
 ):
     """对话框记录的失败原因应包含关闭前的浏览器诊断和站点响应。"""
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [
         {"name": "PHPSESSID", "value": "abc123"},
@@ -1464,19 +1464,19 @@ def test_the_failure_reason_carries_the_diagnosis(
     )
     assert _wait_for(
         root_window, lambda: dialog._http_note != "", timeout=10.0
-    ), "HTTP 那条路还没留下说法"
+    ), "未记录站点请求结果"
 
     # 暂停后续请求，避免测试线程设置 read_error 前，下一轮轮询已经覆盖目标诊断。
     monkeypatch.setattr(gui, "BROWSER_LEAF_SECONDS", 1e9)
     assert _wait_for(
         root_window, lambda: "浏览器饼干" in dialog._jar_note, timeout=10.0
-    ), f"诊断里没留下好罐子名单：{dialog._jar_note!r}"
+    ), f"诊断缺少浏览器饼干信息：{dialog._jar_note!r}"
 
     # 模拟持续读取失败，检查写入运行日志的最终失败原因。
     for item in _dialog_sessions():
         item.read_error = browser_login.BrowserLoginError("调试连接断了")
 
-    assert _wait_for(root_window, lambda: bool(dialog.failure), timeout=10.0), "没写 failure"
+    assert _wait_for(root_window, lambda: bool(dialog.failure), timeout=10.0), "未记录登录失败原因"
     failure = dialog.failure
     assert "调试连接断了" in failure, failure
     assert failure.count("\n浏览器饼干") == 1, failure
@@ -1597,7 +1597,7 @@ def test_read_userhash_falls_back_to_the_whole_jar_and_says_so() -> None:
     value, note = gui.BrowserLoginDialog._read_userhash(browser_login, session)
     assert value == "D-9691%04%02ab"
     assert "补充读取" in note and "www.nmbxd1.com" in note and "/Member" in note, note
-    assert session.all_reads >= 1, "漏了就该去问整罐"
+    assert session.all_reads >= 1, "按地址读取失败后应检查所有饼干"
 
     # 直接读取成功时应跳过补充读取，并保留空诊断。
     class _Direct(_Session):
@@ -1626,7 +1626,7 @@ def test_the_http_verdict_gets_its_own_line_and_the_log(
 
     monkeypatch.setattr(browser_login, "apply_leaf_cookie_over_http", fake_http)
 
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     session.pages = {home: {"url": home, "login": False, "jump": "", "kind": "other", "ids": []}}
@@ -1634,7 +1634,7 @@ def test_the_http_verdict_gets_its_own_line_and_the_log(
 
     assert _wait_for(
         root_window, lambda: verdict in dialog.http_var.get(), timeout=10.0
-    ), f"那条路的结论没进它自己那一行：{dialog.http_var.get()!r}"
+    ), f"站点响应缺少验证结果：{dialog.http_var.get()!r}"
     assert dialog.http_var.get().startswith("站点响应："), dialog.http_var.get()
     assert any(verdict in line for line in logged), logged
 
@@ -1690,7 +1690,7 @@ def test_try_leaf_cookie_http_tries_even_a_bare_anonymous_jar() -> None:
     """只有匿名会话标识时也应尝试请求，避免仅凭 Cookie 名称判断登录状态。"""
     backend = _HttpLeafBackend([{"name": "PHPSESSID", "value": "abc123"}], detail="没权限")
     assert gui.BrowserLoginDialog._try_leaf_cookie_http(backend, object()) == (None, "没权限")
-    assert backend.handed, "罐里只有匿名会话号，程序却一次都没试"
+    assert backend.handed, "仅有匿名会话时也应尝试站点请求"
 
 
 def test_try_leaf_cookie_http_tries_anyway_when_the_jar_looks_logged_in() -> None:
@@ -1702,7 +1702,7 @@ def test_try_leaf_cookie_http_tries_anyway_when_the_jar_looks_logged_in() -> Non
     assert gui.BrowserLoginDialog._try_leaf_cookie_http(
         backend, object()
     ) == (FAKE_USERHASH, "")
-    assert backend.handed, "罐里登录着，却没去领饼干"
+    assert backend.handed, "已登录时应尝试获取饼干"
 
 
 def test_try_leaf_cookie_http_does_not_connect_while_the_jar_is_empty() -> None:
@@ -1712,7 +1712,7 @@ def test_try_leaf_cookie_http_does_not_connect_while_the_jar_is_empty() -> None:
         None,
         gui.BROWSER_HTTP_NO_COOKIES_NOTE,
     )
-    assert backend.handed == [], "罐里是空的却照样去连了站点"
+    assert backend.handed == [], "无饼干时应跳过站点请求"
 
 
 def test_try_leaf_cookie_http_hands_the_whole_jar_over() -> None:
@@ -1737,7 +1737,7 @@ def test_try_leaf_cookie_http_rejects_a_value_that_is_not_a_userhash() -> None:
     assert value is None
     assert "userhash 格式无效" in detail, detail
     assert "个字符" in detail, detail
-    assert secret not in detail, f"诊断里把值本身写出来了：{detail}"
+    assert secret not in detail, f"诊断不应包含返回值原文：{detail}"
 
 
 def test_try_leaf_cookie_http_accepts_a_value_with_high_bytes() -> None:
@@ -1760,7 +1760,7 @@ def test_describe_value_shape_never_prints_the_value() -> None:
     """格式描述只包含字符统计和首字符类别，不得显示原值。"""
     text = gui._describe_value_shape("D-%91%04%02%12")
     assert "个字符" in text and "个非 ASCII" in text and "个百分号" in text
-    assert "D-" not in text, f"形状描述里漏出了值本身：{text}"
+    assert "D-" not in text, f"格式说明不应包含返回值原文：{text}"
     assert gui._describe_value_shape("") == "0 个字符，0 个非 ASCII，0 个百分号，开头是非字母数字"
 
 
@@ -1963,11 +1963,11 @@ def test_http_leaf_cookie_rescues_a_tab_parked_on_the_login_form(
             ]
         return dialog.userhash is not None
 
-    assert _wait_for(root_window, ready), "罐里登录着、页面停在登录页时又卡住了"
+    assert _wait_for(root_window, ready), "页面仍在登录页时未识别已有登录状态"
     session = _dialog_sessions()[0]
-    assert handed, "没把罐里的饼干交给 HTTP 那条路"
+    assert handed, "站点请求未收到浏览器饼干"
     aside = [url for url in session.navigations if url != login_url]
-    assert aside == [], f"走了 HTTP 却还是动了用户的标签页：{aside}"
+    assert aside == [], f"发送站点请求时不应切换页面：{aside}"
     assert dialog.userhash == FAKE_USERHASH
     assert _wait_for(root_window, lambda: not dialog.winfo_exists())
 
@@ -1991,7 +1991,7 @@ def test_http_leaf_cookie_detail_reaches_the_timeout_message(
         lambda cookies, **kwargs: browser_login.LeafCookie(None, marker),
     )
 
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [
         {"name": "PHPSESSID", "value": "abc123"},
@@ -2027,7 +2027,7 @@ def test_the_http_path_is_throttled_by_time_not_by_the_jar(
 
     monkeypatch.setattr(browser_login, "apply_leaf_cookie_over_http", fake_http)
 
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [
         {"name": "PHPSESSID", "value": "abc123"},
@@ -2036,17 +2036,17 @@ def test_the_http_path_is_throttled_by_time_not_by_the_jar(
     session.pages = {home: {"url": home, "login": False, "jump": "", "kind": "other", "ids": []}}
     session.current_url_value = home
 
-    assert _wait_for(root_window, lambda: bool(calls), timeout=10.0), "第一轮就没去试 HTTP"
+    assert _wait_for(root_window, lambda: bool(calls), timeout=10.0), "首次轮询未发起站点请求"
     # 测试每 0.15 秒轮询一次。1 秒内可覆盖多次轮询，但尚未达到 30 秒的重试间隔。
     _pump(root_window, 1.0)
-    assert len(calls) == 1, f"节流窗口之内连了 {len(calls)} 次站点"
+    assert len(calls) == 1, f"限流期间共发起 {len(calls)} 次站点请求"
 
     # 模拟登录状态变化，无需等待重试间隔结束。
     session.cookies = [
         {"name": "PHPSESSID", "value": "abc123"},
         {"name": "memberUserspapapa", "value": "logged-in-for-real"},
     ]
-    assert _wait_for(root_window, lambda: len(calls) >= 2, timeout=10.0), "罐头变了却没再试"
+    assert _wait_for(root_window, lambda: len(calls) >= 2, timeout=10.0), "饼干变化后未重试站点请求"
 
 
 def test_the_http_path_keeps_trying_even_when_nothing_changes(
@@ -2067,7 +2067,7 @@ def test_the_http_path_keeps_trying_even_when_nothing_changes(
 
     monkeypatch.setattr(browser_login, "apply_leaf_cookie_over_http", fake_http)
 
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [
         {"name": "PHPSESSID", "value": "abc123"},
@@ -2077,7 +2077,7 @@ def test_the_http_path_keeps_trying_even_when_nothing_changes(
     session.current_url_value = home
 
     assert _wait_for(root_window, lambda: len(calls) >= 3, timeout=10.0), (
-        f"罐头一直没变，只试了 {len(calls)} 次 —— 真机上这就是「什么都没留下」"
+        f"饼干未变化时也应定期重试，实际仅请求 {len(calls)} 次"
     )
     # 确认各次请求使用相同数据，排除内容变化触发重试的可能。
     assert all(cookies == calls[0] for cookies in calls), calls
@@ -2138,7 +2138,7 @@ def test_a_two_minute_wait_points_at_the_paste_button(
     assert str(dialog.paste_button.cget("style")) == "Secondary.TButton"
     # 多轮等待只显示一次提醒。
     _pump(root_window, 0.5)
-    assert dialog._paste_nudges == 1, "这句提醒只该说一次"
+    assert dialog._paste_nudges == 1, "粘贴提醒应只显示一次"
     dialog._on_cancel()
 
 
@@ -2253,9 +2253,9 @@ def test_errors_while_reading_cookies_land_in_the_dialog(
             session.read_error = browser_login.BrowserLoginError("调试连接断了")
         return "无法读取浏览器登录状态" in dialog.status_var.get()
 
-    assert _wait_for(root_window, failed), "错误没有落到对话框上"
+    assert _wait_for(root_window, failed), "登录窗口未显示错误信息"
     assert "调试连接断了" in dialog.failure
-    assert dialog.winfo_exists(), "读饼干出错不该把窗口关掉"
+    assert dialog.winfo_exists(), "读取饼干失败后应保留登录窗口"
     assert str(dialog.retry_button.cget("state")) == "normal"
     dialog._on_cancel()
 
@@ -2298,19 +2298,19 @@ def test_the_run_log_keeps_a_live_witness_line(
     )
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
-        lambda: any("现场：" in line for line in logged),
+        lambda: any("轮询诊断：" in line for line in logged),
         timeout=15.0,
-    ), f"「现场」那行没进运行日志：{logged}"
-    line = next(text for text in logged if "现场：" in text)
+    ), f"运行日志缺少轮询诊断：{logged}"
+    line = next(text for text in logged if "轮询诊断：" in text)
     assert "前次轮询耗时" in line, line
     assert "默认=PHPSESSID、memberUserspapapa" in line, line
     assert "上下文2c8811=PHPSESSID" in line, line
-    assert "abc123" not in line, "「现场」那行漏了饼干值"
+    assert "abc123" not in line, "轮询诊断不应包含饼干值"
     dialog._on_cancel()
 
 
@@ -2326,21 +2326,21 @@ def test_the_page_storage_path_is_tried_once_the_page_is_not_the_login_page(
 
     monkeypatch.setattr(browser_login, "userhash_from_page_storage", fake_storage)
     dialog = open_dialog()
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     login_url = f"{browser_login.COOKIE_SITE}/Member/User/Index/login.html"
     session.current_url_value = login_url
     assert not _wait_for(
         root_window, lambda: bool(asked), timeout=3.0
-    ), "页面还停在登录页，不该去问本地存储"
+    ), "登录页不应读取本地存储"
     session.current_url_value = f"{browser_login.COOKIE_SITE}/Member/User/Index/index.html"
-    assert _wait_for(root_window, lambda: bool(asked), timeout=15.0), "登录页之外没问本地存储"
+    assert _wait_for(root_window, lambda: bool(asked), timeout=15.0), "离开登录页后未检查本地存储"
     assert _wait_for(
         root_window,
         lambda: "本地存储" in dialog.hint_var.get(),
         timeout=15.0,
-    ), f"没在提示行里说清这块饼干是从哪找到的：{dialog.hint_var.get()!r}"
+    ), f"提示未注明饼干来自本地存储：{dialog.hint_var.get()!r}"
     dialog._on_cancel()
 
 
@@ -2362,7 +2362,7 @@ def test_the_dump_is_written_early_when_the_page_is_past_the_login(
     monkeypatch.setattr(gui.BrowserLoginDialog, "_write_jar_dump", staticmethod(spy))
     lines: list[str] = []
     dialog = open_dialog(log=lines.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     session.current_url_value = f"{browser_login.COOKIE_SITE}/Member/User/Index/index.html"
@@ -2385,7 +2385,7 @@ def test_the_dump_is_written_early_when_the_page_is_past_the_login(
         root_window,
         lambda: any("登录诊断摘要已保存至" in line for line in lines),
         timeout=5.0,
-    ), f"路径没进运行日志：{where()}"
+    ), f"运行日志缺少诊断摘要路径：{where()}"
     dialog._on_cancel()
 
 
@@ -2404,18 +2404,18 @@ def test_the_jar_path_is_corrected_from_the_process_command_line(
     monkeypatch.setattr(browser_login, "profile_of_process", lambda pid, **kwargs: real_path)
     logged: list[str] = []
     dialog = open_dialog(log=logged.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     assert _wait_for(
         root_window,
         lambda: any(line.startswith("登录诊断：") for line in logged),
         timeout=15.0,
-    ), f"对账行没进运行日志：{logged}"
+    ), f"运行日志缺少登录诊断：{logged}"
     paths = [str(item.get("jar_path", "")) for item in seen]
-    assert paths and all(path == real_path for path in paths), f"罐路径没改准：{paths}"
+    assert paths and all(path == real_path for path in paths), f"配置路径与浏览器实际路径不符：{paths}"
     tags = [str(item.get("jar_tag", "")) for item in seen]
-    assert tags and all(tag == Path(real_path).name for tag in tags), f"罐名没跟上：{tags}"
+    assert tags and all(tag == Path(real_path).name for tag in tags), f"配置目录名与浏览器实际目录不符：{tags}"
     dialog._on_cancel()
 
 
@@ -2434,17 +2434,17 @@ def test_the_stale_cookie_verdict_also_goes_into_the_run_log(
             session.cookies = [{"name": "userhash", "value": FAKE_USERHASH}]
         return any("登录验证：" in line for line in lines)
 
-    assert _wait_for(root_window, saw_it, timeout=15.0), f"验饼干的结论没进运行日志：{lines!r}"
+    assert _wait_for(root_window, saw_it, timeout=15.0), f"运行日志缺少饼干验证结果：{lines!r}"
     assert any(
         gui.BROWSER_STALE_COOKIE_MESSAGE in line for line in lines
-    ), f"日志里没抄下那句原话：{lines!r}"
+    ), f"运行日志缺少饼干失效提示：{lines!r}"
     # 对话框还应显示验证状态，避免用户误以为程序仍在等待登录。
     assert _wait_for(
         root_window,
         lambda: "登录验证未通过" in dialog.hint_var.get(),
         timeout=5.0,
-    ), f"常驻行没说清卡在哪：{dialog.hint_var.get()!r}"
-    assert dialog.winfo_exists(), "饼干不认却把窗口关了"
+    ), f"未显示登录验证失败提示：{dialog.hint_var.get()!r}"
+    assert dialog.winfo_exists(), "验证失败后应保留登录窗口"
     dialog._on_cancel()
 
 
@@ -2464,7 +2464,7 @@ def test_closing_the_window_before_the_timeout_still_leaves_the_jar_dump(
     monkeypatch.setattr(gui.BrowserLoginDialog, "_write_jar_dump", staticmethod(spy))
     lines: list[str] = []
     dialog = open_dialog(log=lines.append)
-    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "浏览器没起来"
+    assert _wait_for(root_window, lambda: bool(_dialog_sessions())), "未建立浏览器会话"
     session = _dialog_sessions()[0]
     session.cookies = [{"name": "PHPSESSID", "value": "abc123"}]
     _pump(root_window, 0.5)
@@ -2512,16 +2512,16 @@ def test_the_whole_browser_jar_is_carried_before_verifying(
             ]
         return bool(seen)
 
-    assert _wait_for(root_window, landed, timeout=15.0), "核验之前没把整罐装进来"
+    assert _wait_for(root_window, landed, timeout=15.0), "验证前未导入站点会话信息"
     names = {str(item.get("name")) for item in seen[0]}
-    assert {"PHPSESSID", "memberUserspapapa"} <= names, f"会话饼干没带上：{seen[0]!r}"
+    assert {"PHPSESSID", "memberUserspapapa"} <= names, f"导入的会话饼干不完整：{seen[0]!r}"
     jar = {(cookie.name, cookie.domain) for cookie in client._jar}
-    assert ("PHPSESSID", "www.nmbxd1.com") in jar, f"装进去的饼干不在 jar 里：{jar!r}"
+    assert ("PHPSESSID", "www.nmbxd1.com") in jar, f"客户端缺少导入的会话饼干：{jar!r}"
     assert _wait_for(
         root_window,
         lambda: any("项站点会话信息" in line for line in lines),
         timeout=5.0,
-    ), f"运行日志里没说这次是带着整罐走的：{lines!r}"
+    ), f"运行日志缺少会话导入记录：{lines!r}"
     try:
         dialog._on_cancel()
     except tk.TclError:  # pragma: no cover - 登录成功后窗口已关闭
@@ -2534,7 +2534,7 @@ def test_fake_session_covers_every_method_the_library_calls_on_a_session():
     # 先检查调用集合包含已知方法，避免源码匹配失效时遗漏缺失的接口。
     assert {"call", "current_url", "evaluate", "read_cookies"} <= used, used
     missing = sorted(name for name in used if not callable(getattr(_FakeSession, name, None)))
-    assert not missing, f"替身缺了库会调用的方法：{missing}"
+    assert not missing, f"模拟会话缺少被调用的方法：{missing}"
     assert hasattr(_FakeSession, "__enter__") and hasattr(_FakeSession, "__exit__")
 
 
@@ -2552,7 +2552,7 @@ def test_library_does_not_open_its_own_session_while_starting_the_browser(
         Path(tmp_path) / "profile",
     )
     browser.start()
-    assert opened == [], "库在启动浏览器时自己开了 CDP 会话，替身会漏接"
+    assert opened == [], "启动浏览器时不应额外创建 CDP 会话"
     browser.stop()
 
 # ---------- 登录对话框主线程轮询的异常处理 ----------
@@ -2641,7 +2641,7 @@ def test_login_poll_reports_a_cookie_it_cannot_apply() -> None:
     assert dialog.status_var.get() == "无法应用登录饼干。"
     assert "格式不对" in dialog.failure
     assert str(dialog.retry_button.state) == "normal"
-    assert dialog.destroyed == [], "设置失败时不能关窗，用户还得重试"
+    assert dialog.destroyed == [], "设置失败后应保留窗口以便重试"
     assert dialog.scheduled, "窗口保持打开时应继续安排轮询"
 
 
@@ -2664,7 +2664,7 @@ def test_login_poll_survives_a_broken_run_log() -> None:
     dialog = _PollDialog([("forensics", "对账一行"), ("census", "普查一行")], log=broken).run()
 
     assert calls == ["登录诊断：对账一行", "普查一行"]
-    assert dialog.status_var.get() == "", "这两类消息只写日志，不该改状态行"
+    assert dialog.status_var.get() == "", "诊断消息应只写入日志，不应更新状态栏"
 
 
 def test_login_poll_survives_a_destroyed_paste_button() -> None:
