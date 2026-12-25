@@ -695,7 +695,7 @@ class BrowserLoginDialog(BrowserDialogView):
                                 self._queue.put(
                                     (
                                         "forensics",
-                                        f"现场：前次轮询耗时 {int(last_round_seconds)} 秒｜{line}",
+                                        f"轮询诊断：前次轮询耗时 {int(last_round_seconds)} 秒｜{line}",
                                     )
                                 )
                 # 登录页已跳转但验证迟迟没有完成时，保存一次诊断摘要。
@@ -983,11 +983,10 @@ class BrowserLoginDialog(BrowserDialogView):
         ) / 60
         elapsed = f"（已等待 {waited_minutes:.0f} 分钟）" if waited_minutes >= 1 else ""
         lines = [f"登录超时{elapsed}。"]
-        # 检查记录保存站点原文，补上与诊断一致的标签，避免重复显示。
-        records = [
-            f"站点响应：{step}" if diagnosis.endswith(f"站点响应：{step}") else step
-            for step in steps
-        ]
+        records = []
+        for step in steps:
+            labeled = BrowserDialogView._response_text(step)
+            records.append(labeled if diagnosis.endswith(labeled) else step)
         if len(records) == 1:
             lines.append(f"检查结果：{records[0]}")
         elif records:
@@ -1053,7 +1052,7 @@ class BrowserLoginDialog(BrowserDialogView):
             return value, detail, navigated
         if value:
             shape = f"userhash 格式无效（{_describe_value_shape(value)}）"
-            return None, f"{detail}；{shape}" if detail else f"{shape}。", navigated
+            return None, f"{detail}\n{shape}。" if detail else f"{shape}。", navigated
         return None, detail, navigated
 
     @staticmethod
@@ -1136,7 +1135,7 @@ class BrowserLoginDialog(BrowserDialogView):
             return value, detail
         if value:
             shape = f"页面返回的 userhash 格式无效（{_describe_value_shape(value)}）"
-            return None, f"{detail}；{shape}" if detail else f"{shape}。"
+            return None, f"{detail}\n{shape}。" if detail else f"{shape}。"
         if detail:
             return None, f"页面请求：{detail}"
         return None, ""
@@ -1176,7 +1175,7 @@ class BrowserLoginDialog(BrowserDialogView):
         if value:
             # 只记录格式信息，避免将凭据写入日志。
             shape = f"站点返回的 userhash 格式无效（{_describe_value_shape(value)}）"
-            note = f"{detail}；{shape}" if detail else f"{shape}。"
+            note = f"{detail}\n{shape}。" if detail else f"{shape}。"
             return None, _joined_leaf_notes(first_note, note)
         if not detail:
             detail = "站点未返回饼干或错误说明。"
@@ -1198,7 +1197,9 @@ def _joined_leaf_notes(page_note: str, http_note: str) -> str:
         return http_note
     if not http_note:
         return page_note
-    return f"{page_note.rstrip('。；')}；站点请求：{http_note}"
+    if not http_note.startswith(("站点请求：", "站点请求失败：")):
+        http_note = f"站点请求：{http_note}"
+    return f"{page_note}\n{http_note}"
 
 
 def _jar_signature(cookies) -> tuple[tuple[str, str], ...]:

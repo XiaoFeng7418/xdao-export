@@ -848,7 +848,7 @@ def _retarget_session(
 
 
 def test_retarget_moves_onto_the_site_tab(monkeypatch: pytest.MonkeyPatch) -> None:
-    """原标签关闭后，下一轮应连接到新开的站内标签。"""
+    """原标签关闭后，应连接新开的站内标签。"""
     session, attached = _retarget_session(
         monkeypatch, [_STALE_TAB, _SITE_TAB], attached_ws=_STALE_TAB["webSocketDebuggerUrl"]
     )

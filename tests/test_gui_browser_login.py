@@ -1832,7 +1832,7 @@ def test_page_fetch_wins_before_the_http_replay_is_bothered() -> None:
     assert value == FAKE_USERHASH
     assert note == ""
     assert backend.page_calls == 1
-    assert backend.handed == [], "fetch 都拿到值了，不许再跑重放"
+    assert backend.handed == [], "页面请求成功后不应继续发送 HTTP 请求"
 
 
 def test_page_fetch_failure_falls_back_to_http_replay_with_the_browsers_ua() -> None:
@@ -1841,13 +1841,13 @@ def test_page_fetch_failure_falls_back_to_http_replay_with_the_browsers_ua() -> 
     ua = "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Edg/124.0.0.0"
     backend = _PageFetchBackend(
         jar,
-        page_detail="在浏览器页面里问「饼干」列表也被弹回了登录页",
+        page_detail="查看饼干列表时返回了登录页。请在当前窗口重新登录。",
         value=FAKE_USERHASH,
         user_agent=ua,
     )
     value, note = gui.BrowserLoginDialog._try_leaf_cookie_http(backend, object())
     assert value == FAKE_USERHASH
-    assert note == "", "第二条路救回来了，前一条路的失败话不必再讲"
+    assert note == "", "后备请求成功后不应显示先前的错误"
     assert backend.user_agents == [ua]
 
 
@@ -1856,28 +1856,28 @@ def test_both_leaf_paths_failing_shows_the_whole_picture() -> None:
     jar = [{"name": "PHPSESSID", "value": "abc", "domain": ".nmbxd1.com"}]
     backend = _PageFetchBackend(
         jar,
-        page_detail="在浏览器页面里问「饼干」列表没问动（页面可能正在换地址）。",
-        detail="登录后没能进入用户系统（X 岛把请求弹回了登录页。）",
+        page_detail="暂时无法加载饼干列表。请等待页面加载完成后重试。",
+        detail="登录请求失败。请检查网络连接后重试。",
     )
     value, note = gui.BrowserLoginDialog._try_leaf_cookie_http(backend, object())
     assert value is None
     assert note == (
-        "页面请求：在浏览器页面里问「饼干」列表没问动（页面可能正在换地址）"
-        "；站点请求：登录后没能进入用户系统（X 岛把请求弹回了登录页。）"
+        "页面请求：暂时无法加载饼干列表。请等待页面加载完成后重试。\n"
+        "站点请求：登录请求失败。请检查网络连接后重试。"
     ), note
 
 
 def test_page_fetch_shape_mismatch_is_written_not_swallowed() -> None:
     """页面返回值格式无效时应隐藏原值，继续 HTTP 请求并保留两次诊断。"""
-    secret = "这是一段中文说明，不是一块饼干"
+    secret = "模拟无效的返回值"
     jar = [{"name": "PHPSESSID", "value": "abc", "domain": ".nmbxd1.com"}]
-    backend = _PageFetchBackend(jar, page_value=secret, detail="站点没回话。")
+    backend = _PageFetchBackend(jar, page_value=secret, detail="站点未响应。")
     value, note = gui.BrowserLoginDialog._try_leaf_cookie_http(backend, object())
     assert value is None
     assert "页面返回的 userhash 格式无效" in note, note
-    assert secret not in note, f"诊断里把值本身写出来了：{note}"
-    assert backend.handed == [jar], "fetch 被粗筛挡下，HTTP 重放必须接着试"
-    assert "站点请求：站点没回话。" in note, note
+    assert secret not in note, "诊断中不能包含原值"
+    assert backend.handed == [jar], "页面返回值格式无效后应继续尝试 HTTP 请求"
+    assert "站点请求：站点未响应。" in note, note
 
 
 def test_page_fetch_crash_becomes_a_line_and_http_still_runs() -> None:
@@ -1886,14 +1886,30 @@ def test_page_fetch_crash_becomes_a_line_and_http_still_runs() -> None:
     backend = _PageFetchBackend(jar, page_error=RuntimeError("连接断了"), value=FAKE_USERHASH)
     value, note = gui.BrowserLoginDialog._try_leaf_cookie_http(backend, object())
     assert value == FAKE_USERHASH
-    assert backend.user_agents == [""], "没读 UA 的替身传空串，HTTP 支按缺省走"
+    assert backend.user_agents == [""], "无法获取浏览器标识时应使用客户端默认值"
 
 
 def test_joined_leaf_notes_only_joins_when_both_have_something_to_say() -> None:
     """仅一项诊断有内容时应原样返回，省略额外前缀。"""
     assert gui._joined_leaf_notes("", "乙") == "乙"
     assert gui._joined_leaf_notes("甲", "") == "甲"
-    assert gui._joined_leaf_notes("甲", "乙") == "甲；站点请求：乙"
+    assert gui._joined_leaf_notes("甲", "乙") == "甲\n站点请求：乙"
+    assert gui._joined_leaf_notes("甲。", "站点请求失败：乙") == "甲。\n站点请求失败：乙"
+
+
+def test_combined_login_diagnostics_keep_labels_and_line_breaks() -> None:
+    """两次请求都失败时，超时详情应各显示一条诊断。"""
+    dialog = object.__new__(gui.BrowserLoginDialog)
+    note = "页面请求：页面正在加载。\n站点请求：连接失败。"
+    dialog._http_note = note
+    for jar in ("", "浏览器饼干：尚未登录。"):
+        dialog._jar_note = jar
+        diagnosis = dialog._diagnosis()
+        assert diagnosis == (f"{jar}\n{note}" if jar else note)
+        text = dialog._timeout_message([note], diagnosis)
+        assert text.count(note) == 1
+        assert "站点响应：页面请求：" not in text
+        assert dialog._append_diagnosis(text, diagnosis) == text
 
 
 def test_the_timeout_message_carries_the_diagnosis_too() -> None:

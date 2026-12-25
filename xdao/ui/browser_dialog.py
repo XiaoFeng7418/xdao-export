@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from .. import gui
 
 
+_RESPONSE_PREFIXES = ("站点响应：", "页面请求：", "页面请求失败：", "站点请求失败：", "站点请求：")
+
+
 class BrowserDialogView(tk.Toplevel):
     """在 Tk 主线程显示登录状态并管理浏览器生命周期。"""
 
@@ -182,10 +185,15 @@ class BrowserDialogView(tk.Toplevel):
         self.hint_var.set(text)
         self._refresh_details()
 
+    @staticmethod
+    def _response_text(text: str) -> str:
+        """页面和站点的分项结果已有来源，无需重复标注。"""
+        return text if text.startswith(_RESPONSE_PREFIXES) else f"站点响应：{text}"
+
     def _set_http_note(self, text: str) -> None:
         if not text:
             return
-        message = f"站点响应：{text}"
+        message = self._response_text(text)
         self.http_var.set(message)
         self._refresh_details()
         self._say_log(message)
@@ -196,13 +204,13 @@ class BrowserDialogView(tk.Toplevel):
         if self._jar_note:
             parts.append(self._jar_note)
         if self._http_note:
-            parts.append(f"站点响应：{self._http_note}")
+            parts.append(self._response_text(self._http_note))
         return "\n".join(parts)
 
     @staticmethod
     def _append_diagnosis(message: str, diagnosis: str) -> str:
         """补齐检查记录中缺少的诊断，保留站点响应内的换行和标点。"""
-        parts = [diagnosis] if diagnosis.startswith("站点响应：") else diagnosis.split("\n", 1)
+        parts = [diagnosis] if diagnosis.startswith(_RESPONSE_PREFIXES) else diagnosis.split("\n", 1)
         extra = [part for part in parts if part and part not in message]
         return "\n".join([message.rstrip("\n"), *extra])
 
