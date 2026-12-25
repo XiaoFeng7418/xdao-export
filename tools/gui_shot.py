@@ -1,21 +1,11 @@
-"""开发期截图工具：把主窗口抓成 PNG，用于人工核对界面。
+"""通过 Windows GDI 截取 Tk 主窗口并保存为 PNG。
 
-只依赖标准库：用 GDI 的 BitBlt 抓像素，再用 zlib 手写 PNG。
-不引入任何第三方库，也不进打包产物（tools/ 下的开发脚本）。
+窗口尚未绘制时会重试，超时后放弃写入。保存后核对尺寸、色彩格式和文件结尾。
+截图成功或请求帮助时返回 0，参数、截图或文件校验出错时返回 1。
 
-用法：
-    python tools/gui_shot.py [输出文件] [--width 1060] [--height 760]
     python tools/gui_shot.py .test-artifacts/tk-light.png --demo=light --width 1320 --height 900
-
-两道护栏（2026-10-02 加）—— 这工具以前会「截出一张纯黑图，还报成功」：
-
-* 抓到的画面如果只有一两种颜色（窗口还没画出来、被别的窗口挡住，或者 BitBlt
-  什么都没拷到），会重试几秒；一直这样就说「没截成」并且**不落盘**，免得一张
-  纯黑图被人拿去当「界面正常」的证据。
-* 落盘之后把 PNG 读回来核对宽高与结尾，对不上也算没截成。
-
-退出码：0 = 图存下来了；1 = 没截成（参数不对、窗口没画出来、写不进去、写出来不对）。
 """
+
 from __future__ import annotations
 
 import ctypes
@@ -34,7 +24,7 @@ DEFAULT_HEIGHT = 760
 MAX_SIDE = 10000
 PAINT_TIMEOUT = 6.0
 PAINT_INTERVAL = 0.2
-# 少于这么多种颜色就当成「还没画出来」：真界面有底色、边框、字，颜色远不止几种
+# 颜色过少时视为窗口尚未绘制。
 BLANK_COLORS = 4
 DEFAULT_OUTPUT = Path(".test-artifacts/gui-shot.png")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -49,7 +39,7 @@ USAGE = """用法：python tools/gui_shot.py [输出文件] [--width N] [--heigh
 
 
 class ShotError(RuntimeError):
-    """截图这条路上出的问题：都带一句人话，交给 main() 打印结论。"""
+    """可由 main 直接显示的截图错误。"""
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -73,16 +63,11 @@ class BITMAPINFO(ctypes.Structure):
 
 
 def win_libs():
-    """实际运行中要用的两个库。测试里换成假对象，免得碰真实桌面。"""
     return ctypes.windll.user32, ctypes.windll.gdi32
 
 
 def grab(hwnd: int, height: int, width: int, *, libs=None) -> bytes:
-    """抓 hwnd 的客户区像素，返回自上而下的 BGRA 原始字节。
-
-    失败一律抛 ``ShotError``（不是 traceback），而且无论走哪条路都会把
-    DC 与位图还回去 —— 旧写法在 BitBlt 失败时直接抛异常，一路漏 GDI 句柄。
-    """
+    """获取窗口像素，按从上到下的顺序返回 BGRA 字节。"""
     user32, gdi32 = libs if libs is not None else win_libs()
     hdc = user32.GetWindowDC(hwnd)
     if not hdc:
@@ -101,7 +86,7 @@ def grab(hwnd: int, height: int, width: int, *, libs=None) -> bytes:
         info = BITMAPINFO()
         info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         info.bmiHeader.biWidth = width
-        info.bmiHeader.biHeight = -height  # 负数 = 自上而下
+        info.bmiHeader.biHeight = -height  # 负高度指定首行在顶部。
         info.bmiHeader.biPlanes = 1
         info.bmiHeader.biBitCount = 32
         info.bmiHeader.biCompression = BI_RGB
@@ -111,6 +96,7 @@ def grab(hwnd: int, height: int, width: int, *, libs=None) -> bytes:
             raise ShotError(f"位图只取到 {rows} 行，应该 {height} 行 —— 窗口可能正在被缩放或已经关了")
         return buf.raw
     finally:
+        # 空白画面会触发重试，每轮都要释放位图和设备上下文。
         if bmp:
             gdi32.DeleteObject(bmp)
         if memdc:
@@ -119,7 +105,7 @@ def grab(hwnd: int, height: int, width: int, *, libs=None) -> bytes:
 
 
 def looks_blank(raw: bytes, *, limit: int = BLANK_COLORS) -> bool:
-    """整幅画面是否只有一两种颜色（= 窗口还没画出来 / 被挡住）。"""
+    """根据不同像素值的数量判断画面是否可能为空白。"""
     if len(raw) < 4:
         return True
     seen = {raw[0:4]}
@@ -133,7 +119,7 @@ def looks_blank(raw: bytes, *, limit: int = BLANK_COLORS) -> bool:
 
 
 def write_png(path: Path, raw: bytes, width: int, height: int) -> None:
-    """把 BGRA 原始像素写成 PNG（丢掉 alpha 通道）。"""
+    """将 BGRA 像素转换为不含透明通道的 RGB PNG。"""
     if width <= 0 or height <= 0:
         raise ShotError(f"宽高不对（{width}x{height}）")
     want = width * height * 4
@@ -142,7 +128,7 @@ def write_png(path: Path, raw: bytes, width: int, height: int) -> None:
     rows = []
     for y in range(height):
         row = raw[y * width * 4 : (y + 1) * width * 4]
-        # GDI 的 BI_RGB 32 位像素是小端 BGRA，PNG 的真彩色行则是 RGB。
+        # GDI 的蓝色分量在前，PNG 的红色分量在前。
         rgb = bytearray(width * 3)
         rgb[0::3], rgb[1::3], rgb[2::3] = row[2::4], row[1::4], row[0::4]
         rows.append(b"\x00" + rgb)
@@ -162,7 +148,7 @@ def write_png(path: Path, raw: bytes, width: int, height: int) -> None:
 
 
 def verify_png(path: Path, width: int, height: int) -> int:
-    """把写出来的 PNG 读回来核对，返回文件字节数。对不上就抛 ``ShotError``。"""
+    """核对 PNG 签名、尺寸、颜色格式和结束块，返回文件字节数。"""
     try:
         data = path.read_bytes()
     except OSError as exc:
@@ -195,10 +181,9 @@ def grab_until_painted(
     clock=time.monotonic,
     sleep=time.sleep,
 ) -> tuple[bytes, int, int]:
-    """反复抓，直到画面不止一两种颜色（窗口画出来了）为止。
+    """返回首张非空白截图的像素和实际宽高，超时则抛出 ShotError。
 
-    每轮都重新读一次窗口尺寸（系统会把窗口夹小、布局也可能还在动），
-    返回最后那次的 ``(原始像素, 宽, 高)``。
+    系统和布局都可能调整窗口尺寸，每次截图前需重新测量。
     """
     deadline = clock() + timeout
     while True:
@@ -210,14 +195,13 @@ def grab_until_painted(
         remaining = deadline - clock()
         if remaining <= 0:
             raise ShotError(
-                f"等了 {timeout:.1f} 秒，抓到的画面还是一整片同色 ——"
-                "窗口没画出来、被别的窗口挡住，或者根本没显示出来，别拿这张图当证据"
+                f"等待 {timeout:.1f} 秒后，窗口画面仍接近空白。请确认窗口已显示且未被遮挡，然后重试。"
             )
         sleep(min(interval, remaining))
 
 
 def build_window(width: int, height: int, *, demo: str | None = None):
-    """按请求尺寸建出主窗口（真 Tk）。返回 root，调用方负责 destroy。"""
+    """创建 Tk 主窗口，由调用方负责销毁。"""
     import tkinter as tk
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -225,7 +209,7 @@ def build_window(width: int, height: int, *, demo: str | None = None):
 
     root = tk.Tk()
     if demo:
-        # 只替换磁盘和后台工作，所有控件、日志与进度都走实际界面代码。
+        # 示例模式复用主窗口控件，用预设数据替代缓存扫描和后台任务。
         class Preview(gui.App):
             def refresh_cache_info(self):
                 self.cache_info_var.set(r"缓存估算：3 个串 · 28 页 · 42 张图片 · 8.6 MB · D:\阅读\X岛备份\.cache")
@@ -249,7 +233,7 @@ def build_window(width: int, height: int, *, demo: str | None = None):
         app.progress_bar.set_value(3, 3)
     else:
         gui.App(root)
-    # 位置压在屏幕左上角、别超出可视区，否则截出来的图下半截是桌面
+    # 窗口靠近屏幕左上角，减少超出可视区域造成的截图缺失。
     root.geometry(f"{width}x{height}+40+20")
     return root
 
@@ -265,15 +249,14 @@ def capture(
     clock=time.monotonic,
     sleep=time.sleep,
 ) -> tuple[bytes, int, int]:
-    """开窗口 → 等它画出来 → 抓像素 → 关窗口。"""
+    """截取主窗口，返回像素和实际宽高。"""
     try:
         root = build_window(width, height, demo=demo) if demo else build_window(width, height)
-    except Exception as exc:  # tkinter.TclError：没有显示环境 / 开不出窗口
+    except Exception as exc:
         raise ShotError(f"开不了窗口：{exc}") from exc
     try:
         return grab_until_painted(
-            # winfo_id() 给的就是客户区窗口，直接抓它最稳：
-            # （曾经用 GetParent + 窗体坐标抓，结果把标题栏算进去、图整体上移了 31px）
+            # 使用 Tk 客户区句柄，避免父窗口标题栏占用截图高度。
             hwnd_of=root.winfo_id,
             size_of=lambda: (root.winfo_width(), root.winfo_height()),
             pump=lambda: (root.update_idletasks(), root.update()),
@@ -286,7 +269,7 @@ def capture(
     finally:
         try:
             root.destroy()
-        except Exception:  # 窗口已经没了 / Tk 已经拆了：收尾时不该再抛东西
+        except Exception:  # Tk 可能已退出，清理失败时保留原始错误。
             pass
 
 
@@ -301,7 +284,7 @@ def parse_size(name: str, value: str) -> int:
 
 
 def parse_args(argv: list[str]) -> tuple[Path, int, int] | None:
-    """解析命令行。返回 ``None`` 表示打印了帮助、不该再往下走。"""
+    """解析输出路径和窗口尺寸，返回 None 时由调用方打印帮助。"""
     output: Path | None = None
     width = DEFAULT_WIDTH
     height = DEFAULT_HEIGHT
