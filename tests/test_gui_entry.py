@@ -4218,6 +4218,53 @@ def test_do_login_passes_the_form_hash_and_returns_the_userhash(monkeypatch) -> 
     assert dialog._result_queue.get_nowait() == ("ok", "hash-xyz")
 
 
+def test_cookie_picker_keeps_authors_from_other_pages_when_adding_one(dialog_root):
+    target = tk.StringVar(dialog_root, "Later, Beta Other Later")
+    picker = gui.CookiePicker(dialog_root, {"Alpha": 5, "Beta": 1}, "Alpha", target)
+    choices = [w for w in _walk(picker) if isinstance(w, tk.Checkbutton)]
+    choices[0].invoke()
+    picker._apply()
+    assert target.get() == "Later Beta Other Alpha"
+
+
+@pytest.mark.parametrize(("button", "expected"), [("取消", "Later, Beta"), ("应用", "")])
+def test_cookie_picker_clear_only_changes_the_filter_on_apply(dialog_root, button, expected):
+    target = tk.StringVar(dialog_root, "Later, Beta")
+    picker = gui.CookiePicker(dialog_root, {"Alpha": 5, "Beta": 1}, "Alpha", target)
+    buttons = {w.cget("text"): w for w in _walk(picker) if isinstance(w, gui.ttk.Button)}
+    assert picker._count_var.get() == "已选 2 / 3"
+    buttons["全选"].invoke()
+    assert picker._count_var.get() == "已选 3 / 3"
+    buttons["全不选"].invoke()
+    assert picker._count_var.get() == "已选 0 / 3"
+    buttons[button].invoke()
+    assert target.get() == expected
+
+
+def test_cookie_picker_can_reach_and_uncheck_an_off_page_author(dialog_root):
+    author = "LongAuthorFromAnotherPage"
+    target = tk.StringVar(dialog_root, f"First {author}")
+    counter = {"First": 10, **{f"demo{i}": 1 for i in range(30)}}
+    picker = gui.CookiePicker(dialog_root, counter, "First", target)
+    width, height = picker.minsize()
+    picker.geometry(f"{width}x{height}+3000+3000")
+    picker.update()
+    choices = [w for w in _walk(picker) if isinstance(w, tk.Checkbutton)]
+    last = choices[-1]
+    assert author in last.cget("text") and "未出现" in last.cget("text")
+    assert last.winfo_width() >= last.winfo_reqwidth()
+    assert picker.focus_lastfor() == choices[0]
+    assert choices[-2].tk_focusNext() == last
+    last.event_generate("<FocusIn>")
+    picker.update()
+    canvas = last.master.master
+    assert canvas.winfo_rooty() <= last.winfo_rooty()
+    assert last.winfo_rooty() + last.winfo_height() <= canvas.winfo_rooty() + canvas.winfo_height()
+    last.invoke()
+    picker._apply()
+    assert target.get() == "First"
+
+
 def _picker_app(monkeypatch, *urls, cutoff="", pages=""):
     _no_threads(monkeypatch)
     return _bare_app(
@@ -4444,6 +4491,39 @@ def test_watch_export_does_nothing_when_the_save_dialog_is_cancelled(
 
     assert asked, "空列表以外的情况本该弹出保存对话框"
     assert after == before, "取消保存不该改状态栏"
+
+
+def test_unreadable_config_protects_watch_backup(dialog_root, artifacts_dir, monkeypatch):
+    settings = AppSettings(_path=artifacts_dir / "config.json", load_failed=True)
+    backup = artifacts_dir / "rules.json"
+    backup.write_bytes(b'[1000,1001]')
+    app = _WatchApp(settings, [gui.WatchTarget("7001234")])
+    calls = _messagebox_calls(monkeypatch)
+    asked = []
+    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", lambda **kw: asked.append(kw) or str(backup))
+    dialog = _open_watch(dialog_root, app)
+    try:
+        dialog._export_list()
+    finally:
+        _close(dialog)
+    assert backup.read_bytes() == b'[1000,1001]' and not asked
+    assert any(kind == "showerror" and "读取失败" in message for kind, _, message in calls)
+
+
+def test_watch_export_preserves_the_active_settings(dialog_root, artifacts_dir, monkeypatch):
+    settings = AppSettings(_path=artifacts_dir / "config.json")
+    assert settings.save()
+    before = settings.config_path.read_bytes()
+    app = _WatchApp(settings, [gui.WatchTarget("7001234")])
+    calls = _messagebox_calls(monkeypatch)
+    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", lambda **k: str(settings.config_path))
+    dialog = _open_watch(dialog_root, app)
+    try:
+        dialog._export_list()
+    finally:
+        _close(dialog)
+    assert settings.config_path.read_bytes() == before
+    assert any(kind == "showerror" and "配置文件" in message for kind, _, message in calls)
 
 
 def test_watch_export_reports_a_write_failure(dialog_root, artifacts_dir, monkeypatch):

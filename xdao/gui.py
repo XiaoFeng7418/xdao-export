@@ -114,6 +114,7 @@ from .widgets import (
 
 # 切换主题时重新绑定 _PAL，避免自绘控件继续使用旧调色板。
 _PAL = theme.PALETTE
+_CONFIG_UNREADABLE = "配置文件读取失败，未覆盖原文件。请先备份配置文件，修复后重启。"
 
 # 旧版扩展通过 gui.CARD 等名称读色。只在访问时解析，不再维护第二组可变状态。
 _LEGACY_COLORS = {
@@ -1266,21 +1267,16 @@ class App(
         self, root: tk.Tk, *, settings: AppSettings | None = None, maintenance: bool = True
     ) -> None:
         self.root = root
-        # v0.17.3：子窗口（BrowserLoginDialog）靠 master.app 找到主窗口，登记进
-        # _login_dialogs 才有机会在主窗口被关掉时走正常收尾（见 on_close）。
+        # 登录窗口通过 master.app 登记，主窗口关闭时统一取消。
         root.app = self
         resolve_fonts(root)
         self.settings = settings if settings is not None else AppSettings.load()
-        # 界面字号比例也要在第一笔画下去之前定下来：尺寸都由 theme.font()/mono()
-        # 乘好比例再交给控件，等窗口建好再改就只能重建界面了（见 switch_font_scale）。
+        # 控件创建时读取字号和配色，之后切换外观需要重建界面。
         self._font_scale = theme.set_font_scale(self.settings.ui_font_scale)
-        # 配色要在画任何控件之前定下来：ttk 样式归 apply_theme，
-        # 调色板引用归 refresh_colors（自绘卡片/文本域走的是后者）。
         self._theme_name = theme.palette(self.settings.theme_name).name
         self.style = apply_theme(root, theme.palette(self._theme_name))
         refresh_colors()
-        # 字体别名同样要在第一笔画下去之前定下来：模块级 MONO_FONT 等是
-        # 导入期算的（那时还没窗口，探不到真实字族），要等有了 root 才准。
+        # Tk 创建根窗口后才能查询系统字体，更新模块导入时的默认值。
         refresh_fonts(root)
         root.configure(bg=_PAL.bg)
         self.client = XdaoClient(
@@ -1296,11 +1292,11 @@ class App(
         self._export_queue: queue.Queue = queue.Queue()
         self._exporting = False
         self._clearing_cache = False
-        #: 关窗已经开始了吗（v0.17.3，见 on_close）：防止连点两下 × 重复收尾。
+        # 防止重复执行关闭流程。
         self._closing = False
         # 主窗口关闭前依次取消仍在运行的登录窗口。
         self._login_dialogs: list[BrowserLoginDialog] = []
-        # 当前批次导出的停止位：点「取消导出」时举起来，抓取层与导出器都会看它。
+        # 抓取和导出共用当前批次的取消信号。
         self._export_stop: threading.Event | None = None
         self._last_failed: list[str] = []
         # 低频筛选与范围默认收起；换肤/字号重建时保留用户当前选择。
@@ -1310,18 +1306,17 @@ class App(
         self._error_cursor = "1.0"
         # 本次导出真正用的目录（prepare_export_dir 的结果），收尾提示要用
         self._output_dir = ""
-        # 用户在「更改…」里亲手选过导出目录吗。选过就尊重他的选择（只报错、不换地方），
-        # 没选过（用配置里的默认值）才允许导出时自动改到能写的位置。
-        # 放在进入主循环之前赋值，start() 永远晚于它执行。
+        # 手动选择的目录不可写时直接报错，只有默认目录允许自动替换。
         self._dir_pinned = False
         self._cookie_queue: queue.Queue = queue.Queue()
 
-        # 监控状态
-        self.watch_targets: list[WatchTarget] = [
-            WatchTarget.from_dict(d)
-            for d in self.settings.watch_targets
-            if d.get("url_or_id")
+        # 编辑窗口直接修改规则对象。保留初始值和无效项的位置，便于只写回改过的规则。
+        saved = watch_list.saved_targets(self.settings.watch_targets)
+        self.watch_targets: list[WatchTarget] = [target for target in saved if target is not None]
+        self._saved_watch_targets = [
+            (target, target.to_dict() if target is not None else None) for target in saved
         ]
+        skipped = len(saved) - len(self.watch_targets)
         self.watch_queue: queue.Queue = queue.Queue()
         self._watching = False
         self._watch_stopping = False
@@ -1342,8 +1337,7 @@ class App(
         # 切换主题时旧控件会被销毁，这里记住本次实例出来的控件，便于重建
         self._widget_roots: list[tk.Misc] = []
 
-        # 窗口标题的真源是 xdao/appinfo.WINDOW_TITLE：tools/gui_probe.py 就是拿它
-        # 核对「主窗口实际起没起来」的，两处不许各写一份字面量。
+        # 启动检测工具按同一标题查找主窗口。
         root.title(WINDOW_TITLE)
         root.geometry("%dx%d" % self._scaled_window_size(1060, 760))
         root.minsize(*self._scaled_window_size(940, 680))
@@ -1351,6 +1345,10 @@ class App(
         self._build_ui()
         self.refresh_cache_info()
         self.log("就绪。输入串网址或串号后点击「开始导出」。")
+        if getattr(self.settings, "load_failed", False) is True:
+            self.log(_CONFIG_UNREADABLE + "本次更改仅在当前窗口有效。")
+        if skipped:
+            self.log(f"已跳过 {skipped} 条无效监控记录，原记录仍保留在配置文件中。")
         if not maintenance:  # 截图预览不检查更新，也不启动磁盘清理。
             return
         # 后台检查更新，仅在日志中提示。
@@ -1394,6 +1392,10 @@ class App(
 
     def save_settings(self, *, loud: bool = False) -> bool:
         """返回保存结果。首次失败写入日志，显式保存失败时每次都提示。"""
+        if getattr(self.settings, "load_failed", False) is True:
+            if loud:
+                self.log(_CONFIG_UNREADABLE)
+            return False
         ok = bool(self.settings.save())
         if not ok and (loud or not getattr(self, "_settings_save_warned", False)):
             self._settings_save_warned = True
@@ -1441,16 +1443,42 @@ class App(
         self.settings.use_cache = bool(self.use_cache_var.get())
         self.settings.notify = bool(self.notify_var.get())
         self.settings.image_mode = self.current_image_mode()
-        # 关闭窗口或切换外观也会保存设置。未填完的范围保留上次有效值。
+        # 范围尚未填完时保留上次有效值。
         with suppress(ValueError):
             self.settings.max_pages = self.max_pages_limit()
         with suppress(ValueError):
             self.settings.until_thread_id = _until_thread_text(self.until_thread_var.get())
         self.save_settings()
 
-    def persist_watch_targets(self) -> None:
-        self.settings.watch_targets = [t.to_dict() for t in self.watch_targets]
-        self.save_settings()
+    def persist_watch_targets(self) -> bool:
+        """按对象匹配原记录，区分配置中内容相同的多条规则。"""
+        remaining = {id(target): target for target in self.watch_targets}
+        records: list[object] = []
+        saved = []
+        for record, (target, previous) in zip(self.settings.watch_targets, self._saved_watch_targets, strict=True):
+            if target is None:
+                records.append(record)
+                saved.append((None, None))
+                continue
+            if remaining.pop(id(target), None) is None:
+                continue
+            current = target.to_dict()
+            if current != previous:
+                record = {**record, **current}
+                record.pop("include_hashes", None)
+            records.append(record)
+            saved.append((target, current))
+        for target in remaining.values():
+            current = target.to_dict()
+            records.append(current)
+            saved.append((target, current))
+
+        self.settings.watch_targets = records
+        self._saved_watch_targets = saved
+        if not self.save_settings():
+            self.log("监控列表保存失败，本次更改仅在当前窗口有效。")
+            return False
+        return True
 
     def apply_settings_to_client(self) -> None:
         self.client.apply_config(self.settings)
@@ -1460,10 +1488,7 @@ class App(
     def show_login_state(self) -> None:
         """角标只表示已配置登录。读取配置或粘贴饼干不会向站点验证有效期。
 
-        这样实现的依据是：角标是 :class:`StatusPill`，它建出来的时候就把文字
-        **抄**走了 —— 只改 ``status_var`` 它不会跟着变。曾出现的
-        「日志说登录成功、左上角还写未登录」就是这里：``status_var`` 变了、标没变。
-        凡是动 ``settings.userhash`` 的地方，都从这一个出口过。
+        角标没有绑定 status_var，登录状态改变后要同时更新两处文字。
         """
         configured = self._temporary_login or bool(self.settings.userhash)
         text = "本次登录" if self._temporary_login else "已配置登录" if configured else "未登录"
@@ -1505,9 +1530,13 @@ class App(
                 if saved:
                     self.log("登录配置已保存。")
                 else:
+                    reason = (
+                        _CONFIG_UNREADABLE if getattr(self.settings, "load_failed", False) is True
+                        else f"请检查配置目录的写入权限。\n\n{self.settings.config_path}"
+                    )
                     messagebox.showwarning(
                         "未能保存登录配置",
-                        f"本次登录仅在当前窗口有效。请检查配置目录的写入权限。\n\n{self.settings.config_path}",
+                        f"本次登录仅在当前窗口有效。{reason}",
                     )
         except XdaoError as exc:
             messagebox.showerror("无法打开登录页", str(exc))

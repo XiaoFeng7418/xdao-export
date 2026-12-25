@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import uuid
 from pathlib import Path
 from tkinter import ttk
 
@@ -28,15 +29,16 @@ from tests import make_post
 from .conftest import ARTIFACTS_ROOT, make_root
 
 
+_WINDOW_LAYOUT = ARTIFACTS_ROOT / f"window-layout-{uuid.uuid4().hex}"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def isolated_settings():
     """把 ``AppSettings.load()`` 换成读隔离配置，绝不碰用户真实的 ``%APPDATA%``。"""
     probe = make_root()
     probe.destroy()
 
-    base = ARTIFACTS_ROOT / "window-layout"
-    if base.exists():
-        shutil.rmtree(base, ignore_errors=True)
+    base = _WINDOW_LAYOUT
     out_dir = base / "out"
     cache_dir = base / "cache"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -52,15 +54,12 @@ def isolated_settings():
         settings.userhash = None
         return settings
 
-    original_load = AppSettings.load
-    AppSettings.load = classmethod(fake_load)
-    # 配置落点是临时目录（上面传了 _path），`persist_prefs()` 里的 `save()` 写的是
-    # 自己家，不必再换成空壳；`tests/conftest.py` 的守卫只拦「落点是用户真实配置」
-    # 的写入，正好不会误伤这条路径。
     try:
-        yield
+        # 恢复原始 classmethod，确保后续测试的配置子类仍能指定自己的路径。
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(AppSettings, "load", classmethod(fake_load))
+            yield
     finally:
-        AppSettings.load = original_load
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -3220,7 +3219,7 @@ def _bare_login_dialog(stop: bool = False):
     if stop:
         dialog._stop.set()
     dialog._browser = None
-    dialog.settings = SimpleNamespace(proxy="", config_path=str(ARTIFACTS_ROOT / "window-layout" / "config.json"))
+    dialog.settings = SimpleNamespace(proxy="", config_path=str(_WINDOW_LAYOUT / "config.json"))
     return dialog
 
 def test_worker_says_so_when_the_browser_component_is_missing(monkeypatch) -> None:

@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING
 from .. import theme, watch_list
 from ..cache import SAFETY_MAX_PAGES, filter_until_thread_id
 from ..exporters import EXPORTERS
+from ..settings import normalize_watch_interval
 from ..watcher import WatchTarget, target_key
 from ..widgets import Card, Divider
 from .settings import _max_pages_text
+from .watch import interval_text
 
 if TYPE_CHECKING:
     from .. import gui
@@ -27,6 +29,8 @@ def _thread_label(target: WatchTarget) -> str:
 
 class WatchDialog(tk.Toplevel):
     """管理监控列表及检查间隔。"""
+
+    _SAVE_FAILED = "保存失败，修改仅在当前窗口有效。"
 
     def __init__(self, app: "gui.App") -> None:
         from .. import gui
@@ -61,14 +65,20 @@ class WatchDialog(tk.Toplevel):
         self._table = ttk.Frame(card.body, style="Card.TFrame")
         self._table.columnconfigure(0, weight=1)
         self._table.rowconfigure(0, weight=1)
-        columns = ("thread", "scope", "format", "state", "checked")
-        self.tree = ttk.Treeview(self._table, columns=columns, show="headings", height=6)
+        self._image_names = dict(zip(gui.IMAGE_MODE_KEYS, gui.IMAGE_MODE_LABELS, strict=True))
+        self._columns = ("thread", "scope", "format", "image", "state", "checked", "hashes")
+        self._show_hashes = False
+        self.tree = ttk.Treeview(
+            self._table, columns=self._columns, displaycolumns=self._columns[:-1], show="headings", height=6
+        )
         self._cell_font = font.Font(root=self, font=gui.BODY_FONT)
         heading_font = font.Font(root=self, font=theme.font(theme.SIZE_SMALL, bold=True))
-        self._column_widths = {}
-        for key, text in zip(columns, ("串号", "范围", "格式", "状态", "最近检查"), strict=True):
+        self._row_widths: dict[str, tuple[int, ...]] = {}
+        self._heading_widths = {}
+        headings = ("串号", "范围", "格式", "图片设置", "状态", "最近检查", "指定饼干")
+        for key, text in zip(self._columns, headings, strict=True):
             width = heading_font.measure(text) + theme.gap(6)
-            self._column_widths[key] = width
+            self._heading_widths[key] = width
             self.tree.heading(key, text=text, anchor="w")
             self.tree.column(key, width=width, minwidth=width, anchor="w", stretch=key == "state")
         self.tree.grid(row=0, column=0, sticky="nsew")
@@ -112,16 +122,20 @@ class WatchDialog(tk.Toplevel):
         )
         for button in (export_button, import_button):
             button.pack(side="right", padx=(theme.gap(1.5), 0))
-        ttk.Label(
-            list_io, text="有新回复时自动导出。", style="CardMuted.TLabel"
-        ).pack(side="left")
+        self._unsaved = False
+        self._list_note = ttk.Label(list_io, style="CardMuted.TLabel")
+        self._show_list_note()
+        self._list_note.pack(side="left", fill="x", expand=True)
+        gui.wrap_to_width(self._list_note, minimum=theme.gap(20))
         schedule = ttk.Frame(footer)
         schedule.pack(fill="x")
         ttk.Label(schedule, text="检查间隔（秒）", style="Muted.TLabel").pack(
             side="left", padx=(0, theme.gap(1))
         )
-        self.interval_var = tk.StringVar(master=self, value=str(int(self.app.settings.watch_interval)))
-        ttk.Entry(schedule, textvariable=self.interval_var, width=7, font=gui.BODY_FONT).pack(side="left")
+        interval = normalize_watch_interval(self.app.settings.watch_interval)
+        self.interval_var = tk.StringVar(master=self, value=interval_text(interval))
+        self._interval_entry = ttk.Entry(schedule, textvariable=self.interval_var, width=9, font=gui.BODY_FONT)
+        self._interval_entry.pack(side="left")
         self.verify_var = tk.BooleanVar(master=self, value=self.app.settings.verify_cached)
         self._verify_button = ttk.Checkbutton(schedule, variable=self.verify_var)
         self._verify_button.pack(side="left", padx=(theme.gap(2.5), 0))
@@ -185,8 +199,12 @@ class WatchDialog(tk.Toplevel):
         self._remove_button.configure(state="normal" if count else "disabled")
 
     def _refresh(self) -> None:
+        from .. import gui
+
         # 只更新有变化的行。整表删掉重建会打断键盘选择，并让横向滚动位置跳回开头。
         stale = set(self.tree.get_children())
+        changed = False
+        show_hashes = False
         self._heading.set(f"监控列表 · {len(self.app.watch_targets)} 项")
         # 空列表时把表格和两条滚动条一起隐藏，避免 Tab 仍能进入表格。
         if self.app.watch_targets and not self._table.winfo_manager():
@@ -199,6 +217,7 @@ class WatchDialog(tk.Toplevel):
             _, ext, _ = EXPORTERS.get(target.format_key, EXPORTERS["html"])
             if target.include_hashes:
                 scope = "指定饼干"
+                show_hashes = True
             elif target.scope == "po":
                 scope = "仅 PO"
             else:
@@ -211,7 +230,11 @@ class WatchDialog(tk.Toplevel):
                 else "—"
             )
             state = "待检查" if target.state == "unknown" else target.state
-            values = (_thread_label(target), scope, ext.lstrip("."), state, checked)
+            image = self._image_names.get(target.image_mode, target.image_mode)
+            if target.format_key not in gui.IMAGE_MODE_FORMATS:
+                image = f"不适用（{image}）"
+            hashes = ", ".join(target.include_hashes) or "—"
+            values = (_thread_label(target), scope, ext.lstrip("."), image, state, checked, hashes)
             iid = str(id(target))
             if iid in stale:
                 stale.remove(iid)
@@ -220,20 +243,35 @@ class WatchDialog(tk.Toplevel):
                 self.tree.item(iid, values=values)
             else:
                 self.tree.insert("", "end", iid=iid, values=values)
-            # 实际字宽包括 B 岛前缀及「最多 N 页」，窄屏用横向滚动保留完整值。
-            for key, value in zip(self._column_widths, values, strict=True):
-                width = self._cell_font.measure(value) + theme.gap(4)
-                if width > self._column_widths[key]:
-                    self._column_widths[key] = width
-                    self.tree.column(key, width=width, minwidth=width)
+            changed = True
+            self._row_widths[iid] = tuple(self._cell_font.measure(value) + theme.gap(4) for value in values)
         if stale:
             self.tree.delete(*stale)
+            for iid in stale:
+                self._row_widths.pop(iid, None)
+        if show_hashes != self._show_hashes:
+            self._show_hashes = show_hashes
+            self.tree.configure(displaycolumns=self._columns if show_hashes else self._columns[:-1])
+        if changed or stale:
+            # 删除或编辑长饼干列表后收回空白列宽，未变化的行沿用已测量的字宽。
+            for index, key in enumerate(self._columns):
+                widest = max((row[index] for row in self._row_widths.values()), default=0)
+                width = max(widest, self._heading_widths[key])
+                if width != self.tree.column(key, "minwidth"):
+                    self.tree.column(key, width=width, minwidth=width)
         self._sync_selection()
 
-    def _save_list(self) -> None:
-        self.app.persist_watch_targets()
+    def _show_list_note(self, note: str = "") -> None:
+        if self._unsaved:
+            note = (note + "。" if note else "") + self._SAVE_FAILED
+        self._list_note.configure(text=note or "有新回复时自动导出。")
+
+    def _save_list(self, note: str = "") -> bool:
+        self._unsaved = self.app.persist_watch_targets() is False
+        self._show_list_note(note)
         self.app.refresh_watch_status()
         self._refresh()
+        return not self._unsaved
 
     def _list_locked(self, parent: tk.Misc) -> bool:
         # 后台使用启动时复制的列表，列表中的对象仍与界面共享。
@@ -271,6 +309,7 @@ class WatchDialog(tk.Toplevel):
         known = {target_key(item) for item in self.app.watch_targets}
         added = []
         duplicates = 0
+        invalid = 0
         scope = self.app.scope_var.get()
         format_key = self.app.current_format()
         hashes = self.app.parse_hashes()
@@ -281,6 +320,7 @@ class WatchDialog(tk.Toplevel):
                 include_hashes=list(hashes), image_mode=image_mode, max_pages=max_pages,
             )
             if target.thread_id is None:
+                invalid += 1
                 continue
             key = target_key(target)
             if key in known:
@@ -288,14 +328,24 @@ class WatchDialog(tk.Toplevel):
                 continue
             known.add(key)
             added.append(target)
+        parts = [f"已添加 {len(added)} 项"]
+        if invalid:
+            parts.append(f"未识别 {invalid} 项")
+        if duplicates:
+            parts.append(f"重复 {duplicates} 项")
+        note = " · ".join(parts)
         if not added:
+            self._show_list_note(note)
             text = "列表中已有相同设置的监控项。" if duplicates else "未识别出串号，请检查主窗口中的输入。"
+            if invalid and (duplicates or skipped):
+                text = f"{'，'.join(parts)}。请检查主窗口中的输入。"
             messagebox.showinfo("提示", skipped_note + text, parent=self)
             return
         self.app.watch_targets.extend(added)
-        self._save_list()
+        saved = self._save_list(note)
         if skipped:
-            messagebox.showinfo("监控列表", f"已添加 {len(added)} 项。{skipped_note}", parent=self)
+            message = f"{'，'.join(parts)}。{skipped_note}"
+            messagebox.showinfo("监控列表", message if saved else message + self._SAVE_FAILED, parent=self)
 
     def _edit_selected(self) -> None:
         """编辑所选监控项的设置，保留原串号。"""
@@ -328,6 +378,13 @@ class WatchDialog(tk.Toplevel):
     # ---------- 列表的导入 / 导出 ----------
 
     def _export_list(self) -> None:
+        if self.app.settings.load_failed:
+            messagebox.showerror(
+                "无法导出监控列表",
+                "配置文件读取失败，当前列表可能不完整。请先备份并修复配置文件，再重启程序。",
+                parent=self,
+            )
+            return
         if not self.app.watch_targets:
             messagebox.showinfo("提示", "监控列表为空，无法导出。", parent=self)
             return
@@ -341,7 +398,9 @@ class WatchDialog(tk.Toplevel):
         if not chosen:
             return
         try:
-            written = watch_list.export_targets(self.app.watch_targets, chosen)
+            written = watch_list.export_targets(
+                self.app.watch_targets, chosen, config_path=self.app.settings.config_path,
+            )
         except watch_list.WatchListError as exc:
             messagebox.showerror("导出失败", str(exc), parent=self)
             return
@@ -367,12 +426,13 @@ class WatchDialog(tk.Toplevel):
         except watch_list.WatchListError as exc:
             messagebox.showerror("导入失败", str(exc), parent=self)
             return
+        lines = [f"文件共 {result.total} 条，{result.summary}。"]
         if result.added:
             # 保留已有监控及其检查记录。
             self.app.watch_targets.extend(result.added)
-            self._save_list()
+            if not self._save_list():
+                lines.append(self._SAVE_FAILED)
         self.status_var.set(f"导入完成：{result.summary}。")
-        lines = [f"文件共 {result.total} 条，{result.summary}。"]
         if result.skipped:
             shown = result.skipped[:10]
             lines.append("")
@@ -394,13 +454,13 @@ class WatchDialog(tk.Toplevel):
         if not self.app.watch_targets:
             messagebox.showwarning("提示", "请先添加要监控的串。", parent=self)
             return
-        try:
-            interval = max(15.0, float(self.interval_var.get()))
-        except (TypeError, ValueError):
-            interval = 300.0
+        interval = normalize_watch_interval(self.interval_var.get())
+        self.interval_var.set(interval_text(interval))
+        self._interval_entry.xview_moveto(0)
         self.app.settings.watch_interval = interval
         self.app.settings.verify_cached = bool(self.verify_var.get())
-        self.app.persist_watch_targets()
+        self._unsaved = self.app.persist_watch_targets() is False
+        self._show_list_note()
         self.app.start_watching(interval, bool(self.verify_var.get()))
         self._sync_toggle()
 
@@ -424,6 +484,7 @@ class WatchDialog(tk.Toplevel):
         self._sync_verify_state()
         watching = self.app._watching
         stopping = getattr(self.app, "_watch_stopping", False)
+        self._interval_entry.configure(state="readonly" if watching or stopping else "normal")
         self.toggle_button.config(
             text="正在停止…" if stopping else ("停止监控" if watching else "开始监控"),
             state="disabled" if stopping else "normal",

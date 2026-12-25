@@ -7,7 +7,12 @@ from pathlib import Path
 from tkinter import messagebox
 
 from .. import cancel, pdf_opts
+from ..settings import normalize_watch_interval
 from ..watcher import describe_targets
+
+
+def interval_text(seconds: float) -> str:
+    return str(seconds).removesuffix(".0")
 
 
 def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bool:
@@ -25,6 +30,9 @@ def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bo
         messagebox.showwarning("提示", "请先选择导出目录。")
         return False
 
+    if interval is not None:
+        interval = normalize_watch_interval(interval)
+        app.settings.watch_interval = interval
     app.persist_prefs()
     if not once:
         app.persist_watch_targets()
@@ -83,8 +91,8 @@ def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bo
     app._watch_stopping = False
     app._watch_stop = stop_event
     app._watch_notifier = notifier
-    if not once:
-        app.log(f"监控已启动：每 {int(interval)} 秒检查 {len(targets)} 个串。")
+    if interval is not None:
+        app.log(f"监控已启动：每 {interval_text(interval)} 秒检查 {len(targets)} 个串。")
         app.refresh_watch_status()
     app._poll_watch()
     return True

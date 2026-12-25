@@ -1,7 +1,8 @@
-"""用临时内存数据检查监控和饼干对话框的大字号、小屏布局。"""
+"""检查经典版监控规则的保存和对话框的大字号、小屏布局。"""
 
 from __future__ import annotations
 
+import json
 import tkinter as tk
 from tkinter import font, ttk
 from types import SimpleNamespace
@@ -12,6 +13,115 @@ import pytest
 from xdao import gui, theme
 
 from .conftest import make_root
+
+
+@pytest.fixture
+def classic_app(tmp_path, monkeypatch):
+    for name in ("resolve_fonts", "apply_theme", "refresh_fonts", "refresh_colors", "XdaoClient"):
+        monkeypatch.setattr(gui, name, Mock())
+    monkeypatch.setattr(theme, "set_font_scale", lambda scale: scale)
+    monkeypatch.setattr(gui.App, "_scaled_window_size", lambda self, w, h: (w, h))
+    for name in ("_build_ui", "refresh_cache_info", "log"):
+        monkeypatch.setattr(gui.App, name, Mock())
+
+    def open_app(records, *, load_failed=False):
+        settings = gui.AppSettings(_path=tmp_path / "config.json", watch_targets=records, load_failed=load_failed)
+        return gui.App(Mock(), settings=settings, maintenance=False)
+
+    return open_app
+
+
+def _stored_records(app):
+    return json.loads(app.settings.config_path.read_text(encoding="utf-8"))["watch_targets"]
+
+
+def test_classic_watch_skips_invalid_records_without_rewriting_or_logging_them(classic_app):
+    records = [
+        "private-invalid",
+        {"thread_id": 7001001, "site": "bog", "hashes": "a，b", "extra": {"color": 1}},
+        {"url_or_id": "7001002", "site": "private-site"},
+        {"url_or_id": "7001003", "hashes": 123},
+        {"url_or_id": "7001004", "max_pages": "old", "include_hashes": ["x"]},
+    ]
+    app = classic_app(records)
+    first, last = app.watch_targets
+    assert (first.resolved_site, first.thread_id, first.include_hashes) == ("bog", 7001001, ["a", "b"])
+    assert last.max_pages == 0 and last.include_hashes == ["x"]
+    logs = "\n".join(call.args[0] for call in app.log.call_args_list)
+    assert "跳过 3 条无效监控" in logs and "private" not in logs
+
+    first.state = "已检查"
+    last.exports += 1
+    assert app.persist_watch_targets()
+    assert _stored_records(app) == records
+
+
+def test_classic_watch_edits_and_removes_by_identity_preserving_other_fields(classic_app):
+    first = {"url_or_id": "7001001", "include_hashes": ["x"], "tag": "first"}
+    last = {**first, "tag": "last"}
+    bad = {"url_or_id": "7001002", "site": "other"}
+    app = classic_app([None, first, bad, last, 42])
+    left, right = app.watch_targets
+    assert left == right and left is not right
+    right.max_pages = 245
+    right.include_hashes.clear()
+    added = gui.WatchTarget("7001003")
+    app.watch_targets.append(added)
+    assert app.persist_watch_targets()
+    rows = _stored_records(app)
+    assert rows[:3] == [None, first, bad]
+    assert rows[3]["tag"] == "last" and rows[3]["max_pages"] == 245
+    assert gui.watch_list.saved_target(rows[3]).include_hashes == []
+    assert rows[4:] == [42, added.to_dict()]
+
+    app.watch_targets = [right, added]
+    assert app.persist_watch_targets()
+    assert _stored_records(app) == [None, bad, rows[3], 42, added.to_dict()]
+    app.watch_targets.clear()
+    assert app.persist_watch_targets()
+    assert _stored_records(app) == [None, bad, 42]
+
+
+def test_classic_watch_save_failure_is_explicit_and_retry_keeps_one_copy(classic_app, monkeypatch):
+    app = classic_app(["old"])
+    added = gui.WatchTarget("7001003")
+    app.watch_targets.append(added)
+    with monkeypatch.context() as patch:
+        patch.setattr(app.settings, "save", lambda: False)
+        assert app.persist_watch_targets() is False
+        assert "监控列表" in app.log.call_args.args[0] and "当前窗口" in app.log.call_args.args[0]
+    added.max_pages = 7
+    assert app.persist_watch_targets()
+    assert _stored_records(app) == ["old", added.to_dict()]
+
+
+def test_classic_unreadable_config_warns_at_startup_and_never_writes(classic_app, monkeypatch):
+    app = classic_app([], load_failed=True)
+    warning = app.log.call_args.args[0]
+    assert all(word in warning for word in ("读取失败", "未覆盖", "备份", "修复", "重启"))
+    save = Mock()
+    monkeypatch.setattr(app.settings, "save", save)
+    app.watch_targets.append(gui.WatchTarget("7001003"))
+    assert app.persist_watch_targets() is False
+    assert app.save_settings(loud=True) is False
+    assert "读取失败" in app.log.call_args.args[0] and "权限" not in app.log.call_args.args[0]
+    save.assert_not_called()
+
+
+def test_classic_unreadable_config_explains_why_login_is_temporary(classic_app, monkeypatch):
+    app = classic_app([], load_failed=True)
+    app.status_var, app.status_pill = Mock(), Mock()
+    dialog = Mock(userhash="private-value")
+    dialog.remember_var.get.return_value = True
+    monkeypatch.setattr(gui, "LoginDialog", Mock(return_value=dialog))
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *args: pytest.fail("不应弹出登录错误"))
+    app.open_login()
+    assert app._temporary_login and app.settings.userhash is None
+    text = warning.call_args.args[1]
+    assert "当前窗口" in text and "读取失败" in text and "权限" not in text and "private-value" not in text
+    assert not app.settings.config_path.exists()
 
 
 @pytest.fixture(params=[theme.LIGHT, theme.DARK], ids=["light", "dark"])

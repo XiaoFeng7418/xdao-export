@@ -11,7 +11,7 @@ from .scrolling import bind_scroll_area
 
 
 class CookiePicker(tk.Toplevel):
-    """从当前串的第一页选择发言者饼干。"""
+    """从当前串首页挑选发言者，也可取消已选的其他饼干。"""
 
     def __init__(
         self,
@@ -25,6 +25,11 @@ class CookiePicker(tk.Toplevel):
         super().__init__(master)
         gui._set_dialog_appearance(self)
         self.target_var = target_var
+        existing = dict.fromkeys(target_var.get().replace(",", " ").split())
+        first_page = sorted(counter, key=counter.__getitem__, reverse=True)
+        others = [cookie for cookie in existing if cookie not in counter]
+        # 列表按发言次数排列，写回时保留原顺序，新选的饼干追加到末尾。
+        self._apply_order = dict.fromkeys([*existing, *first_page])
         self.title("挑选饼干")
         size = theme.gap(110 * max(1.0, theme.font_scale()))
         width = min(size, self.winfo_screenwidth() - theme.gap(10))
@@ -39,14 +44,18 @@ class CookiePicker(tk.Toplevel):
 
         heading = ttk.Frame(outer)
         heading.pack(fill="x", pady=(0, theme.gap(2)))
-        ttk.Label(heading, text="第一页的饼干", style="Section.TLabel").pack(side="left")
+        title = "挑选饼干" if others else "第一页的饼干"
+        ttk.Label(heading, text=title, style="Section.TLabel").pack(side="left")
         self._count_var = tk.StringVar(master=self)
         ttk.Label(heading, textvariable=self._count_var, style="Badge.TLabel").pack(side="right")
         card = Card(outer, padding=theme.gap(3), stretch=True)
         card.pack(fill="both", expand=True)
         hint = ttk.Label(
             card.body,
-            text="可多选，点击「应用」填入「指定饼干」。",
+            text=(
+                f"列表末尾保留了 {len(others)} 个首页未出现的饼干，可取消勾选。"
+                if others else "可多选，点击「应用」填入「指定饼干」。"
+            ),
             style="CardMuted.TLabel",
             justify="left",
         )
@@ -74,14 +83,18 @@ class CookiePicker(tk.Toplevel):
         canvas.pack(side="left", fill="both", expand=True)
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
 
-        existing = set(target_var.get().replace(",", " ").split())
+        def wrap_choice(event: tk.Event) -> None:
+            # 为复选框留出宽度，长饼干和来源说明可换行。
+            event.widget.configure(wraplength=max(1, event.width - theme.gap(10)))
+
         self.vars: dict[str, tk.BooleanVar] = {}
-        for cookie, count in sorted(counter.items(), key=lambda kv: -kv[1]):
-            label = f"{cookie}（{count} 楼）"
+        for cookie in [*first_page, *others]:
+            note = f"{counter[cookie]} 楼" if cookie in counter else "首页未出现"
+            label = f"{cookie}（{note}）"
             if cookie == po_hash:
                 label += "  ← PO"
             var = tk.BooleanVar(master=self, value=cookie in existing)
-            tk.Checkbutton(
+            choice = tk.Checkbutton(
                 inner,
                 text=label,
                 variable=var,
@@ -97,8 +110,13 @@ class CookiePicker(tk.Toplevel):
                 highlightcolor=gui._PAL.accent,
                 bd=0,
                 anchor="w",
+                justify="left",
                 font=gui.SMALL_FONT,
-            ).pack(anchor="w", padx=theme.gap(2), pady=theme.gap(0.5), fill="x")
+            )
+            choice.pack(anchor="w", padx=theme.gap(2), pady=theme.gap(0.5), fill="x")
+            choice.bind("<Configure>", wrap_choice)
+            if not self.vars:
+                choice.focus_set()
             self.vars[cookie] = var
         self._update_count()
         bind_scroll_area(canvas)
@@ -124,6 +142,6 @@ class CookiePicker(tk.Toplevel):
         self._update_count()
 
     def _apply(self) -> None:
-        chosen = [cookie for cookie, var in self.vars.items() if var.get()]
+        chosen = [cookie for cookie in self._apply_order if self.vars[cookie].get()]
         self.target_var.set(" ".join(chosen))
         self.destroy()
