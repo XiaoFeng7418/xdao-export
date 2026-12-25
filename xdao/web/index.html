@@ -60,10 +60,10 @@
           <summary data-icon="sliders"><span>高级选项</span><span class="spacer" id="activeOptions"></span><i data-icon="down"></i></summary>
           <div class="stack">
             <div class="pair">
-              <label>每串最多页数<input type="number" min="0" name="max_pages" value="0" placeholder="默认 {{max_pages}} 页"></label>
-              <label>截止串号<input name="until_thread_id" maxlength="2048" placeholder="含该串，跳过更大串号"></label>
+              <label>每串最多页数<input type="text" inputmode="numeric" name="max_pages" data-limit="1000000" value="0" placeholder="默认 {{max_pages}} 页"></label>
+              <label>截止串号<input name="until_thread_id" placeholder="含该串，跳过更大串号"></label>
             </div>
-            <small>页数填 0 时，每串最多抓取 {{max_pages}} 页，含首页。</small>
+            <small>页数留空或填 0 时，每串最多抓取 {{max_pages}} 页，含首页。</small>
             <label>作者筛选<input name="include_hashes" maxlength="4096" placeholder="饼干用空格或逗号分隔，优先于导出范围"></label>
             <label>文件名模板<input name="filename_template" maxlength="255" placeholder="例如 {id} - {title}"></label>
             <div class="checks">

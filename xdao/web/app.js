@@ -114,21 +114,40 @@ function tab(logs) {
   $("#logTab").setAttribute("aria-pressed",String(logs));
   if (innerWidth <= 710) $("aside").scrollIntoView();
 }
+function pageLimit(input) {
+  // 先校验原文，避免科学记数或小数被转成整数，甚至下溢为默认值 0。
+  const text = input.value.trim().replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
+  if (!/^\d*$/.test(text)) return null;
+  const pages = Number(text);
+  return pages <= Number(input.dataset.limit) ? pages : null;
+}
+function focusRange(input) {
+  $("#monitor").close();
+  focusReader(false);
+  $("#advanced").open = true;
+  input.focus();
+  input.select();
+}
 function showActiveOptions() {
   const fields = $("#export").elements;
   const filtered = /[^\s,]/.test(fields.include_hashes.value);
   $("#scope").hidden = filtered;
   $("#editAuthors").hidden = !filtered;
   $("#scopeLabel").htmlFor = filtered ? "editAuthors" : "scope";
-  const labels = [];
-  const pages = fields.max_pages.valueAsNumber;
-  if (pages > 0) labels.push("最多 " + pages + " 页");
-  if (/[^0０]/.test(fields.until_thread_id.value.trim())) labels.push("已设截止串号");
+  const labels = [], errors = [];
+  const pages = pageLimit(fields.max_pages);
+  fields.max_pages.setCustomValidity(pages === null
+    ? "每串最多页数请填 1 到 " + fields.max_pages.dataset.limit + " 之间的整数。留空或填 0 使用默认上限。" : "");
+  if (pages === null) errors.push("页数无效");
+  else if (pages > 0) labels.push("最多 " + pages + " 页");
+  if (!fields.until_thread_id.validity.valid) errors.push("截止串号无效");
+  else if (/[^0０]/.test(fields.until_thread_id.value.trim())) labels.push("已设截止串号");
   if (fields.skip_existing.checked) labels.push("跳过已有");
   if (!fields.use_cache.checked) labels.push("缓存已关");
   if (fields.merge_export.checked) labels.push("合并导出");
-  $("#activeOptions").replaceChildren(...labels.map(label => {
+  $("#activeOptions").replaceChildren(...[...errors,...labels].map((label,index) => {
     const tag = document.createElement("span");
+    if (index < errors.length) tag.dataset.level = "error";
     tag.textContent = label;
     return tag;
   }));
@@ -137,7 +156,10 @@ $("#editAuthors").onclick = () => {
   $("#advanced").open = true;
   $("[name=include_hashes]").focus();
 };
-$("#advanced").addEventListener("input", showActiveOptions, true);
+$("#advanced").addEventListener("input", event => {
+  if (event.target.name === "until_thread_id") event.target.setCustomValidity("");
+  showActiveOptions();
+}, true);
 let mergePreference = false;
 function formatChanged() {
   const format = $("#export").elements.format_key.value;

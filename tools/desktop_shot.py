@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -89,6 +90,57 @@ def exercise_active_options(window, out: Path) -> None:
     print("PASS: restored filters, range summary, author edit and reset", flush=True)
 
 
+def exercise_export_range(window) -> None:
+    """核对原始输入、折叠提示和提交失败后的焦点，确保错误范围不会写入监控。"""
+    read, run = window.evaluate_js, window.run_js
+
+    def enter(name, value):
+        run(f'''{{
+          const field = $("#export").elements.{name};
+          field.value = {json.dumps(value)};
+          field.dispatchEvent(new Event("input", {{bubbles:true}}));
+          $("#advanced").open = false;
+          $("#toast").hidden = true;
+        }}''')
+
+    def check_error(name, label):
+        wait_for(window, f'''!$("#monitor").open && $("#advanced").open && !$("#start").disabled &&
+            document.activeElement.name === "{name}" && !$("#toast").hidden &&
+            $("#toast").textContent.includes("{label}")''')
+        assert read(f'''!$("#targets").children.length && !reading &&
+            !document.activeElement.validity.valid && document.activeElement.selectionStart === 0 &&
+            document.activeElement.selectionEnd === document.activeElement.value.length &&
+            $("#activeOptions").textContent.includes("{label}无效")''')
+        assert not AppSettings.load().watch_targets
+
+    for value in ("1e2", "1e-999", "2.0", "1.5", "1.999999999999999999", "-1", "2页", "1000001"):
+        enter("max_pages", value)
+        assert read('$("[name=max_pages]").value') == value
+        assert read('''!$("#advanced").open && $("#activeOptions").textContent === "页数无效" &&
+            !$("[name=max_pages]").validity.valid''')
+
+    for action in ('$("#preview").click()', 'window.dispatchEvent(new KeyboardEvent("keydown",{ctrlKey:true,key:"Enter"}))',
+                   '$("#watch").click(); $("#add").click()'):
+        enter("max_pages", "1e-999")
+        run(action)
+        check_error("max_pages", "页数")
+    for value, expected in ((" ００８ ", 8), ("1000000", 1000000), ("0", 0), ("", 0)):
+        enter("max_pages", value)
+        assert read('payload().options.max_pages') == expected
+        assert read('$("#activeOptions").textContent') == (f"最多 {expected} 页" if expected else "")
+
+    enter("until_thread_id", "1000.5")
+    run('$("#watch").click(); $("#add").click()')
+    check_error("until_thread_id", "截止串号")
+    assert read('$("[name=until_thread_id]").value === "1000.5"')
+    enter("until_thread_id", "https://www.nmbxd.com/t/1000?page=2")
+    run('$("#preview").click()')
+    wait_for(window, '!!reading && reading.id === "1000" && !$("#start").disabled')
+    enter("until_thread_id", "")
+    assert read('!reading && !$("#activeOptions").textContent')
+    print("PASS: strict page limits, range errors and watch list unchanged after invalid input", flush=True)
+
+
 def inspect_window(window, out: Path) -> None:
     read, run = window.evaluate_js, window.run_js
     wait_for(window, '!document.querySelector("#theme").disabled')
@@ -148,6 +200,7 @@ def inspect_window(window, out: Path) -> None:
     wait_for(window, '!$("#start").disabled')
     assert read('!reading && $("iframe").hidden && $("#status").hidden')
     run('$("#thread").value="1000"; $("#thread").dispatchEvent(new Event("input"))')
+    exercise_export_range(window)
 
 
 def exercise_login(window, attempts) -> None:

@@ -300,6 +300,9 @@ class Service:
             with self.lock:
                 return dict(result=self._command(action, data))
         except (ValueError, ThreadListError, watch_list.WatchListError, pdf_opts.PdfOptionsError, OSError) as exc:
-            return dict(error=_clean(exc, (self._temporary_login, self.settings.userhash, self.settings.proxy))[:512])
+            message = _clean(exc, (self._temporary_login, self.settings.userhash, self.settings.proxy))[:512]
+            if isinstance(exc, options.CutoffError):
+                return dict(error=message, field='until_thread_id')
+            return dict(error=message)
         except Exception:
             return dict(error='操作失败，请重试。')

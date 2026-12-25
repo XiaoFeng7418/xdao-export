@@ -1,6 +1,14 @@
 async function request(action, data = {}) {
   const reply = await window.pywebview.api.desktop(action, data);
-  if (reply.error) throw Error(reply.error);
+  if (reply.error) {
+    const cutoff = $("#export").elements.until_thread_id;
+    if (reply.field === "until_thread_id" && cutoff.value === data.options?.until_thread_id) {
+      cutoff.setCustomValidity(reply.error);
+      showActiveOptions();
+      focusRange(cutoff);
+    }
+    throw Error(reply.error);
+  }
   return reply.result;
 }
 const report = error => notify(error.message || "操作未完成，请重试。");
@@ -15,6 +23,7 @@ function values(form) {
   for (const input of $(form).elements) {
     if (!input.name || input.type === "radio" && !input.checked) continue;
     if (input.type === "checkbox") result[input.name] = input.checked;
+    else if (input.name === "max_pages") result[input.name] = pageLimit(input);
     else if (input.type === "number" && !input.name.startsWith("pdf_")) result[input.name] = Number(input.value);
     else result[input.name] = input.value;
   }
@@ -120,15 +129,21 @@ function invalidate() {
   if (reading) showPreview(null);
 }
 function payload() {
+  showActiveOptions();
+  const invalid = $("#advanced input:invalid");
+  if (invalid) {
+    focusRange(invalid);
+    throw Error(invalid.validationMessage);
+  }
   return {text:$("#thread").value,options:values("#export")};
 }
 async function start(kind) {
   if ($("#start").disabled) return;
   const watching = kind === "once" || kind === "watch";
-  if (!$(watching ? "#watches" : "#export").reportValidity()) return;
   const data = watching
     ? {options:{...values("#watches"),use_cache:$("[name=use_cache]").checked}}
     : payload();
+  if (!$(watching ? "#watches" : "#export").reportValidity()) return;
   const version = revision;
   lock(true);
   try {
@@ -218,13 +233,7 @@ async function connect() {
       invalidate();
     }
   });
-  bind("add",() => {
-    // 输入尚未完成时，数字框可能返回空串，不能当作默认页数。
-    if (!$("#export").elements.max_pages.validity.valid) {
-      throw Error("请在主窗口「高级选项」中填写有效的每串最多页数，留空或填 0 使用默认上限。");
-    }
-    return editList("add",payload());
-  });
+  bind("add",() => editList("add",payload()));
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
   bind("cancel",async () => {

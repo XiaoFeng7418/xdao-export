@@ -32,6 +32,10 @@ CHOICES = {'format_key': tuple(EXPORTERS), 'scope': ('all', 'po'), 'image_mode':
 MAX_INPUT = 131072
 
 
+class CutoffError(ValueError):
+    """截止串号输入无效，界面可定位到对应的输入框。"""
+
+
 def parse_entries(text: str) -> list[str]:
     if not isinstance(text, str) or len(text) > MAX_INPUT:
         raise ValueError('清单过长，请分批导出。')
@@ -85,6 +89,8 @@ def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppS
             if not isinstance(value, bool):
                 raise ValueError('开关值无效。')
         elif not isinstance(value, str) or len(value) > 4096 or '\x00' in value:
+            if key == 'until_thread_id':
+                raise CutoffError('「截止串号」请填写不超过 4096 个字符的串号或串网址。')
             raise ValueError('文本设置无效。')
         else:
             value = value.strip()
@@ -93,7 +99,10 @@ def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppS
         clean[key] = value
     settings = replace(current, **clean)
     if fields == EXPORT:
-        settings.until_thread_id = until_thread_text(settings.until_thread_id)
+        try:
+            settings.until_thread_id = until_thread_text(settings.until_thread_id)
+        except ValueError as exc:
+            raise CutoffError(str(exc)) from exc
         if settings.image_mode == 'folder' and settings.format_key not in ('html', 'markdown'):
             raise ValueError('只有 HTML 和 Markdown 支持将图片保存到同名目录。')
     if fields == PREFERENCES:

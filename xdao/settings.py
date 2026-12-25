@@ -389,27 +389,21 @@ def _as_int(value, fallback: int) -> int:
 
 
 def _max_pages(value, fallback: int) -> int:
-    """保留 0 和正整数。无效值使用 fallback。"""
-    try:
-        result = int(value)
-    except (TypeError, ValueError):
-        return fallback
-    return result if result >= 0 else fallback
+    """只接受非负整数及十进制数字文本，避免把布尔值或小数转换成页数。"""
+    if type(value) is int:
+        return value if value >= 0 else fallback
+    text = value.strip() if isinstance(value, str) else ""
+    return _as_int(text, fallback) if text.isdecimal() else fallback
 
 
 def _until_thread_id(value, fallback: str) -> str:
-    """用 cache.parse_thread_id 校验截止串号，保留输入的网址或数字文本。"""
-    text = str(value if value is not None else "").strip()
-    # 配置中手写的 0 按未设置处理。
-    if not text or text == "0":
-        return fallback
-    try:
-        from .cache import parse_thread_id
+    """沿用界面的串号校验规则，空值、零和无效输入使用默认值。"""
+    from .cache import until_thread_text
 
-        thread_id = parse_thread_id(text)
-    except Exception:  # noqa: BLE001  解析失败时保留其他配置
+    try:
+        return until_thread_text(value) or fallback
+    except ValueError:
         return fallback
-    return text if thread_id is not None else fallback
 
 
 def _export_font_size(value, fallback: int) -> int:

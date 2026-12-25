@@ -171,6 +171,16 @@ def test_export_range_matches_fetcher_default(monkeypatch):
     assert "含该串，跳过更大串号" in doc
 
 
+def test_page_limit_preserves_input_until_integer_validation():
+    from xdao.desktop import options
+
+    doc = launcher.document()
+    pages, = re.findall(r'<input [^>]*name="max_pages"[^>]*>', doc)
+    assert 'type="text"' in pages and 'inputmode="numeric"' in pages
+    assert f'data-limit="{options.LIMITS["max_pages"][1]}"' in pages
+    assert 'maxlength=' not in pages and 'required' not in pages
+
+
 def test_preview_is_opaque_and_uses_text_nodes():
     doc = launcher.document()
     assert 'sandbox=""' in doc and 'referrerpolicy="no-referrer"' in doc

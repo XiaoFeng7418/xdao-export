@@ -347,12 +347,10 @@ def test_broken_config_file_falls_back_to_defaults(config_path: Path, broken: st
 
 
 # ---------------------------------------------------------------- 导出范围
-# 页数上限与串号截止：0 / 空串都是**合法值**（分别表示"不限"与"不截止"），
-# 所以坏值的判据与 PDF 那几项不同 —— 这里专门钉住这条边界。
 
 
 def test_export_range_defaults_are_unlimited(config_path: Path) -> None:
-    """全新配置：页数不限（0）、串号不截止（空串）。"""
+    """默认使用安全页数上限，不限制串号。"""
     settings = fresh_config(config_path)
     assert {name: getattr(settings, name) for name in RANGE_FIELDS} == RANGE_DEFAULTS
     assert settings.max_pages == 0
@@ -360,10 +358,9 @@ def test_export_range_defaults_are_unlimited(config_path: Path) -> None:
 
 
 def test_export_range_round_trip(config_path: Path) -> None:
-    """两个新字段要能原样存下来、再读回来。"""
+    """保存后重新加载，保留页数上限和界面回显的串网址。"""
     settings = fresh_config(config_path)
     settings.max_pages = 12
-    # 网址原样存（界面上回显的是用户写的那一串），解析另有 parse_thread_id 一套。
     settings.until_thread_id = "https://www.nmbxd1.com/t/50000001"
     settings.save()
 
@@ -373,7 +370,7 @@ def test_export_range_round_trip(config_path: Path) -> None:
 
 
 def test_export_range_zero_and_empty_survive_a_round_trip(config_path: Path) -> None:
-    """0 与空串是"不限/不截止"的正规写法，不能被偷偷换成别的值。"""
+    """保存后重新加载，保留表示默认范围的零和空串。"""
     settings = fresh_config(config_path)
     settings.max_pages = 0
     settings.until_thread_id = ""
@@ -386,30 +383,40 @@ def test_export_range_zero_and_empty_survive_a_round_trip(config_path: Path) -> 
 
 @pytest.mark.parametrize(
     "bad",
-    (None, "", "abc", -1, "3.5", [], {}),
+    (None, "", "abc", -1, True, False, 3.5, 3.0, "3.5", "1_0", "+3", "²", [], {}),
 )
 def test_bad_max_pages_falls_back_to_unlimited(config_path: Path, bad: object) -> None:
-    """坏值只影响页数上限这一项，且回落到"不限"（0）；读配置绝不抛异常。"""
+    """无效的页数上限回退至默认值，保留截止串号。"""
     write_config(config_path, {"max_pages": bad, "until_thread_id": "50000001"})
 
     loaded = load_config(config_path)
 
     assert loaded.max_pages == DEFAULT_MAX_PAGES
-    assert loaded.until_thread_id == "50000001"  # 另一项不受牵连
+    assert loaded.until_thread_id == "50000001"
+
+
+@pytest.mark.parametrize("value", (12, "12", " 0012 ", "１２"))
+def test_max_pages_accepts_integers_and_decimal_text(config_path: Path, value: object) -> None:
+    write_config(config_path, {"max_pages": value})
+
+    assert load_config(config_path).max_pages == 12
 
 
 @pytest.mark.parametrize(
     "bad",
-    (None, "", "不是网址", "abc123xyz", 0, [], {}),
+    (
+        None, "", "不是网址", "abc123xyz", 0, [], {}, 7001.5, "7001串", "https://example.com/t/7001",
+        "https://www.nmbxd1.com/t/7001.5", "https://bog.ac/t/7001/0",
+    ),
 )
 def test_bad_until_thread_id_falls_back_to_no_cutoff(config_path: Path, bad: object) -> None:
-    """解析不出串号的截止值一律当"没填"；不影响页数上限。"""
+    """无效的截止串号回退至默认值，保留页数上限。"""
     write_config(config_path, {"max_pages": 7, "until_thread_id": bad})
 
     loaded = load_config(config_path)
 
     assert loaded.until_thread_id == DEFAULT_UNTIL_THREAD_ID
-    assert loaded.max_pages == 7  # 另一项不受牵连
+    assert loaded.max_pages == 7
 
 
 @pytest.mark.parametrize(
@@ -418,12 +425,15 @@ def test_bad_until_thread_id_falls_back_to_no_cutoff(config_path: Path, bad: obj
         (50000001, "50000001"),  # 纯数字（JSON 里也可能写成数字）
         (" 50000001 ", "50000001"),  # 手改配置时带空白
         ("https://www.nmbxd1.com/t/50000001", "https://www.nmbxd1.com/t/50000001"),
+        ("https://bog.ac/t/7001/3", "https://bog.ac/t/7001/3"),
+        ("https://bog.ac/t/9", "9"),
+        ("https://bog.ac/t/12/3", "12"),
     ),
 )
 def test_until_thread_id_keeps_anything_parseable(
     config_path: Path, good: object, expected: str
 ) -> None:
-    """能解析出串号就原样保留原文（数字写进来则存成字符串）。"""
+    """保留可回显的网址，B 岛短串链接转换成串号文本。"""
     write_config(config_path, {"until_thread_id": good})
 
     assert load_config(config_path).until_thread_id == expected

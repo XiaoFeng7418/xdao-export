@@ -542,10 +542,11 @@ def test_watch_list_cutoff_filters_only_new_entries(desktop):
     assert [t['url_or_id'] for t in saved['watch_targets']] == ['1009', '1001', '1000', 'https://bog.ac/t/1001']
 
 
-@pytest.mark.parametrize('raw', ['1001.5', '1001页', 'https://bog.ac/t/1001.5', '-1'])
+@pytest.mark.parametrize('raw', ['1001.5', '1001页', 'https://bog.ac/t/1001.5', '-1', '1' * 4097])
 def test_invalid_cutoff_does_not_change_watch_list(desktop, raw):
     reply = desktop.command('add', dict(text='1001\n1002', options={'until_thread_id': raw}))
     assert '截止串号' in reply.get('error', '')
+    assert reply.get('field') == 'until_thread_id'
     assert not desktop.settings.watch_targets and not desktop.settings.config_path.exists()
 
 
@@ -557,6 +558,7 @@ def test_zero_cutoff_keeps_all_entries(desktop):
 def test_watch_list_empty_range_does_not_save(desktop):
     reply = desktop.command('add', dict(text='1002\n1003', options={'until_thread_id': '1001'}))
     assert '截止范围内没有可添加的串' in reply['error']
+    assert 'field' not in reply
     assert not desktop.settings.watch_targets
     assert not desktop.settings.config_path.exists()
 
