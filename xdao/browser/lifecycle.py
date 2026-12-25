@@ -121,7 +121,7 @@ class LoginBrowser:
         for browser in browsers:
             if browser != self.info:
                 self.info = browser
-                self._browser_note = f"{browsers[0].name} 起不来，这次改用 {browser.name}。"
+                self._browser_note = f"{browsers[0].name} 启动失败，已切换到 {browser.name}。"
             # 每个浏览器单独创建临时目录，避免重用上次已清理的路径。
             candidates = (
                 [self._fresh_candidate(), self.profile, *browser_login.fallback_profile_dirs(self.profile)]
@@ -134,7 +134,7 @@ class LoginBrowser:
                 except Exception as exc:  # noqa: BLE001  按异常类型判断是否可以重试
                     attempt_no += 1
                     self._attempt_notes.append(
-                        f"第 {attempt_no} 扇没成：{self.info.name} 开在 "
+                        f"第 {attempt_no} 次启动失败：{self.info.name}，"
                         f"{self._attempt_profile_label(chosen)}，"
                         f"{browser_login._first_line_of(exc)}"
                     )
@@ -162,15 +162,13 @@ class LoginBrowser:
             quarantined = self._quarantine_dead_persistent(dead_persistent)
             message = (
                 f"{first_error}\n\n"
-                "试过的每个资料目录都是刚起来就退出（多半是目录里的旧状态坏了，"
-                "或者被安全软件拦下）。可以试着关掉安全软件的浏览器防护再点一次，"
-                "或者改用「直接粘贴饼干登录」。"
+                "请检查浏览器能否正常打开、资料目录是否可写。"
+                "也可选择「直接粘贴饼干登录」。"
             )
             if quarantined is not None:
                 message += (
-                    f"\n\n那份持久资料目录已经连着 {browser_login.DEAD_PROFILE_STRIKES} 次没起来，"
-                    f"程序把它改名留在原地了：{quarantined}。"
-                    "里面的登录状态一点没动，想留就留着；下次登录会用一份全新的目录。"
+                    f"\n\n使用持久资料目录连续 {browser_login.DEAD_PROFILE_STRIKES} 次启动失败，"
+                    f"原目录已改名备份至 {quarantined}。"
                 )
             raise CdpError(message) from first_error
         raise first_error
@@ -224,25 +222,20 @@ class LoginBrowser:
         reaped = self._adopt_process_side_findings(live)
         if live:
             names = "、".join(path.name for path in live[:5])
-            self._census_note = (
-                f"开窗前普查：探到 {len(live)} 扇还活着的程序窗口（{names}）。"
-            )
+            self._census_note = f"开窗前普查：发现 {len(live)} 个登录窗口（{names}）。"
         else:
-            self._census_note = "开窗前普查：没探到活着的程序窗口，这次是全新开的一扇。"
+            self._census_note = "开窗前普查：未发现可连接的登录窗口。"
         if reaped:
             self._census_note += (
-                f"进程侧探到 {len(reaped)} 扇端口失联的旧窗口（"
-                f"{'、'.join(path.name for path in reaped[:5])}），已先收掉，"
-                "免得它和当前程序使用的窗口混在一起。"
+                f"另有 {len(reaped)} 个旧窗口的调试端口无响应（"
+                f"{'、'.join(path.name for path in reaped[:5])}），已请求关闭。"
             )
         attachable = self._attachable_from(live)
         if not attachable:
             # 调试端口可能晚于窗口就绪。
             waited = browser_login.wait_for_attachable_window(self.profile, expect=len(live))
             if waited:
-                self._census_note += (
-                    f"宽限重探：等了一下，「{waited[0].name}」把调试端口接上了，直接接手。"
-                )
+                self._census_note += f"等待后，「{waited[0].name}」的调试端口已就绪。"
                 attachable = self._attachable_from(waited)
         if len(attachable) > 1:
             attachable = self._order_by_login(attachable)
@@ -254,13 +247,13 @@ class LoginBrowser:
             # 复用窗口缺少 Popen 句柄，关闭时需按资料目录清理。
             self._attached = True
             self._profile_note = (
-                f"接到之前开着的程序窗口上了（资料目录 {chosen}）。"
-                "那个窗口里登录过就接着用；要重新登录也请在【这个】窗口里做。"
+                f"已连接原有登录窗口（资料目录 {chosen}）。"
+                "如需重新登录，请在该窗口中操作。"
             )
-            self._census_note += f"接手了「{chosen.name}」这一扇。"
+            self._census_note += f"已复用「{chosen.name}」。"
             return self
         if live:
-            self._census_note += "挨个问了一遍都没接上，照常新开一扇。"
+            self._census_note += "连接失败，将打开新窗口。"
         return None
 
     @staticmethod
@@ -295,7 +288,7 @@ class LoginBrowser:
             return [item for _flag, item in scored]
         names = "、".join(item[0].name for item in logged[:5])
         self._census_note += (
-            f"其中 {len(logged)} 扇的罐里留着登录痕迹（{names}），先接这一扇。"
+            f"其中 {len(logged)} 个窗口有登录记录（{names}），优先复用。"
         )
         return logged + [item for flag, item in scored if not flag]
 
@@ -321,9 +314,8 @@ class LoginBrowser:
         if code is None:
             return ""
         return (
-            f"{self.info.name} 刚起来就退出了（退出码 {code}），"
-            "所以读不到它的调试接口。装了什么拦截软件的话先关掉再试，"
-            "也可以改用「直接粘贴饼干登录」。"
+            f"{self.info.name} 刚起来就退出了（退出码 {code}），无法连接调试接口。"
+            "请重试或选择「直接粘贴饼干登录」。"
         )
 
     def _reset_process(self) -> None:
@@ -351,20 +343,17 @@ class LoginBrowser:
         if chosen == self.temp_profile:
             # 切换目录后，旧目录中的登录状态仍保留。
             return (
-                f"这次用的是临时资料目录（{chosen}），"
-                "关掉登录窗口后会自动清掉，不影响你自己的浏览器。"
+                f"临时资料目录：{chosen}。"
+                "关闭登录窗口后，程序会尝试清理该目录。"
             )
         if chosen == self.profile:
             # 持久资料目录可能恢复上次的页面，页面内容不能证明当前会话有效。
             return (
-                f"这次用的是程序自己存的浏览器资料目录（{chosen}），"
-                "它留着我们以前用这扇窗登录时打开过的页面——你在窗口里"
-                "看到旧的『饼干列表』就是这么来的，跟你自己平时上网的"
-                "浏览器无关。这一份的饼干会跨窗口留着，登录成功一次之后"
-                "再开一般不用重登；要让这扇窗回到全新状态，关掉所有程序"
-                "开的登录窗口后删掉这个文件夹即可（只动程序自己这份）。"
+                f"程序的独立资料目录：{chosen}。"
+                "此目录与日常浏览器分开，可能保留登录状态和上次打开的饼干列表。"
+                "如需重置，请先关闭程序打开的所有登录窗口，再将此目录改名备份。"
             )
-        return f"配置目录里的浏览器资料用不了，这次改用了 {chosen}。"
+        return f"已使用备用资料目录：{chosen}。"
 
     def _adopt_a_window_that_outlived_the_launcher(
         self,
@@ -406,10 +395,7 @@ class LoginBrowser:
                         self._profile_note = self._profile_note_for(chosen)
                         # 沿用复用窗口的清理方式。
                         self._attached = True
-                        self._handoff_note = (
-                            "启动进程把窗口交给了另一个进程、自己先退出了；"
-                            "程序回头看见端口答话，直接认下这扇窗，没有再开第二扇。"
-                        )
+                        self._handoff_note = "其他进程已接管登录窗口，程序已连接原窗口。"
                         self._discard_stderr_log()
                         return self
                     if handed_over:
@@ -428,7 +414,7 @@ class LoginBrowser:
             chosen.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             # 目录创建失败时由 start 决定是否换用备用目录。
-            raise CdpError(f"浏览器资料目录用不了：{exc}") from exc
+            raise CdpError(f"浏览器资料目录不可用：{exc}") from exc
         if browser_login._is_our_profile_dir(chosen, self.profile) and chosen not in self._temp_dirs:
             # 仅登记程序创建的临时和备用目录，保留用户的持久资料目录。
             self._temp_dirs.append(chosen)
@@ -493,23 +479,16 @@ class LoginBrowser:
                     return adopted
                 # 在 stop 前读取原始退出码，避免被强制终止的状态覆盖。
                 code = self.process.returncode
-                message = (
-                    f"{self.info.name} 刚起来就退出了（退出码 {code}）。"
-                    "资料目录里的旧状态坏掉、或者被安全软件拦下时会这样；"
-                    "程序会换一个干净目录、必要时再换一个浏览器重试。"
-                )
+                message = f"{self.info.name} 刚起来就退出了（退出码 {code}）。"
                 if code == 21:
                     # Windows 的 ERROR_NOT_READY 也可能出现在进程退出后的清理阶段。
-                    message += "（这个码常常表示进程已经退出、收尾时才报出来，未必是崩溃原因。）"
+                    message += "退出码 21 可能来自清理阶段，仅凭此码无法确定退出原因。"
                 if code == 0 and stale_text is not None:
                     # 如果启动前已有端口文件，正常退出可能表示其他实例正在使用该目录。
-                    message += (
-                        "（这份目录启动前就有一扇窗开着、留着端口文件；浏览器遇到这种"
-                        "情况通常把要开的页面交给那一扇、自己就退出了，这一条多半如此。）"
-                    )
+                    message += "启动前已有调试端口文件，可能有其他浏览器实例在使用该目录。"
                 tail = self._stderr_tail_note()
                 if tail:
-                    message += f"（浏览器自己最后几行话：{tail}）"
+                    message += f"浏览器启动日志：{tail}"
                 self.stop()
                 raise CdpError(message)
             if port_file.exists():
@@ -540,17 +519,17 @@ class LoginBrowser:
         tail = self._stderr_tail_note()
         self.stop()
         message = (
-            f"等了 {self.timeout:g} 秒还没等到 {self.info.name} 的调试端口。"
-            "请确认浏览器能正常打开；装了安全软件时也可能拦下调试端口。"
+            f"等待 {self.info.name} 调试端口超时（{self.timeout:g} 秒）。"
+            "请确认浏览器能正常打开，然后重试。"
         )
         if tail:
-            message += f"（浏览器自己最后几行话：{tail}）"
+            message += f"浏览器启动日志：{tail}"
         raise CdpError(message)
 
     def devtools_http(self, path: str) -> str:
         """返回 CDP 调试接口的 HTTP 基址。"""
         if not self.port:
-            raise CdpError("浏览器还没启动，调试端口未知。")
+            raise CdpError("浏览器尚未启动，调试端口不可用。")
         return f"http://127.0.0.1:{self.port}/{path.lstrip('/')}"
 
     def _discard_stderr_log(self) -> None:

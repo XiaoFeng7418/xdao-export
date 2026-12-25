@@ -1285,10 +1285,10 @@ def test_start_reuses_a_window_the_program_left_open(tmp_path: Path, monkeypatch
     assert result.process is None
     assert result.port == 9333
     assert result.browser_ws_url == "ws://127.0.0.1:9333/devtools/browser/guid-old"
-    assert "接到之前开着的程序窗口" in result.profile_note
+    assert "已连接原有登录窗口" in result.profile_note
     # 诊断应指明复用的窗口，并保留实际使用的资料目录。
-    assert f"接手了「{live.name}」这一扇" in result.census_note
-    assert "探到 1 扇" in result.census_note
+    assert f"已复用「{live.name}」" in result.census_note
+    assert "发现 1 个登录窗口" in result.census_note
     assert result.used_profile == live
 
 
@@ -1296,7 +1296,7 @@ def test_census_note_says_a_plain_new_window_was_all_there_was(tmp_path: Path) -
     """未发现可用窗口与发现窗口后连接失败需分别报告。"""
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), tmp_path / "profile")
     assert browser._try_attach_live() is None
-    assert browser.census_note == "开窗前普查：没探到活着的程序窗口，这次是全新开的一扇。"
+    assert browser.census_note == "开窗前普查：未发现可连接的登录窗口。"
     assert browser.used_profile == tmp_path / "profile"
 
 
@@ -1307,8 +1307,8 @@ def test_census_note_records_windows_it_could_not_attach(tmp_path: Path, monkeyp
     monkeypatch.setattr(bl, "live_browser_dirs", lambda profile: [dead])
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), tmp_path / "profile")
     assert browser._try_attach_live() is None
-    assert "探到 1 扇" in browser.census_note
-    assert "都没接上" in browser.census_note and "照常新开" in browser.census_note
+    assert "发现 1 个登录窗口" in browser.census_note
+    assert "连接失败，将打开新窗口" in browser.census_note
 
 
 def test_stop_leaves_a_reused_window_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1359,9 +1359,9 @@ def test_reuse_prefers_the_window_whose_jar_has_a_userhash(
     ], "两扇都得问一遍才知道谁的罐里有东西"
     assert result.used_profile == second, "罐里有 userhash 的那扇优先"
     assert result.port == 9444
-    assert "其中 1 扇的罐里留着登录痕迹" in result.census_note
-    assert "探到 2 扇" in result.census_note
-    assert f"接手了「{second.name}」这一扇" in result.census_note
+    assert "其中 1 个窗口有登录记录" in result.census_note
+    assert "发现 2 个登录窗口" in result.census_note
+    assert f"已复用「{second.name}」" in result.census_note
 
 
 def test_reuse_keeps_the_candidate_order_when_no_jar_has_a_userhash(
@@ -1377,8 +1377,8 @@ def test_reuse_keeps_the_candidate_order_when_no_jar_has_a_userhash(
     )
     result = browser._try_attach_live()
     assert result is not None and result.used_profile == first
-    assert "登录痕迹" not in result.census_note, "都没登录过就没什么可点名的"
-    assert f"接手了「{first.name}」这一扇" in result.census_note
+    assert "登录记录" not in result.census_note
+    assert f"已复用「{first.name}」" in result.census_note
 
 
 def test_reuse_does_not_ask_about_the_jar_when_only_one_window_is_alive(
@@ -2043,8 +2043,8 @@ def test_process_side_census_adopts_a_live_window_the_port_census_missed(
     assert result is not None and result.used_profile == live
     assert result.port == 9666
     assert killed == [], "端口还在答话的窗不是僵尸，不许收"
-    assert f"接手了「{live.name}」这一扇" in result.census_note
-    assert "探到 1 扇" in result.census_note
+    assert f"已复用「{live.name}」" in result.census_note
+    assert "发现 1 个登录窗口" in result.census_note
 
 
 def test_process_side_census_reaps_zombie_windows_before_opening_a_new_one(
@@ -2059,9 +2059,9 @@ def test_process_side_census_reaps_zombie_windows_before_opening_a_new_one(
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), tmp_path / "profile")
     assert browser._try_attach_live() is None
     assert killed == [zombie], "清理端口失联的浏览器进程，避免遗留窗口。"
-    assert "进程侧探到 1 扇" in browser.census_note
-    assert zombie.name in browser.census_note and "已先收掉" in browser.census_note
-    assert "没探到活着的程序窗口" in browser.census_note
+    assert "1 个旧窗口的调试端口无响应" in browser.census_note
+    assert zombie.name in browser.census_note and "已请求关闭" in browser.census_note
+    assert "未发现可连接的登录窗口" in browser.census_note
 
 
 def test_live_browser_dirs_lists_only_live_windows_newest_first(
@@ -2348,7 +2348,7 @@ def test_launch_leaves_a_foreign_port_file_alone_and_never_trusts_it(
     browser = bl.LoginBrowser(bl.BrowserInfo("Edge", "msedge.exe"), profile, timeout=0.3)
     with pytest.raises(bl.BrowserLoginError) as raised:
         browser._launch(profile)
-    assert "还没等到" in str(raised.value), "旧端口不算数：要一直等到超时"
+    assert "调试端口超时" in str(raised.value), "旧端口文件不能作为本次启动成功的依据。"
     assert browser.port == 0
     assert stale.read_text(encoding="utf-8") == stale_text, "别人那扇窗的文件一个字节都不许动"
 
@@ -2400,7 +2400,7 @@ def test_launch_explains_a_takeover_by_an_already_open_window(
         browser._launch(profile)
     message = str(raised.value)
     assert "退出码 0" in message
-    assert "就有一扇窗开着" in message, "退出码 0 + 启动前有端口文件：是那一扇接管了，不是目录坏了"
+    assert "可能有其他浏览器实例在使用该目录" in message
     assert (profile / "DevToolsActivePort").read_text(encoding="utf-8") == stale_text
 
 
@@ -2483,7 +2483,7 @@ def test_launch_reports_the_browsers_own_last_words(
         browser._launch(profile)
     message = str(raised.value)
     assert "退出码 21" in message
-    assert "浏览器自己最后几行话" in message
+    assert "浏览器启动日志" in message
     assert "profile is locked by another process" in message, "原话要带出来，不能只留程序猜的"
     assert not log.exists(), "读完了就把日志删掉，别给它攒垃圾"
 
@@ -2683,7 +2683,9 @@ def test_devtools_failure_hint_reports_a_browser_that_already_died() -> None:
     browser.process = _FakeProcess(3)
     hint = browser.devtools_failure_hint()
     assert "Fake" in hint and "3" in hint
+    assert bl._DEAD_ON_STARTUP_MARKER in hint
     assert "直接粘贴饼干登录" in hint, "应提供可用的替代登录方式。"
+    assert "关掉" not in hint
     assert not bl._profile_failure(OSError(errno.ENOENT, "找不到文件"))
     assert not bl._profile_failure(RuntimeError("跟目录无关"))
 
@@ -2753,9 +2755,9 @@ def test_start_tells_the_user_when_it_lands_on_the_persistent_profile(
         note = browser.profile_note
         assert note, "落到持久目录不能一声不吭"
         assert str(profile) in note, "得把用的是哪份目录点名"
-        assert "程序自己存的" in note, "应说明不会读取日常浏览器资料目录"
-        assert "饼干列表" in note, "窗里旧画面的来历要说破"
-        assert "删掉这个文件夹" in note, "得给一条回到全新状态的路"
+        assert "与日常浏览器分开" in note
+        assert "上次打开的饼干列表" in note
+        assert "改名备份" in note and "删掉" not in note
 
 
 def test_a_launch_error_that_never_retries_still_deletes_the_temp_profile(
@@ -3364,7 +3366,8 @@ def test_start_reports_clearly_when_every_browser_dies_at_once(
     message = str(caught.value)
     assert bl._DEAD_ON_STARTUP_MARKER in message
     assert "直接粘贴饼干登录" in message
-    assert "资料目录" in message, "要说清是目录的事，别让用户以为是浏览器坏了"
+    assert "资料目录是否可写" in message
+    assert "关掉" not in message
     assert browser.process is None, "试完要收干净，别留一个已经死掉的进程"
     assert browser.temp_profile is None or not browser.temp_profile.exists(), (
         "试完的临时目录也要清掉"
@@ -3394,15 +3397,15 @@ def test_dead_persistent_profile_is_quarantined_after_two_strikes(
         first.start()
     assert bl._DEAD_ON_STARTUP_MARKER in str(caught.value)
     assert profile.exists(), "第一次只是记一笔，不许动用户的目录"
-    assert "改名留在原地" not in str(caught.value)
+    assert "改名备份" not in str(caught.value)
     assert bl._dead_profile_strikes(profile) == 1
 
     second = bl.LoginBrowser(edge, profile, timeout=0.5)
     with pytest.raises(bl.BrowserLoginError) as caught:
         second.start()
     message = str(caught.value)
-    assert f"连着 {bl.DEAD_PROFILE_STRIKES} 次没起来" in message
-    assert "改名留在原地" in message
+    assert f"连续 {bl.DEAD_PROFILE_STRIKES} 次启动失败" in message
+    assert "原目录已改名备份" in message
     assert not profile.exists(), "第二次该让位了"
     backups = list(artifacts_dir.glob(f"{bl.USER_DATA_DIR_NAME}.damaged-*"))
     assert len(backups) == 1, backups
@@ -5662,7 +5665,7 @@ def test_launch_adopts_the_window_that_outlived_the_launcher(
     assert browser.browser_ws_url == "ws://127.0.0.1:9555/devtools/browser/handover"
     assert browser.process is not None and browser.process.returncode == 0
     assert browser._attached is True, "窗口不归 Popen 那个进程管，收尾要按资料目录收"
-    assert "没有再开第二扇" in browser.handoff_note, "运行日志里要说清这一扇是认下来的"
+    assert "已接管登录窗口" in browser.handoff_note and "已连接原窗口" in browser.handoff_note
 
 
 def test_launch_treats_a_mute_old_port_file_as_no_handover(
@@ -5729,8 +5732,8 @@ def test_every_failed_attempt_leaves_a_line_for_the_log(
 
     expected = 1 + 1 + len(bl.fallback_profile_dirs(profile))
     assert len(notes) == expected, "Edge 试了几个候选，就该留几行（一扇一行）"
-    assert notes[0].startswith("第 1 扇没成：Edge 开在"), notes[0]
-    assert notes[-1].startswith(f"第 {expected} 扇没成：Edge 开在"), notes[-1]
+    assert notes[0].startswith("第 1 次启动失败：Edge，"), notes[0]
+    assert notes[-1].startswith(f"第 {expected} 次启动失败：Edge，"), notes[-1]
     assert any("退出码 21" in note for note in notes), "应说明具体退出原因。"
     assert "临时资料目录" in notes[0], "第一扇开在新建的临时目录上"
     assert str(profile) in notes[1], "第二扇开在配置目录那份持久资料目录上"
@@ -6070,7 +6073,7 @@ def test_launch_says_the_profile_folder_is_unusable(
     blocked.write_text("x", encoding="utf-8")
     with pytest.raises(bl.CdpError) as caught:
         browser._launch(blocked)
-    assert "浏览器资料目录用不了" in str(caught.value)
+    assert "浏览器资料目录不可用" in str(caught.value)
 
 
 def test_window_userhash_returns_empty_when_the_session_cannot_be_built(
