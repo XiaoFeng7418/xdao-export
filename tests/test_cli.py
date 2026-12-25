@@ -733,6 +733,28 @@ def test_watch_empty_inputs_do_not_start_polling(contents, error, tmp_path, monk
     assert not output.exists()
 
 
+@pytest.mark.parametrize('saved,flags,enabled', [(True, [], True), (True, ['--no-cache'], False), (False, [], False)])
+def test_watch_cache_choice_reaches_first_check_and_loop(out_dir, monkeypatch, saved, flags, enabled):
+    from xdao import watcher
+
+    _, cache = patch_offline(monkeypatch)
+    settings = OfflineSettings()
+    settings.use_cache = saved
+    monkeypatch.setattr(OfflineSettings, 'load', lambda: settings)
+    fallback = out_dir / 'fallback'
+    monkeypatch.setattr(cache, 'resolve_cache_dir', lambda path: (fallback, ''))
+    calls = []
+
+    def check(client, target, output, *args, **kwargs):
+        calls.append((kwargs.get('use_cache'), kwargs['cache_dir'], client.image_cache_dir))
+        return watcher.WatchResult(target)
+
+    monkeypatch.setattr(watcher, 'check_once', check)
+    monkeypatch.setattr(watcher, 'watch_forever', check)
+    assert main(['7001', '--watch', '-o', str(out_dir), *flags]) == 0
+    assert calls == [(enabled, fallback, fallback / 'images' if enabled else None)] * 2
+
+
 def test_watch_waits_after_the_verbose_first_round(out_dir, monkeypatch, capsys):
     from types import SimpleNamespace
 
@@ -831,15 +853,18 @@ def watch_settings(monkeypatch):
         }
     ]
     monkeypatch.setattr(settings_module, "AppSettings", SettingsWithTargets)
-    monkeypatch.setattr(
-        SettingsWithTargets, "save", lambda self: saved.append(list(self.watch_targets))
-    )
+
+    def save(self):
+        saved.append(list(self.watch_targets))
+        return True
+
+    monkeypatch.setattr(SettingsWithTargets, "save", save)
     yield SettingsWithTargets, saved
     SettingsWithTargets.targets = []
 
 
 def test_watch_export_writes_the_list_without_touching_the_network(watch_settings, tmp_path):
-    """导出不连网、不需要串号参数 —— 列表本来就存在配置里。"""
+    """导出已保存的列表无需联网或指定串号。"""
     out = tmp_path / "列表.json"
     code = main(["--watch-export", str(out)])
     assert code == 0
@@ -878,12 +903,7 @@ def test_watch_import_replace_replaces_the_list(watch_settings, tmp_path):
 def test_watch_import_replace_keeps_entries_that_match_the_existing_list(
     watch_settings, tmp_path
 ):
-    """运行环境遇到的坑：文件里那条**现在就已经监控着**时，「替换」不能把它当垃圾丢掉。
-
-    之前的写法是 ``merged = result.added``，而「同一个串、同样的设置」会被算进
-    ``result.skipped`` —— 于是替换之后列表里一条不剩（用户以为只是把列表换成
-    文件里那些，结果清空了）。现在这些条目单独记在 ``result.duplicates`` 里。
-    """
+    """替换时保留文件和当前列表中共有的规则。"""
     _, saved = watch_settings
     source = tmp_path / "来.json"
     source.write_text(
@@ -908,8 +928,45 @@ def test_watch_import_replace_keeps_entries_that_match_the_existing_list(
 
     got = [parse_thread_id(t["url_or_id"]) for t in saved[0]]
     assert got == [7002222, 7001111], (
-        "替换只能丢掉「不在文件里」的条目，不能丢掉「本来就在、文件里也有」的条目"
+        "替换后应保留导入文件与当前列表共有的规则"
     )
+
+
+def test_watch_replace_collapses_identical_rules_and_keeps_distinct_limits(watch_settings, tmp_path, capsys):
+    _, saved = watch_settings
+    source = tmp_path / "列表.json"
+    rules = [{"url_or_id": value, "max_pages": limit} for value in ("7001111", "7002222") for limit in (0, 1)]
+    source.write_text(json.dumps({"targets": rules * 2}), encoding="utf-8")
+    assert main(["--watch-import", str(source), "--watch-import-replace"]) == 0
+    assert len(saved[0]) == 4 and {t["max_pages"] for t in saved[0]} == {0, 1}
+    report = capsys.readouterr().out
+    assert "保留 1 个相同条目" in report and report.count("跳过") == 4
+
+
+def test_watch_replace_with_an_explicit_empty_list(watch_settings, tmp_path):
+    _, saved = watch_settings
+    source = tmp_path / "空列表.json"
+    source.write_text(json.dumps({"targets": []}), encoding="utf-8")
+    assert main(["--watch-import", str(source), "--watch-import-replace"]) == 0
+    assert saved == [[]]
+
+
+def test_watch_replace_does_not_clear_the_list_on_invalid_entries(watch_settings, tmp_path, capsys):
+    _, saved = watch_settings
+    source = tmp_path / "列表.json"
+    source.write_text(json.dumps({"targets": [{"url_or_id": "7002222", "format_key": "docx"}]}), encoding="utf-8")
+    assert main(["--watch-import", str(source), "--watch-import-replace"]) == 2
+    assert not saved and "未替换" in capsys.readouterr().err
+
+
+def test_watch_import_reports_save_errors(watch_settings, tmp_path, capsys, monkeypatch):
+    cls, _ = watch_settings
+    monkeypatch.setattr(cls, "save", lambda self: False)
+    source = tmp_path / "列表.json"
+    source.write_text(json.dumps({"targets": [{"url_or_id": "7002222"}]}), encoding="utf-8")
+    assert main(["--watch-import", str(source)]) == 2
+    output = capsys.readouterr()
+    assert "保存" in output.err and "已合并" not in output.out
 
 
 def test_watch_import_reports_skipped_entries(watch_settings, tmp_path, capsys):

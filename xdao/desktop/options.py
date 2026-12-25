@@ -17,7 +17,7 @@ EXPORT = ('format_key', 'scope', 'image_mode', 'max_pages', 'until_thread_id', '
 PREFERENCES = ('export_font_size', 'cache_dir', 'page_workers', 'retries', 'timeout', 'throttle',
                'pdf_paper', 'pdf_orientation', 'pdf_margin', 'pdf_margin_mm', 'pdf_scale',
                'pdf_page_ranges', 'pdf_background')
-WATCH = ('watch_interval', 'verify_cached', 'notify', 'notify_interval')
+WATCH = ('watch_interval', 'use_cache', 'verify_cached', 'notify', 'notify_interval')
 LIMITS = {
     'export_font_size': (EXPORT_FONT_SIZE_MIN, EXPORT_FONT_SIZE_MAX), 'page_workers': (1, PAGE_WORKERS_MAX),
     'max_pages': (0, 1000000), 'timeout': (1, 3600), 'retries': (0, 100), 'throttle': (0.001, 3600),

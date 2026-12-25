@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import font, ttk
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -30,6 +31,8 @@ def app(request):
             root=root,
             settings=SimpleNamespace(watch_interval=300, verify_cached=False),
             _watching=False,
+            persist_watch_targets=Mock(),
+            refresh_watch_status=Mock(),
             watch_targets=[
                 gui.WatchTarget("https://bog.ac/t/7001001", max_pages=245, include_hashes=["demo"]),
                 gui.WatchTarget("8001002"),
@@ -136,6 +139,39 @@ def test_watch_cache_toggle_keeps_the_verify_choice_and_releases_traces(app):
     assert not app.use_cache_var.trace_info()
 
 
+def test_watch_cache_choice_applies_on_next_start_and_unlocks_after_shutdown(app):
+    app.settings.verify_cached = True
+    cache = app.use_cache_var = tk.BooleanVar(app.root, True)
+    app.check_watch_once = lambda: setattr(app, "_watching", True)
+
+    def stop():
+        app._watching = False
+        app._watch_stopping = True
+
+    app.stop_watching = stop
+    listing = gui.WatchDialog(app)
+    _minimum_size(listing)
+    verify = listing._verify_button
+    listing._check_now()
+    assert verify.instate(["disabled", "selected"])
+    assert "下次" in verify.cget("text")
+    cache.set(False)
+    listing.update()
+    _assert_visible(listing, verify)
+    assert "下次" in verify.cget("text")
+    verify.invoke()
+    assert listing.verify_var.get()
+
+    listing._stop()
+    cache.set(True)
+    assert verify.instate(["disabled", "selected"])
+    assert "下次" in verify.cget("text")
+    app._watch_stopping = False
+    listing._poll()
+    assert verify.instate(["!disabled", "selected"])
+    assert "下次" not in verify.cget("text")
+
+
 def test_watch_check_now_uses_current_verify_choice_without_changing_interval(app):
     calls = []
     app.check_watch_once = lambda: calls.append(app.settings.verify_cached)
@@ -155,6 +191,8 @@ def test_watch_selection_actions_and_empty_hint_follow_live_list(app, monkeypatc
     _minimum_size(listing)
     tree = listing.tree
     assert listing._empty.winfo_ismapped() and not tree.winfo_ismapped()
+    assert "添加输入框中的串" in listing._empty.cget("text")
+    _assert_visible(listing, listing._empty)
     assert listing._edit_button.instate(["disabled"])
     assert listing._remove_button.instate(["disabled"])
 
@@ -181,6 +219,128 @@ def test_watch_selection_actions_and_empty_hint_follow_live_list(app, monkeypatc
     pending = listing._pending_poll
     listing.destroy()
     assert pending not in app.root.tk.call("after", "info")
+
+
+def test_watch_add_compares_settings_and_deduplicates_each_batch(app, monkeypatch):
+    app.watch_targets = [gui.WatchTarget("8001002")]
+    app._collect_urls = lambda: ["8001002", "https://www.nmbxd1.com/t/8001002", "https://bog.ac/t/8001002"]
+    app.scope_var = tk.StringVar(app.root, "all")
+    app.current_format = lambda: "html"
+    app.current_image_mode = lambda: "embed"
+    app.parse_hashes = lambda: []
+    app.max_pages_limit = lambda: 0
+    info = Mock()
+    monkeypatch.setattr(gui.messagebox, "showinfo", info)
+    listing = gui.WatchDialog(app)
+    listing._add_from_input()
+    assert [item.resolved_site for item in app.watch_targets] == ["xdao", "bog"]
+
+    app._collect_urls = lambda: ["8001002", "https://www.nmbxd1.com/t/8001002"]
+    app.max_pages_limit = lambda: 4
+    listing._add_from_input()
+    app.current_format = lambda: "markdown"
+    listing._add_from_input()
+    app.current_image_mode = lambda: "url"
+    listing._add_from_input()
+    app.parse_hashes = lambda: ["demo1", "demo2"]
+    listing._add_from_input()
+    app.parse_hashes = lambda: ["demo2", "demo1"]
+    listing._add_from_input()
+    assert len(app.watch_targets) == 6
+    assert app.watch_targets[2].max_pages == 4
+    assert app.watch_targets[3].format_key == "markdown"
+    assert app.watch_targets[4].image_mode == "url"
+    assert app.watch_targets[5].include_hashes == ["demo1", "demo2"]
+    assert app.persist_watch_targets.call_count == 5
+    assert app.refresh_watch_status.call_count == 5
+    assert "相同" in info.call_args.args[1]
+
+
+def test_watch_edit_checks_duplicates_before_changing_settings_or_status(app, monkeypatch):
+    target = gui.WatchTarget(
+        "8001002", state="出错", last_check=123, last_error="旧错误",
+        exports=2, last_export_path="old.html",
+    )
+    other = gui.WatchTarget("https://www.nmbxd1.com/t/8001002", scope="po", max_pages=3)
+    app.watch_targets = [target, other]
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    row = str(id(target))
+    listing.tree.selection_set(row)
+    editor = gui.WatchEditDialog(listing, target)
+    editor.scope_box.current(1)
+    editor.pages_var.set("3")
+    editor._save()
+    assert "相同" in warning.call_args.args[1]
+    assert editor.winfo_exists()
+    app.persist_watch_targets.assert_not_called()
+    assert (target.scope, target.max_pages, target.state, target.last_check) == ("all", 0, "出错", 123)
+
+    editor.pages_var.set("4")
+    editor._save()
+    app.persist_watch_targets.assert_called_once()
+    app.refresh_watch_status.assert_called_once()
+    assert target == gui.WatchTarget("8001002", scope="po", max_pages=4)
+    assert listing.tree.selection() == (row,)
+    assert listing.tree.set(row, "state") == "待检查"
+    assert listing.tree.set(row, "checked") == "—"
+
+
+def test_watch_edit_without_changes_keeps_last_check(app):
+    target = app.watch_targets[0]
+    target.state, target.last_check = "无更新", 123
+    app.parse_hashes = lambda: ["demo"]
+    listing = gui.WatchDialog(app)
+    editor = gui.WatchEditDialog(listing, target)
+    editor._save()
+    assert (target.state, target.last_check) == ("无更新", 123)
+    app.persist_watch_targets.assert_not_called()
+    assert not editor.winfo_exists()
+
+
+def test_watch_edit_from_an_old_window_cannot_overwrite_the_new_settings(app, monkeypatch):
+    warning = Mock()
+    monkeypatch.setattr(gui.messagebox, "showwarning", warning)
+    listing = gui.WatchDialog(app)
+    target = app.watch_targets[1]
+    older = gui.WatchEditDialog(listing, target)
+    newer = gui.WatchEditDialog(listing, target)
+    newer.pages_var.set("3")
+    newer._save()
+    older.pages_var.set("4")
+    older._save()
+    warning.assert_called_once()
+    assert target.max_pages == 3
+    app.persist_watch_targets.assert_called_once()
+
+
+def test_watch_running_or_stopping_protects_the_active_list(app, monkeypatch):
+    app._collect_urls = Mock(return_value=[])
+    target = app.watch_targets[1]
+    listing = gui.WatchDialog(app)
+    listing.tree.selection_set(str(id(target)))
+    editor = gui.WatchEditDialog(listing, target)
+    editor.pages_var.set("3")
+    prompt = Mock()
+    monkeypatch.setattr(gui.messagebox, "showinfo", prompt)
+    monkeypatch.setattr(gui.messagebox, "showwarning", prompt)
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kw: pytest.fail("监控期间不应打开导入窗口"))
+    for watching, stopping in ((True, False), (False, True)):
+        app._watching, app._watch_stopping = watching, stopping
+        listing._add_from_input()
+        listing._import_list()
+        listing._remove_selected()
+        editor._save()
+        assert len(app.watch_targets) == 2
+        assert target.max_pages == 0 and editor.winfo_exists()
+        app.persist_watch_targets.assert_not_called()
+        app._collect_urls.assert_not_called()
+        assert "停止" in prompt.call_args.args[1]
+    app._watch_stopping = False
+    editor._save()
+    assert target.max_pages == 3
+    app.persist_watch_targets.assert_called_once()
 
 
 def test_cookie_picker_uses_the_dialog_root(monkeypatch):

@@ -158,7 +158,14 @@ $("#readTab").onclick = () => tab(false);
 $("#logTab").onclick = () => tab(true);
 $("#home").onclick = () => { tab(false); $("#thread").focus(); };
 $("#settings").onclick = () => $("#preferences").showModal();
-$("#watch").onclick = () => $("#monitor").showModal();
+$("#watch").onclick = () => {
+  const enabled = $("#export").elements.use_cache.checked;
+  const verify = $("#watches").elements.verify_cached;
+  verify.disabled = !enabled;
+  verify.closest("label").hidden = !enabled;
+  $("#watchNoCache").hidden = enabled;
+  $("#monitor").showModal();
+};
 all(".close").forEach(btn => btn.onclick = () => btn.closest("dialog").close());
 all("[name=format_key]").forEach(input => input.onchange = formatChanged);
 $("#advanced").ontoggle = event => {

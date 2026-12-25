@@ -30,13 +30,14 @@ def _start_watch(app, interval: float | None, verify_cached: bool = False) -> bo
         app.persist_watch_targets()
     app.apply_settings_to_client()
     cache_dir = app.current_cache_dir()
-    if app.use_cache_var.get():
-        app.client.image_cache_dir = cache_dir / "images"
+    use_cache = bool(app.use_cache_var.get())
+    app.client.image_cache_dir = cache_dir / "images" if use_cache else None
     targets = list(app.watch_targets)
     stop_event = gui.threading.Event()
     options = dict(
         stop_event=stop_event,
         cache_dir=cache_dir,
+        use_cache=use_cache,
         verify_cached=bool(app.settings.verify_cached) if once else verify_cached,
         browser_path=app.settings.pdf_browser or None,
         pdf_options=pdf_opts.from_settings(app.settings),
@@ -148,13 +149,13 @@ class WatchController:
                 continue
             target = item.target
             if getattr(item, "error", ""):
-                self.log(f"监控 No.{target.label}：出错 {item.error}")
+                self.log(f"监控 {target.rule_label}：出错 {item.error}")
             elif getattr(item, "exported", None):
-                self.log(f"监控 No.{target.label}：{item.update_label} → {item.exported.name}")
+                self.log(f"监控 {target.rule_label}：{item.update_label} → {item.exported.name}{item.image_note}")
             else:
-                self.log(f"监控 No.{target.label}：{item.reason or '无更新'}")
+                self.log(f"监控 {target.rule_label}：{item.reason or '无更新'}")
             if gui.notify_result(self._watch_notifier, item):
-                self.log(f"    ↳ 已发送桌面通知（No.{target.label}）")
+                self.log(f"    ↳ 已发送桌面通知（{target.rule_label}）")
         if got:
             self.refresh_cache_info()
             self.refresh_watch_status()

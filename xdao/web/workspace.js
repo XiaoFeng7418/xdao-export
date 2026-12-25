@@ -126,7 +126,9 @@ async function start(kind) {
   if ($("#start").disabled) return;
   const watching = kind === "once" || kind === "watch";
   if (!$(watching ? "#watches" : "#export").reportValidity()) return;
-  const data = watching ? {options:values("#watches")} : payload();
+  const data = watching
+    ? {options:{...values("#watches"),use_cache:$("[name=use_cache]").checked}}
+    : payload();
   const version = revision;
   lock(true);
   try {

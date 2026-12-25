@@ -220,14 +220,19 @@ def exercise_controls(window, output: Path, watching: threading.Event, attempts,
     assert len(list(output.glob("*.txt"))) == 1
     exercise_relogin(window, attempts, exports)
     exercise_export_warnings(window, output)
-    run('$("#watch").click(); $("#add").click()')
+    assert AppSettings.load().use_cache
+    run('$("[name=verify_cached]").checked=true; $("[name=use_cache]").click(); $("#watch").click(); $("#add").click()')
+    assert window.evaluate_js('$("[name=verify_cached]").disabled && $("#watchNoCache").offsetWidth > 0')
     wait_for(window, '!$("#loop").disabled && $("#targets").children.length === 1')
     run('$("[name=notify]").checked=false; $("#loop").click()')
     assert watching.wait(5)
+    assert not AppSettings.load().use_cache
     wait_for(window, '!$("#cancel").hidden && !$("#monitor").open')
     run('$("#cancel").click()')
     wait_for(window, '!$("#start").disabled && $("output").textContent === "已停止监控"')
-    run('$("#watch").click(); $("#targets button").click()')
+    run('$("[name=use_cache]").click(); $("#watch").click(); $("#targets button").click()')
+    assert window.evaluate_js('$("#watchNoCache").hidden && !$("[name=verify_cached]").disabled && '
+                              '$("[name=verify_cached]").checked && $("[name=verify_cached]").offsetWidth > 0')
     wait_for(window, '$("#loop").disabled && !$("#targets").children.length')
     assert not AppSettings.load().watch_targets and not AppSettings.load().userhash
     run('$("#monitor").close(); $("#settings").click(); $("#classic").click()')
@@ -292,6 +297,9 @@ def main() -> int:
     class WatchFetcher(tasks.CachedThreadFetcher):
         # 保留真实的监控、抓页与停止逻辑，只替换网络请求。等界面发出停止信号才返回首页。
         def fetch(self, entry, **kwargs):
+            if self.use_cache or self._client.image_cache_dir is not None:
+                errors.append(AssertionError("监控未采用主窗口中刚关闭的缓存选项"))
+
             def page(thread_id, page):
                 requests.append((thread_id, page))
                 watching.set()

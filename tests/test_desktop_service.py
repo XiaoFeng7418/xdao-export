@@ -497,6 +497,27 @@ def test_pickers_use_native_choices_and_preserve_folder(desktop):
     assert opened == [str(path.parent.resolve())]
 
 
+@pytest.mark.parametrize('kind', ['once', 'watch'])
+def test_watch_applies_and_persists_cache_choice_without_export(desktop, monkeypatch, kind):
+    cache = desktop.directory / 'cache'
+    desktop.settings.cache_dir = str(cache)
+    result(desktop, 'add', text='7001', options={})
+    calls = []
+
+    def check(client, target, output, *args, **kwargs):
+        calls.append((kwargs.get('use_cache'), kwargs['cache_dir'], client.image_cache_dir))
+        return WatchResult(target)
+
+    monkeypatch.setattr(tasks.watcher, 'check_once' if kind == 'once' else 'watch_forever', check)
+    for enabled in (False, True):
+        result(desktop, kind, options={'use_cache': enabled, 'notify': False})
+        assert not join(desktop).get('failed')
+        assert calls == [(enabled, cache, cache / 'images' if enabled else None)]
+        calls.clear()
+        assert result(desktop, 'init')['settings']['use_cache'] is enabled
+        assert json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))['use_cache'] is enabled
+
+
 def test_watch_two_manual_checks_do_not_rewrite_the_same_file(desktop, monkeypatch):
     from tests.test_cache import build_three_page_api
 
@@ -509,6 +530,17 @@ def test_watch_two_manual_checks_do_not_rewrite_the_same_file(desktop, monkeypat
         state = join(desktop)
         assert state['done'] == 1 and expected in str(state['events']), state
     assert len(api.requests) == 4 and api.requests[-1] == (7001, 1)
+
+
+def test_watch_list_separates_and_labels_page_limits(desktop):
+    result(desktop, 'add', text='7001', options={'max_pages': 0})
+    for value in ('7001', 'https://www.nmbxd1.com/t/7001'):
+        state = result(desktop, 'add', text=value, options={'max_pages': 1})
+        assert len(state['targets']) == 2
+        full, short = state['targets']
+        assert '最多' not in full and '最多 1 页' in short
+    assert result(desktop, 'init')['targets'] == [full, short]
+    assert result(desktop, 'remove', index=1)['targets'] == [full]
 
 
 def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):

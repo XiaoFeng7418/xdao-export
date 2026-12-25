@@ -81,7 +81,8 @@ class Service:
             try:
                 target = watch_list.target_from_entry(record)
                 scope = '筛选作者' if target.include_hashes else '只看 PO' if target.scope == 'po' else '全部楼层'
-                labels.append(f'{target.label} · {target.format_key.upper()} · {scope}')
+                limit = f' · 最多 {target.max_pages} 页' if target.max_pages else ''
+                labels.append(f'{target.label} · {target.format_key.upper()} · {scope}{limit}')
             except (watch_list.WatchListError, ValueError, TypeError):
                 labels.append('此条目无效，请移除或在经典版中检查')
         public = options.public_settings(self.settings)

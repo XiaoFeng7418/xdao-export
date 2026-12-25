@@ -1228,7 +1228,7 @@ def test_gui_export_warns_when_the_cutoff_blocks_every_thread(
 
 
 class _FakeWatchApp:
-    """只实现 ``App.check_watch_once()`` 会用到的那点东西。"""
+    """为单轮检查与持续监控提供主窗口状态。"""
 
     def __init__(self, settings, output_dir: Path, target) -> None:
         self.settings = settings
@@ -1256,6 +1256,34 @@ class _FakeWatchApp:
 
     def _poll_watch(self) -> None:
         """真实现会 ``after`` 排一次轮询；这里什么都不做。"""
+
+
+@pytest.mark.parametrize('once', [True, False])
+def test_watch_uses_current_cache_choice_on_the_same_client(artifacts_dir, monkeypatch, once):
+    from xdao.watcher import WatchResult
+
+    app = _FakeWatchApp(AppSettings(_path=artifacts_dir / 'config.json'), artifacts_dir, gui.WatchTarget('7001'))
+    app.notify_var = _FakeVar(False)
+    app.persist_watch_targets = app.refresh_watch_status = lambda: None
+    calls = []
+
+    def check(client, *args, **kwargs):
+        calls.append((kwargs.get('use_cache'), kwargs['cache_dir'], client.image_cache_dir))
+        return WatchResult(app.watch_targets[0])
+
+    monkeypatch.setattr(gui, 'check_once' if once else 'watch_forever', check)
+    monkeypatch.setattr(gui.threading, 'Thread', _SyncThread)
+    for index, enabled in enumerate((True, False, True)):
+        app._watching = False
+        app.output_var.set(str(artifacts_dir / str(index)))
+        app.use_cache_var.set(enabled)
+        if once:
+            assert gui.App.check_watch_once(app)
+        else:
+            gui.App.start_watching(app, 60)
+        cache = app.current_cache_dir()
+        assert calls == [(enabled, cache, cache / 'images' if enabled else None)]
+        calls.clear()
 
 
 def test_gui_watch_check_hands_pdf_options_to_every_check(artifacts_dir, monkeypatch):
@@ -1289,7 +1317,7 @@ def test_gui_watch_check_hands_pdf_options_to_every_check(artifacts_dir, monkeyp
 
 
 class _WatchApp:
-    """只实现 ``WatchDialog._export_list()/_import_list()`` 会用到的那点东西。"""
+    """提供监控列表窗口需要的主窗口接口。"""
 
     def __init__(self, settings, targets, root=None) -> None:
         self.settings = settings
@@ -1301,6 +1329,9 @@ class _WatchApp:
     def persist_watch_targets(self) -> None:
         self.settings.watch_targets = [t.to_dict() for t in self.watch_targets]
         self.persisted += 1
+
+    def refresh_watch_status(self) -> None:
+        pass
 
     def _collect_urls(self):
         return []
@@ -4210,9 +4241,9 @@ def test_watch_add_from_input_refuses_with_an_empty_box(dialog_root, artifacts_d
 
 
 def test_watch_add_from_input_skips_junk_and_duplicates(dialog_root, artifacts_dir):
-    """一锅乱炖的输入：认不出的跳过、已经在列表里的跳过、剩下的照加。"""
+    """跳过无效地址和与现有监控设置相同的串。"""
     settings = AppSettings(_path=artifacts_dir / "config.json")
-    existing = gui.WatchTarget("https://www.nmbxd1.com/t/7001234")
+    existing = gui.WatchTarget("https://www.nmbxd1.com/t/7001234", image_mode="url")
     app = _SilentApp(
         settings,
         [existing],
@@ -4245,7 +4276,8 @@ def test_watch_add_from_input_says_when_nothing_was_added(dialog_root, artifacts
     finally:
         _close(dialog)
 
-    assert calls == [("showinfo", "提示", "未添加新串。输入的串已在监控列表中，或无法识别。")]
+    assert calls == [("showinfo", "提示", "未识别出串号，请检查主窗口中的输入。")]
+    assert app.persisted == 0
     assert app.watch_targets == []
 
 

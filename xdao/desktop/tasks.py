@@ -278,7 +278,7 @@ def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) ->
     output, cache = destinations(settings, output, pinned, task)
     client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
-    options = dict(cache_dir=cache, verify_cached=settings.verify_cached,
+    options = dict(cache_dir=cache, use_cache=settings.use_cache, verify_cached=settings.verify_cached,
                    browser_path=settings.pdf_browser or None, pdf_options=pdf_opts.from_settings(settings),
                    font_size=settings.export_font_size, page_workers=settings.page_workers)
     notifier = Notifier(min_interval=settings.notify_interval) if settings.notify else None
@@ -289,7 +289,8 @@ def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) ->
     def on_result(result):
         nonlocal errors
         errors += int(not result.ok)
-        task.log(f"{result.target.label} · {result.error or result.target.state}", "error" if result.error else "ok")
+        level = "error" if result.error else "warn" if result.image_note else "ok"
+        task.log(f"{result.target.rule_label} · {result.error or result.target.state}", level)
 
     if task.kind == "watch":
         task.update(message=f"监控 {len(targets)} 个串 · 每 {settings.watch_interval:g} 秒检查")

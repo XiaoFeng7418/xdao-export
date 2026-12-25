@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import time
 import tkinter as tk
+from dataclasses import fields
 from tkinter import filedialog, font, messagebox, ttk
 from typing import TYPE_CHECKING
 
 from .. import theme, watch_list
-from ..cache import SAFETY_MAX_PAGES, parse_thread_id
+from ..cache import SAFETY_MAX_PAGES
 from ..exporters import EXPORTERS
-from ..watcher import WatchTarget
+from ..watcher import WatchTarget, target_key
 from ..widgets import Card, Divider
 
 if TYPE_CHECKING:
@@ -83,7 +84,8 @@ class WatchDialog(tk.Toplevel):
 
         self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal_view)
         self._empty = ttk.Label(
-            card.body, text="暂无监控串\n从主窗口添加串，或导入监控列表。",
+            card.body,
+            text="暂无监控串\n在主窗口输入网址或串号，回到这里点「添加输入框中的串」。\n已有监控列表可直接导入。",
             style="CardMuted.TLabel", anchor="center", justify="center",
         )
         self.tree.bind("<Double-1>", lambda event: self.tree.identify_row(event.y) and self._edit_selected())
@@ -164,8 +166,13 @@ class WatchDialog(tk.Toplevel):
             self._remove_cache_trace()
         if self._cache_trace is None and isinstance(var, tk.Variable):
             self._cache_trace = (var, var.trace_add("write", self._sync_verify_state))
-        enabled = var.get() if var is not None else getattr(self.app.settings, "use_cache", True)
-        text = "校验缓存末页（可能多一次请求）" if enabled else "缓存已关，每次重抓所选页"
+        locked = self.app._watching or getattr(self.app, "_watch_stopping", False)
+        use_cache = var.get() if var is not None else getattr(self.app.settings, "use_cache", True)
+        enabled = use_cache and not locked
+        if locked:
+            text = "缓存设置在下次启动监控时生效"
+        else:
+            text = "校验缓存末页（可能多一次请求）" if enabled else "缓存已关，每次重抓所选页"
         if self._verify_button.cget("text") != text:
             self._verify_button.configure(text=text, state="normal" if enabled else "disabled")
 
@@ -179,7 +186,7 @@ class WatchDialog(tk.Toplevel):
     def _refresh(self) -> None:
         # 只更新有变化的行。整表删掉重建会打断键盘选择，并让横向滚动位置跳回开头。
         stale = set(self.tree.get_children())
-        self._heading.set(f"监控列表 · {len(self.app.watch_targets)} 个串")
+        self._heading.set(f"监控列表 · {len(self.app.watch_targets)} 项")
         # 空列表时把表格和两条滚动条一起隐藏，避免 Tab 仍能进入表格。
         if self.app.watch_targets and not self._table.winfo_manager():
             self._empty.pack_forget()
@@ -222,33 +229,56 @@ class WatchDialog(tk.Toplevel):
             self.tree.delete(*stale)
         self._sync_selection()
 
+    def _save_list(self) -> None:
+        self.app.persist_watch_targets()
+        self.app.refresh_watch_status()
+        self._refresh()
+
+    def _list_locked(self, parent: tk.Misc) -> bool:
+        # 后台使用启动时复制的列表，列表中的对象仍与界面共享。
+        if getattr(self.app, "_watch_stopping", False):
+            text = "监控正在停止，请稍后再修改列表。"
+        elif self.app._watching:
+            text = "请先停止监控或等本次检查结束，再修改列表。"
+        else:
+            return False
+        messagebox.showinfo("监控列表", text, parent=parent)
+        return True
+
     def _add_from_input(self) -> None:
+        if self._list_locked(self):
+            return
         urls = self.app._collect_urls()
         if not urls:
             messagebox.showwarning("提示", "请先在主窗口输入串网址或串号。", parent=self)
             return
-        added = 0
+        known = {target_key(item) for item in self.app.watch_targets}
+        added = []
+        duplicates = 0
+        scope = self.app.scope_var.get()
+        format_key = self.app.current_format()
+        hashes = self.app.parse_hashes()
+        image_mode = self.app.current_image_mode()
+        max_pages = self.app.max_pages_limit()
         for url in urls:
-            if parse_thread_id(url) is None:
-                continue
-            if any(t.url_or_id == url for t in self.app.watch_targets):
-                continue
-            self.app.watch_targets.append(
-                WatchTarget(
-                    url_or_id=url,
-                    scope=self.app.scope_var.get(),
-                    format_key=self.app.current_format(),
-                    include_hashes=self.app.parse_hashes(),
-                    image_mode=self.app.current_image_mode(),
-                    # 新增时沿用主窗口的页数上限，之后可逐条编辑。
-                    max_pages=self.app.max_pages_limit(),
-                )
+            target = WatchTarget(
+                url_or_id=url, scope=scope, format_key=format_key,
+                include_hashes=list(hashes), image_mode=image_mode, max_pages=max_pages,
             )
-            added += 1
-        self.app.persist_watch_targets()
-        self._refresh()
+            if target.thread_id is None:
+                continue
+            key = target_key(target)
+            if key in known:
+                duplicates += 1
+                continue
+            known.add(key)
+            added.append(target)
         if not added:
-            messagebox.showinfo("提示", "未添加新串。输入的串已在监控列表中，或无法识别。", parent=self)
+            text = "列表中已有相同设置的监控项。" if duplicates else "未识别出串号，请检查主窗口中的输入。"
+            messagebox.showinfo("提示", text, parent=self)
+            return
+        self.app.watch_targets.extend(added)
+        self._save_list()
 
     def _edit_selected(self) -> None:
         """编辑所选监控项的设置，保留原串号。"""
@@ -268,14 +298,15 @@ class WatchDialog(tk.Toplevel):
 
     def _remove_selected(self) -> None:
         selected = {str(iid) for iid in self.tree.selection()}
-        if selected:
-            self.app.watch_targets = [
-                t for t in self.app.watch_targets if str(id(t)) not in selected
-            ]
-            self.app.persist_watch_targets()
-            self._refresh()
-        if not self.app.watch_targets and self.app._watching:
+        if not selected:
+            return
+        remaining = [t for t in self.app.watch_targets if str(id(t)) not in selected]
+        if not remaining and self.app._watching:
             self._stop()
+        elif self._list_locked(self):
+            return
+        self.app.watch_targets = remaining
+        self._save_list()
 
     # ---------- 列表的导入 / 导出 ----------
 
@@ -305,12 +336,14 @@ class WatchDialog(tk.Toplevel):
         )
 
     def _import_list(self) -> None:
+        if self._list_locked(self):
+            return
         chosen = filedialog.askopenfilename(
             title="导入监控列表",
             parent=self,
             filetypes=[("监控列表", f"*{watch_list.FILE_SUFFIX}"), ("所有文件", "*.*")],
         )
-        if not chosen:
+        if not chosen or self._list_locked(self):
             return
         try:
             result = watch_list.import_targets(self.app.watch_targets, chosen)
@@ -320,8 +353,7 @@ class WatchDialog(tk.Toplevel):
         if result.added:
             # 保留已有监控及其检查记录。
             self.app.watch_targets.extend(result.added)
-            self.app.persist_watch_targets()
-            self._refresh()
+            self._save_list()
         self.status_var.set(f"导入完成：{result.summary}。")
         lines = [f"文件共 {result.total} 条，{result.summary}。"]
         if result.skipped:
@@ -372,6 +404,7 @@ class WatchDialog(tk.Toplevel):
     def _sync_toggle(self) -> None:
         if not self.winfo_exists():
             return
+        self._sync_verify_state()
         watching = self.app._watching
         stopping = getattr(self.app, "_watch_stopping", False)
         self.toggle_button.config(
@@ -388,10 +421,9 @@ class WatchDialog(tk.Toplevel):
         # 不消费共享队列：主窗口负责把结果写进日志，这里只刷新状态列。
         if not self.winfo_exists():
             return
-        self._sync_verify_state()
         self._sync_toggle()
         if self.app._watching:
-            self.status_var.set(f"监控进行中（{len(self.app.watch_targets)} 个串）")
+            self.status_var.set(f"监控进行中（{len(self.app.watch_targets)} 项）")
         self._refresh()
         if self._pending_poll:
             self.after_cancel(self._pending_poll)
@@ -401,7 +433,6 @@ class WatchDialog(tk.Toplevel):
 class WatchEditDialog(tk.Toplevel):
     """编辑监控设置。串号只读，避免将原串的检查和导出记录关联到其他串。"""
 
-    #: 范围三选一：(scope 字段, include_hashes 是否非空) 的组合。
     SCOPES = (("all", "全部"), ("po", "仅 PO 发言"), ("hashes", "指定饼干"))
     IMAGE_KEYS = ("embed", "url", "drop", "folder")
 
@@ -413,6 +444,7 @@ class WatchEditDialog(tk.Toplevel):
         self.app = dialog.app
         self.list_dialog = dialog
         self.target = target
+        self._original_key = target_key(target)
         thread = _thread_label(target)
         self.title(f"编辑监控 · {thread}")
         # 留出两行提示的位置，按钮和卡片间距只随 DPI 缩放。
@@ -437,7 +469,6 @@ class WatchEditDialog(tk.Toplevel):
             buttons, text="取消", style="Secondary.TButton", command=self.destroy
         ).pack(side="right", padx=(0, theme.gap(1.5)))
 
-        # 显示解析出的串号。
         header = ttk.Frame(body, style="Card.TFrame")
         header.pack(fill="x")
         ttk.Label(header, text=thread, style="CardHeading.TLabel").pack(side="left")
@@ -515,7 +546,7 @@ class WatchEditDialog(tk.Toplevel):
 
         note = ttk.Label(
             body,
-            text="选择「指定饼干」时，将使用主窗口「筛选与范围」中填写的饼干。",
+            text="保存「指定饼干」时，读取主窗口「筛选与范围」中的当前值。",
             style="CardMuted.TLabel",
             justify="left",
             wraplength=theme.gap(84),
@@ -545,8 +576,16 @@ class WatchEditDialog(tk.Toplevel):
         self.image_box.current(keys.index(current))
 
     def _save(self) -> None:
+        if self.list_dialog._list_locked(self):
+            return
+        target = self.target
+        if not any(item is target for item in self.app.watch_targets) or target_key(target) != self._original_key:
+            messagebox.showwarning("无法保存", "这项监控已被移除或修改，请回到列表重新选择。", parent=self)
+            self.destroy()
+            return
         scope_key, _ = self.SCOPES[self.scope_box.current()]
-        if scope_key == "hashes" and not self.app.parse_hashes():
+        hashes = self.app.parse_hashes() if scope_key == "hashes" else []
+        if scope_key == "hashes" and not hashes:
             messagebox.showwarning(
                 "提示",
                 "请先在主窗口「筛选与范围」中填写「指定饼干」，然后保存监控设置。",
@@ -566,15 +605,21 @@ class WatchEditDialog(tk.Toplevel):
             messagebox.showwarning("提示", f"页数上限不能为负数。填 0 时最多 {SAFETY_MAX_PAGES} 页。", parent=self)
             return
 
-        target = self.target
-        target.scope = "po" if scope_key == "po" else "all"
-        target.include_hashes = self.app.parse_hashes() if scope_key == "hashes" else []
-        target.format_key = self._format_keys[self.format_box.current()]
         choice = self.image_box.current()
-        target.image_mode = (
-            self._image_mode_keys[choice] if 0 <= choice < len(self._image_mode_keys) else "embed"
+        candidate = WatchTarget(
+            url_or_id=target.url_or_id, site=target.site, thread_id=target.thread_id,
+            scope="po" if scope_key == "po" else "all", include_hashes=hashes,
+            format_key=self._format_keys[self.format_box.current()],
+            image_mode=self._image_mode_keys[choice] if 0 <= choice < len(self._image_mode_keys) else "embed",
+            max_pages=max_pages,
         )
-        target.max_pages = max_pages
-        self.app.persist_watch_targets()
-        self.list_dialog._refresh()
+        key = target_key(candidate)
+        if any(item is not target and target_key(item) == key for item in self.app.watch_targets):
+            messagebox.showwarning("无法保存", "列表中已有相同设置的监控项。请调整设置或取消编辑。", parent=self)
+            return
+        if key != self._original_key:
+            # 表格以对象标识定位行。保留原对象，用新设置的初始状态替换旧检查结果。
+            for field in fields(WatchTarget):
+                setattr(target, field.name, getattr(candidate, field.name))
+            self.list_dialog._save_list()
         self.destroy()

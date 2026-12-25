@@ -784,12 +784,12 @@ def run_cli(args: argparse.Namespace) -> int:
     use_cache = not args.no_cache and settings.use_cache
     cache_dir = Path(args.cache_dir) if args.cache_dir else settings.resolved_cache_dir(output_dir)
     cache_note = ""
-    if use_cache:
-        # 先确定实际可写的缓存目录，确保终端输出与抓取器使用的路径一致。
+    if use_cache or args.watch:
+        # 关闭页面和图片缓存后，监控仍需在此目录保存每条规则的导出进度。
         from xdao.cache import resolve_cache_dir
 
         cache_dir, cache_note = resolve_cache_dir(cache_dir)
-        client.image_cache_dir = cache_dir / "images"
+    client.image_cache_dir = cache_dir / "images" if use_cache else None
 
     print(f"导出目录：{output_dir}")
     print(f"格式：{format_key}（{EXPORTERS[format_key][1]}）｜范围：{scope_label}"
@@ -839,11 +839,11 @@ def run_cli(args: argparse.Namespace) -> int:
 
             stamp = _time.strftime("%H:%M:%S")
             if result.error:
-                print(f"[{stamp}] No.{result.target.label} 出错：{result.error}")
+                print(f"[{stamp}] {result.target.rule_label} 出错：{result.error}")
             elif result.exported:
-                print(f"[{stamp}] No.{result.target.label} → {result.exported.name}（{result.total_posts} 楼）")
+                print(f"[{stamp}] {result.target.rule_label} → {result.exported.name}（{result.total_posts} 楼）{result.image_note}")
             else:
-                print(f"[{stamp}] No.{result.target.label} 无更新（{result.total_posts} 楼）")
+                print(f"[{stamp}] {result.target.rule_label} 无更新（{result.total_posts} 楼）{result.image_note}")
 
         def progress(message: str) -> None:
             print(f"    {message}")
@@ -856,25 +856,20 @@ def run_cli(args: argparse.Namespace) -> int:
             tip = "已开启" if notifier.available() else "当前环境不支持，仅在终端显示"
             print(f"桌面通知：{tip}")
 
+        watch_options = dict(
+            cache_dir=cache_dir, use_cache=use_cache, verify_cached=args.verify,
+            browser_path=args.pdf_browser or settings.pdf_browser or None,
+            pdf_options=pdf_options, font_size=font_size, page_workers=page_workers,
+        )
         try:
             # 首轮显示抓取进度，后续轮次仅输出检查结果。
             for target in targets:
-                result = check_once(client, target, output_dir, cache_dir=cache_dir,
-                                    progress=progress, verify_cached=args.verify,
-                                    browser_path=args.pdf_browser or settings.pdf_browser or None,
-                                    pdf_options=pdf_options,
-                                    font_size=font_size,
-                                    page_workers=page_workers)
+                result = check_once(client, target, output_dir, progress=progress, **watch_options)
                 on_result(result)
                 notify_result(notifier, result)
             watch_forever(
                 client, targets, output_dir, max(15.0, interval),
-                cache_dir=cache_dir, on_result=on_result, verify_cached=args.verify,
-                notifier=notifier, wait_first=True,
-                browser_path=args.pdf_browser or settings.pdf_browser or None,
-                pdf_options=pdf_options,
-                font_size=font_size,
-                page_workers=page_workers,
+                on_result=on_result, notifier=notifier, wait_first=True, **watch_options,
             )
         except KeyboardInterrupt:
             print("\n已停止监控。")
@@ -1145,18 +1140,24 @@ def _watch_list_command(args) -> int | None:
         # 替换模式也要保留导入文件中与原列表完全相同的条目。
         merged = list(result.added) + list(result.duplicates)
         kept = len(result.duplicates)
+        if result.total and not merged:
+            print("文件中没有有效的监控规则，未替换现有列表。", file=sys.stderr)
+            for reason, who in result.skipped:
+                print(f"  跳过 {who}：{reason}", file=sys.stderr)
+            return 2
     else:
         merged = existing + list(result.added)
         kept = 0
     settings.watch_targets = [t.to_dict() for t in merged]
-    settings.save()
+    if not settings.save():
+        print("监控列表保存失败，请检查配置目录权限。", file=sys.stderr)
+        return 2
     verb = "替换现有列表" if args.watch_import_replace else "合并列表"
     tail = f"，保留 {kept} 个相同条目" if kept else ""
     print(f"已{verb}，新增 {len(result.added)} 个监控串{tail}，共 {len(merged)} 个。")
-    duplicates = {"这份列表里已经有了（同一个串、同样的设置）"}
     for reason, who in result.skipped:
         # 相同条目在合并时跳过，在替换时保留。
-        mark = "保留" if args.watch_import_replace and reason in duplicates else "跳过"
+        mark = "保留" if args.watch_import_replace and reason == watch_list.EXISTING_RULE else "跳过"
         print(f"  {mark} {who}：{reason}")
     return 0
 
