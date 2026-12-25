@@ -9,10 +9,14 @@ from .base import SiteAdapter, ThreadPage, ThreadRef
 from .bog import BogSiteAdapter
 from .nmbxd import NmbxdSiteAdapter
 
-__all__ = ["SiteAdapter", "ThreadPage", "ThreadRef", "BogSiteAdapter", "NmbxdSiteAdapter", "get_site_adapter", "image_request_headers", "resolve_thread_ref"]
+__all__ = [
+    "SiteAdapter", "ThreadPage", "ThreadRef", "BogSiteAdapter", "NmbxdSiteAdapter",
+    "get_site_adapter", "image_request_headers", "parse_thread_number", "resolve_thread_ref",
+]
 
 _ADAPTERS = {"xdao": NmbxdSiteAdapter(), "bog": BogSiteAdapter()}
-_LEGACY_ID = re.compile(r"(?:^|/t/|/thread/|/id/)(\d{3,})(?![0-9A-Za-z])")
+_LEGACY_ID = re.compile(r"(?:^|/t/|/thread/|/id/)(\d{3,})(?![\dA-Za-z]|\.\d)")
+_XDAO_SUFFIX = re.compile(r"(?:/(?:page/)?(\d+))?(?:\.html)?/?")
 _BOG_PATH = re.compile(r"^/t/(\d+)(?:/(\d+))?/?$")
 _XDAO_HOSTS = {"nmbxd1.com", "www.nmbxd1.com", "nmbxd.com", "www.nmbxd.com"}
 
@@ -33,30 +37,48 @@ def image_request_headers(url: str) -> dict[str, str]:
     return {}
 
 
+def parse_thread_number(text: str) -> int:
+    """串号和页码沿用 Python 默认的 4300 位上限，即使本机关闭了转换限制。"""
+    if len(text) > 4300 or not text.isdecimal():
+        raise ValueError("无效的串号或页码")
+    return int(text)
+
+
 def resolve_thread_ref(value: str | int | None, site: str = "auto") -> ThreadRef | None:
     """纯数字继续默认 X 岛，B 岛只由明确站点或 bog.ac 地址识别。"""
-    if site not in ("auto", "xdao", "bog") or isinstance(value, bool):
+    if site not in ("auto", "xdao", "bog") or isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
-    text = str(value or "").strip()
-    if text.isdigit():
-        number = int(text)
-        return ThreadRef("xdao" if site == "auto" else site, number) if number > 0 else None
     try:
-        url = urllib.parse.urlsplit(text)
+        text = str(value).strip()
+        if text.isdigit():
+            number = parse_thread_number(text)
+            return ThreadRef("xdao" if site == "auto" else site, number) if number > 0 else None
+        # 省略协议的域名仍需校验，否则 bog.ac/t/789 会被当作 X 岛相对路径。
+        prefix, slash, _ = text.partition("/")
+        url = urllib.parse.urlsplit("//" + text if slash and "." in prefix else text)
         host = (url.hostname or "").lower()
-    except ValueError:
-        return None
-    if host == "bog.ac":
-        match = _BOG_PATH.fullmatch(url.path)
-        if not match or site == "xdao":
+        if url.scheme and (url.scheme not in ("http", "https") or not host):
             return None
-        number, page = int(match.group(1)), int(match.group(2) or 1)
-        return ThreadRef("bog", number, page) if number > 0 and page > 0 else None
-    if host and host not in _XDAO_HOSTS:
+        if host == "bog.ac":
+            match = _BOG_PATH.fullmatch(url.path)
+            if not match or site == "xdao":
+                return None
+            number = parse_thread_number(match.group(1))
+            page = parse_thread_number(match.group(2) or "1")
+            return ThreadRef("bog", number, page) if number > 0 and page > 0 else None
+        if site == "bog" or (host and host not in _XDAO_HOSTS):
+            return None
+        match = _LEGACY_ID.search(url.path)
+        if not match:
+            return None
+        if host or url.path.startswith("/"):
+            suffix = _XDAO_SUFFIX.fullmatch(url.path, match.end())
+            if not suffix:
+                return None
+            if suffix.group(1):
+                # X 岛从第一页导出，链接中的页码只需验证能否转换。
+                parse_thread_number(suffix.group(1))
+        number = parse_thread_number(match.group(1))
+        return ThreadRef("xdao", number) if number > 0 else None
+    except ValueError:  # 网址格式有误，或数字无法转换为整数。
         return None
-    if site == "bog":
-        return None
-    match = _LEGACY_ID.search(text)
-    if match and int(match.group(1)) > 0:
-        return ThreadRef("xdao", int(match.group(1)))
-    return None

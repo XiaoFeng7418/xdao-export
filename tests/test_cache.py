@@ -22,6 +22,7 @@ from xdao.cache import (
     parse_thread_id,
     post_fingerprint,
     resolve_cache_dir,
+    until_thread_text,
 )
 from xdao.cancel import ExportCancelled
 from xdao.client import Post, XdaoError
@@ -129,6 +130,16 @@ def build_three_page_api() -> FakeApi:
         ("https://www.nmbxd1.com/Forum/po/id/7001/page/4.html", 7001),
         ("https://www.nmbxd1.com/m/t/7001?page=64", 7001),
         ("  https://www.nmbxd1.com/thread/7001  ", 7001),
+        ("https://bog.ac/t/9/2", 9),
+        ("bog.ac/t/9/2", 9),
+        ("other.example/t/789", None),
+        ("123.5", None),
+        ("https://bog.ac/t/7001/0", None),
+        ("https://bog.ac.evil.example/t/7001", None),
+        ("https://[broken/t/7001", None),
+        ("/t/7001", 7001),
+        ("7001串", 7001),
+        ("²", None),
         ("不是网址", None),
         ("", None),
         (None, None),
@@ -1583,6 +1594,20 @@ def test_until_thread_id_covers_short_bog_urls():
     values = ["https://bog.ac/t/23/1", "10", "https://bog.ac/t/9"]
     kept, skipped = filter_until_thread_id(values, 10)
     assert kept == values[1:] and skipped == values[:1]
+
+
+def test_until_thread_id_preserves_invalid_inputs_for_error_reporting():
+    invalid = ["²", "9" * 5000, "https://example.org/t/7001", "https://bog.ac/t/7001/0"]
+    values = [invalid[0], "https://bog.ac/t/23/1", *invalid[1:], "https://bog.ac/t/9"]
+    kept, skipped = filter_until_thread_id(values, 10)
+    assert kept == [*invalid, "https://bog.ac/t/9"]
+    assert skipped == ["https://bog.ac/t/23/1"]
+
+
+def test_oversized_cutoff_is_rejected_instead_of_removing_the_limit():
+    for value in ("9" * 5000, 10**5000, "https://bog.ac/t/9/" + "9" * 5000):
+        with pytest.raises(ValueError, match="截止串号"):
+            until_thread_text(value)
 
 
 def test_until_thread_id_keeps_the_cutoff_thread_itself():

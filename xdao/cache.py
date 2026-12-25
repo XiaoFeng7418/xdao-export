@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from .cancel import ExportCancelled, check as check_cancel
 from .client import Post, XdaoClient, XdaoError, reply_count
 from .paths import OutputDirNotWritable, can_write_dir, ensure_writable
-from .sites import get_site_adapter, resolve_thread_ref
+from .sites import get_site_adapter, parse_thread_number, resolve_thread_ref
 
 # 缓存格式版本，结构不兼容时旧缓存自动失效。
 CACHE_VERSION = 1
@@ -336,40 +336,27 @@ def resolve_cache_dir(preferred: Path | str | None = None) -> tuple[Path, str]:
     return first, ""
 
 
-_THREAD_ID_RE = re.compile(r"(?:^|/t/|/thread/|/id/)(\d{3,})(?![0-9A-Za-z])")
-
-
 def parse_thread_id(value: str | int | None) -> int | None:
     """从网址、数字字符串或整数中解析串号，排除 12345abc 等无效输入。"""
-    if isinstance(value, bool):  # bool 是 int 的子类，需单独排除。
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
-    value = (value or "").strip()
-    match = _THREAD_ID_RE.search(value)
-    if match:
-        return int(match.group(1))
-    if value.isdigit():
-        return int(value) if int(value) > 0 else None
-    return None
+    ref = resolve_thread_ref(value)
+    return ref.thread_id if ref else None
 
 
 def until_thread_text(raw: str | int | None) -> str:
     """校验完整的截止串号或串网址，空值和零表示不限制串号。"""
-    text = str(raw if raw is not None else "").strip()
-    if not text:
-        return ""
     try:
+        text = str(raw if raw is not None else "").strip()
+        if not text:
+            return ""
         if text.isdecimal():
-            return text if int(text) else ""
+            return text if parse_thread_number(text) else ""
         url = urlsplit(text)
         if url.scheme in ("http", "https") and url.hostname and not any(c.isspace() for c in text):
             ref = resolve_thread_ref(text)
-            match = _THREAD_ID_RE.search(url.path)
-            if ref and ref.site == "bog" and not match:
-                # B 岛也接受一、两位的串号，parse_thread_id 只能从网址提取至少三位的数字。
+            if ref and ref.site == "bog" and re.match(r"/t/\d{1,2}(?:/|$)", url.path):
+                # 截止值只比较数字，B 岛一、两位串号沿用纯数字存储。
                 return str(ref.thread_id)
-            if ref and match and re.fullmatch(r"(?:/(?:page/)?\d+)?(?:\.html)?/?", url.path[match.end():]):
+            if ref:
                 return text
     except ValueError:  # 网址格式错误或数字过长。
         pass
@@ -389,9 +376,7 @@ def filter_until_thread_id(
     kept: list[str] = []
     skipped: list[str] = []
     for item in threads:
-        # 站点解析器还支持 B 岛的一、两位串号。其他输入保留旧版解析规则。
-        ref = resolve_thread_ref(item)
-        thread_id = ref.thread_id if ref else parse_thread_id(item)
+        thread_id = parse_thread_id(item)
         if thread_id is not None and thread_id > until_thread_id:
             skipped.append(item)
         else:
