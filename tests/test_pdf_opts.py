@@ -50,6 +50,7 @@ CONTRACT_MARGIN_MM = {"none": 0.0, "narrow": 10.0, "normal": 18.0, "wide": 25.0}
 CDP_KEYS = {
     "paperWidth",
     "paperHeight",
+    "landscape",
     "marginTop",
     "marginBottom",
     "marginLeft",
@@ -62,6 +63,8 @@ CDP_KEYS = {
 
 CDP_COMBOS = [
     PdfOptions(),
+    PdfOptions(orientation="landscape"),
+    PdfOptions(background=False),
     PdfOptions(paper="a3", orientation="landscape"),
     PdfOptions(paper="letter", margin="none"),
     PdfOptions(margin="narrow", scale=0.5),
@@ -372,7 +375,14 @@ def test_is_default_false_when_layout_changes(field, value):
 def test_is_default_ignores_background_and_page_ranges():
     opts = PdfOptions(background=False, page_ranges="1-3")
     assert opts.is_default is True
-    assert opts.needs_cdp is True  # 即使排版使用默认值，指定页码仍需要 CDP。
+    assert opts.needs_cdp is True
+
+
+def test_disabling_background_alone_requires_cdp():
+    opts = PdfOptions(background=False)
+    assert opts.is_default is True
+    assert opts.needs_cdp is True
+    assert opts.to_cdp_params() == {"preferCSSPageSize": True, "printBackground": False}
 
 
 def test_needs_cdp_follows_page_ranges():
@@ -431,10 +441,19 @@ def test_portrait_paper_uses_contract_size(paper):
     assert "preferCSSPageSize" not in params
 
 
-def test_a3_landscape_swaps_width_and_height():
-    params = PdfOptions(paper="a3", orientation="landscape").to_cdp_params()
-    assert params["paperWidth"] == pytest.approx(16.54)
-    assert params["paperHeight"] == pytest.approx(11.69)
+def test_landscape_without_explicit_paper_preserves_page_size():
+    opts = PdfOptions(orientation="landscape")
+    assert opts.needs_cdp is True
+    assert opts.to_cdp_params() == {"preferCSSPageSize": True, "landscape": True, "printBackground": True}
+
+
+@pytest.mark.parametrize("paper", sorted(CONTRACT_PAPER_SIZES))
+def test_explicit_landscape_paper_swaps_width_and_height_only_once(paper):
+    params = PdfOptions(paper=paper, orientation="landscape").to_cdp_params()
+    width, height = CONTRACT_PAPER_SIZES[paper]
+    assert params["paperWidth"] == pytest.approx(height)
+    assert params["paperHeight"] == pytest.approx(width)
+    assert "landscape" not in params
     assert "preferCSSPageSize" not in params
 
 
@@ -455,7 +474,7 @@ def test_margins_keep_the_page_css_flag_because_it_only_governs_paper():
         assert "marginTop" in params
 
 
-def test_landscape_never_sends_an_orientation_key():
+def test_explicit_paper_never_sends_an_orientation_key():
     for orientation in ("portrait", "landscape"):
         params = PdfOptions(
             paper="a4", orientation=orientation, margin="normal", scale=1.3

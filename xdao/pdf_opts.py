@@ -10,7 +10,7 @@ import math
 import re
 from dataclasses import dataclass
 
-# 宽高以英寸为单位，A4 尺寸与 CSS 的 @page 规则对齐。
+# Page.printToPDF 的纸张宽高以英寸为单位。
 PAPER_SIZES: dict[str, tuple[float, float]] = {
     "a4": (8.27, 11.69),
     "a3": (11.69, 16.54),
@@ -256,8 +256,8 @@ class PdfOptions:
 
     @property
     def needs_cdp(self) -> bool:
-        """除排版设置外，指定页码范围也需要通过 CDP 调用 Page.printToPDF。"""
-        return (not self.is_default) or bool(self.page_ranges)
+        """修改排版、关闭背景或指定页码范围时，通过 CDP 调用 Page.printToPDF。"""
+        return not self.is_default or not self.background or bool(self.page_ranges)
 
     def to_cdp_params(self) -> dict:
         """生成 Page.printToPDF 参数。
@@ -275,6 +275,9 @@ class PdfOptions:
             params["paperHeight"] = height
         else:
             params["preferCSSPageSize"] = True
+            # 未指定纸张时没有可交换的宽高，交给浏览器处理横向。
+            if self.orientation == "landscape":
+                params["landscape"] = True
 
         inches = margin_inches(self.margin, self.margin_mm)
         if inches is not None:
