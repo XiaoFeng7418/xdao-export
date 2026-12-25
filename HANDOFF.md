@@ -40,12 +40,11 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4360 项，总数与逐文件项数由 `pytest --collect-only` 收集，并由文档事实守卫核验。
-其中 8 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
+单元测试 4389 项，数量以 `pytest --collect-only` 的收集结果为准。
+其中 11 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中经典界面相关的 484 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
-在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。下面那张测试表的数字由 `tests/test_docs_facts.py`
-对着真实收集数把关：加删测试文件、用例数量变了，它就会红，照报红的位置改表即可。
+其中经典界面相关的 487 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
+在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。`tests/test_docs_facts.py` 会核对下表中的文件名和测试数量。增删测试时请同步更新表格。
 
 打包版随 v0.13.0 重新构建。v0.13.0 加了**一键升级**（`xdao/updater.py`：下载到 `%TEMP%\xdao-export-update` → 只解顶层 `xdao-export-v*` 目录 → 拿**候选版本**跑`--selftest --offline` → 主线程二次确认 → 用**升级包里的那个 exe** 当帮手（`main.py --apply-update <目录> <payload> <pid> <启动程序>`，不依赖系统 Python/PowerShell）等老进程退出后换目录、启动新版、清暂存；旧目录改名成 `<名>.old-<时间戳>` 留 24 小时，每次启动同时清理；三条设计取舍＝先自检再替换、旧版本不删只改名、帮手用升级包里的 exe）。v0.12.0 加了**新版本检查**（`xdao/update_check.py`：命令行
 `--check-update` / `--check-update-json`，界面「运行日志」右上角「检查更新」按钮，启动后 1.2 秒
@@ -133,8 +132,8 @@ xdao-export/
 │  ├─ test_gui_probe.py    GUI 探针：看见主窗口才算起来，收尾要杀进程树（41）
 │  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（49）
 │  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆、监控停止状态、批量同名成品（240）
-│  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（90，需真 Tk）
-│  ├─ test_login_layout.py 登录窗口布局与键盘操作（26）
+│  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（91，需真 Tk）
+│  ├─ test_login_layout.py 登录窗口布局与键盘操作（28）
 │  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（57）
 │  ├─ test_offline_quotes.py X 岛离线楼层跳转、外链共存、筛选与重复合并隔离（20）
 │  ├─ test_exporters.py    HTML 行内样式与链接/TXT 外链与正文/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘/正文图片地址归一化/图片目录刷新/内嵌图片缓存/写盘中断保护/批内文件名冲突（287；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
@@ -148,12 +147,12 @@ xdao-export/
 │  ├─ test_dpi.py          高分屏：探测与夹取、间距与左栏随 DPI 变大、字号不随 DPI（10）
 │  ├─ test_markdown.py     Markdown 链接、正文转义、目录模式的图片预取与去重（66）
 │  ├─ test_notifications.py 桌面通知（28）
-│  ├─ test_pdf.py          PDF 渲染、路由与失败回退（70）
-│  ├─ test_pdf_opts.py     PDF 纸张/边距/缩放/页码选项（325）
+│  ├─ test_pdf.py          PDF 渲染、路由与失败回退（83）
+│  ├─ test_pdf_opts.py     PDF 纸张/边距/缩放/页码选项（335）
 │  ├─ test_browser_flags.py 打包运行时给浏览器补的开关（7）
 │  ├─ test_preflight.py    环境自检：各项检查的 ok/warn/fail 分支（51）
 │  ├─ test_update_check.py 新版本检查：版本号比较、接口、缓存、代理（83）
-│  ├─ test_pdf_render.py   PDF 真机渲染 4 条（默认跳过，`XDAO_PDF_TEST=1`）
+│  ├─ test_pdf_render.py   PDF 真机渲染 7 条（默认跳过，`XDAO_PDF_TEST=1`）
 │  ├─ test_updater.py      一键升级：下载、解压、候选版自检、计划、换目录、清理（69）
 │  ├─ test_settings.py     配置读写、成品已存在就跳过开关、合并导出开关、同时抓页数与老配置迁移、没有 tkinter 也能读配置（189）
 │  ├─ test_settings_layout.py 设置窗口滚动与经典版启动偏好（11）
