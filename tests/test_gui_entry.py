@@ -3897,6 +3897,7 @@ def test_report_fatal_puts_the_original_error_in_a_plain_dialog(monkeypatch) -> 
     assert title == "界面起不来"
     assert "RuntimeError: 配置坏了" in text
     assert "配置文件损坏" in text
+    assert "备份" in text and "请勿分享" in text and "删掉" not in text
     assert "详细信息" in text
 
 

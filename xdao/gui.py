@@ -1578,13 +1578,11 @@ def run() -> None:
     theme.set_dpi_scale(system_scale())
     try:
         root = tk.Tk()
-    except Exception as exc:  # noqa: BLE001 —— 打包版（--windowed）没有 stderr，崩了就是一片空白
+    except Exception as exc:  # noqa: BLE001
         _report_fatal("启动界面失败", exc)
         raise SystemExit(1) from None
 
-    # Tk 回调里抛出的异常默认交给 report_callback_exception，而它默认往 stderr 打印；
-    # 打包版没有 stderr，于是异常会一路穿到 PyInstaller 启动器，弹成
-    # 「Unhandled exception in script」对话框。这里改成写日志 + 弹对话框。
+    # 打包版没有标准错误输出，回调异常需写入界面日志并通知用户。
     def on_tk_error(exc_type, exc_value, exc_tb) -> None:  # pragma: no cover - 需要真实事件循环
         text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         app.log(f"界面出错（已记录，程序继续运行）：\n{text}")
@@ -1601,7 +1599,6 @@ def run() -> None:
         _report_fatal("启动界面失败", exc)
         raise SystemExit(1) from None
 
-    # v0.17.3：主窗口的 × 交给 App.on_close —— 先把导出/监控/登录的活收掉再退出。
     # 主窗口负责取消任务并释放相关浏览器。
     on_close = getattr(app, "on_close", None)
     if callable(on_close):
@@ -1614,7 +1611,7 @@ def run() -> None:
 
 
 def _report_fatal(title: str, exc: BaseException) -> None:
-    """界面起不来时的最后一道输出：尽量弹个对话框，弹不出来也别再抛异常。"""
+    """界面初始化失败时显示原始错误，避免弹窗异常掩盖原因。"""
     detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     try:
         import tkinter.messagebox as fallback_box
@@ -1622,8 +1619,10 @@ def _report_fatal(title: str, exc: BaseException) -> None:
         fallback_box.showerror(
             title,
             f"{type(exc).__name__}: {exc}\n\n"
-            "常见原因：配置文件损坏，或导出目录不可用。\n"
-            "可以删掉 %APPDATA%\\xdao-export\\config.json 后重试。\n\n"
+            "请先检查导出目录是否可用、是否有写入权限。\n"
+            "如果怀疑配置文件损坏，请关闭程序，备份以下文件后将其改名再试。\n"
+            "%APPDATA%\\xdao-export\\config.json\n"
+            "配置可能包含登录信息，请勿分享。\n\n"
             f"详细信息：\n{detail[-1200:]}",
         )
     except Exception:  # noqa: BLE001
