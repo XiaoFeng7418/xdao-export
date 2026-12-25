@@ -176,7 +176,7 @@ def choose_writable_dir(
             False,
         )
 
-    last_reason = ""
+    failures: list[str] = []
     for base in fallback_dirs():
         candidate = _unique_dir(base)
         if check(candidate):
@@ -190,16 +190,12 @@ def choose_writable_dir(
                 ],
                 True,
             )
-        if probe is None:
-            last_reason = probe_writable(candidate)[1]
+        reason = "" if probe is not None else probe_writable(candidate)[1]
+        failures.append(_with_reason(str(candidate), reason))
 
-    first = fallback_dirs()[0]
-    return DirChoice(
-        target,
-        [
-            _with_reason(f"{kind}目录 {target} 写不进去", why)
-            + _with_reason(f"，连备用位置（{first}）也不行", last_reason)
-            + "。" + tail
-        ],
-        False,
-    )
+    note = _with_reason(f"{kind}目录 {target} 写不进去", why)
+    if failures:
+        note += f"，连备用位置 {'、'.join(failures)} 也不行"
+    else:
+        note += "，没有可用的备用目录"
+    return DirChoice(target, [note + "。" + tail], False)

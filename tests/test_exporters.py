@@ -1036,6 +1036,36 @@ def test_choose_writable_dir_reports_when_everything_fails(tmp_path, monkeypatch
     assert "仍然写在你选的目录里" in "".join(choice.notes)
 
 
+def test_choose_writable_dir_pairs_each_failure_with_the_probed_path(tmp_path, monkeypatch):
+    from xdao import paths
+
+    target = tmp_path / "原目录"
+    first = tmp_path / "备用"
+    first.mkdir()
+    second = tmp_path / "临时"
+    reasons = {target: "无权限", tmp_path / "备用-2": "空间不足", second: "只读"}
+
+    monkeypatch.setattr(paths, "fallback_dirs", lambda: [first, second])
+    monkeypatch.setattr(paths, "probe_writable", lambda path: (False, reasons[path]))
+    choice = paths.choose_writable_dir(target)
+    assert choice.path == target and not choice.fallback
+    text = "".join(choice.notes)
+    assert f"{target} 写不进去（无权限）" in text
+    assert f"{tmp_path / '备用-2'}（空间不足）" in text
+    assert f"{second}（只读）" in text
+
+
+def test_choose_writable_dir_with_no_fallbacks_keeps_the_requested_path(tmp_path, monkeypatch):
+    from xdao import paths
+
+    monkeypatch.setattr(paths, "fallback_dirs", lambda: [])
+    monkeypatch.setattr(paths, "probe_writable", lambda path: (False, "无权限"))
+    choice = paths.choose_writable_dir(tmp_path)
+    assert choice.path == tmp_path and not choice.fallback
+    text = "".join(choice.notes)
+    assert str(tmp_path) in text and "无权限" in text and "仍然写在你选的目录里" in text
+
+
 def test_choose_writable_dir_puts_the_real_reason_in_the_note(tmp_path, monkeypatch):
     """目录选择提示保留系统返回的错误消息。"""
     from xdao.exporters import _shared
