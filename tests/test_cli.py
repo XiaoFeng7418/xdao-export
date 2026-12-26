@@ -77,7 +77,7 @@ def test_version_flag_exits_zero(capsys):
 
 
 class OfflineClient:
-    """离线客户端替身：run_cli 会用到的接口都在这里实现。"""
+    """模拟 run_cli 使用的客户端接口，禁止下载图片。"""
 
     def __init__(self, *args, **kwargs) -> None:
         self.cdn_path = "https://image.nmb.best/"
@@ -98,7 +98,7 @@ class OfflineClient:
 
 
 class OfflineSettings:
-    """不触碰用户真实配置的 AppSettings 替身。"""
+    """使用内存中的测试配置替代 AppSettings。"""
 
     def __init__(self) -> None:
         self.userhash = "TESTHASH"
@@ -135,7 +135,7 @@ class OfflineSettings:
 
 
 def patch_offline(monkeypatch):
-    """把网络、缓存抓取与配置都换成本地替身。"""
+    """替换客户端和配置，返回导出器与缓存模块供各用例设置。"""
     import xdao.cache as cache_module
     import xdao.client as client_module
     import xdao.exporters as exporters_module
@@ -148,7 +148,7 @@ def patch_offline(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolate_settings(monkeypatch):
-    """避免用例读到用户真实的 %APPDATA% 配置（里面有真的 userhash）。"""
+    """隔离本机配置，避免读取用户的登录信息。"""
     import xdao.settings as settings_module
 
     monkeypatch.setattr(settings_module, "AppSettings", OfflineSettings)
@@ -195,11 +195,7 @@ def test_logged_out_export_advises_login_only_for_xdao(url, out_dir, monkeypatch
 
 
 def make_recording_fetcher():
-    """记录每次 fetch 的调用参数，并按网址返回对应串号的结果。
-
-    用来核对命令行把导出范围（页数上限、串号截止）真的交给了抓取层，以及
-    截止过滤后实际请求了哪几个串。
-    """
+    """记录每次 fetch 的网址和参数，便于检查串号筛选结果与页数上限。"""
     from xdao.cache import parse_thread_id
 
     calls: list[tuple[str, dict]] = []
@@ -223,11 +219,7 @@ def make_recording_fetcher():
 
 
 def make_init_recording_fetcher():
-    """再包一层：记录 ``CachedThreadFetcher(...)`` 的构造参数。
-
-    ``make_recording_fetcher`` 记的是 ``fetch(...)`` 的参数（max_pages 那些），
-    而 ``page_workers`` 是构造时给抓取层的，得单独采一份。
-    """
+    """单独记录构造参数。page_workers 在创建抓取器时传入。"""
     base, calls = make_recording_fetcher()
     inits: list[dict] = []
 
@@ -250,7 +242,7 @@ def make_writing_exporter():
 
 
 def test_failure_reason_is_written_to_log(out_dir, monkeypatch):
-    """导出失败时必须留下日志文件，且里面写清楚失败原因。"""
+    """导出失败时，日志应记录串号、失败原因和成功数量。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
 
     def boom(*args, **kwargs):
@@ -317,12 +309,7 @@ def test_invalid_output_dir_gives_clean_error(capsys):
 def test_output_dir_falls_back_when_the_configured_one_is_blocked(
     out_dir, tmp_path, monkeypatch, capsys
 ):
-    """配置里的导出目录写不进去时，命令行要自动换到能写的位置。
-
-    真实场景：导出目录设在桌面下的新文件夹，抓取全部成功、写文件时
-    ``[Errno 13]``（受控文件夹访问只放行白名单程序），整趟白跑。
-    ``-o`` 是命令行里写死的，所以不换地方；只有配置里的默认值才换。
-    """
+    """未指定 -o 且配置的导出目录不可写时，改用本地应用数据目录并提示用户。"""
     import xdao.paths as paths_module
 
     exporters_module, cache_module = patch_offline(monkeypatch)
@@ -332,9 +319,7 @@ def test_output_dir_falls_back_when_the_configured_one_is_blocked(
 
     blocked = tmp_path / "桌面" / "被拦的新建文件夹"
     blocked.mkdir(parents=True)
-    # choose_writable_dir 的默认探测函数取自 xdao.paths，patch 必须落在那一层
-    # （2026-10-07：这份实现从 exporters._shared 搬到了 xdao.paths，同时消掉
-    #   cache/preflight → exporters 的依赖倒挂）
+    # choose_writable_dir 默认通过 xdao.paths.can_write_dir 检查写入权限。
     monkeypatch.setattr(paths_module, "can_write_dir", lambda path: Path(path) != blocked)
 
     written: list[Path] = []
@@ -358,7 +343,7 @@ def test_output_dir_falls_back_when_the_configured_one_is_blocked(
 
     monkeypatch.setattr(settings_module, "AppSettings", BlockedSettings)
 
-    code = main(["5003", "-f", "html"])  # 没给 -o
+    code = main(["5003", "-f", "html"])
     assert code == 0
 
     out = capsys.readouterr().out
@@ -369,7 +354,7 @@ def test_output_dir_falls_back_when_the_configured_one_is_blocked(
 
 
 def test_explicit_output_dir_is_never_silently_moved(out_dir, tmp_path, monkeypatch, capsys):
-    """``-o`` 指定的目录只提示、不换地方：用户的显式选择不能被程序偷偷改掉。"""
+    """显式指定 -o 时，写入检查失败只提示用户，保留指定路径。"""
     import xdao.paths as paths_module
 
     exporters_module, cache_module = patch_offline(monkeypatch)
@@ -384,12 +369,12 @@ def test_explicit_output_dir_is_never_silently_moved(out_dir, tmp_path, monkeypa
     out = capsys.readouterr().out
     assert "注意：" in out and str(requested) in out
     assert str(tmp_path / "LocalAppData") not in out
-    assert code in (0, 1)  # 目录本身能写（tmp_path），导出照常进行
+    assert code in (0, 1)  # 仅模拟写入检查失败，临时目录仍可写。
     assert (requested / "xdao-export.log").exists()
 
 
 def test_unexpected_error_in_cli_is_caught(monkeypatch, capsys):
-    """命令行模式里没预料到的异常也要变成一句人话 + 退出码 1。"""
+    """遇到意外异常时显示错误类型和原因，省略堆栈并返回 1。"""
     import main as main_module
 
     def boom(args):
@@ -406,11 +391,11 @@ def test_unexpected_error_in_cli_is_caught(monkeypatch, capsys):
 
 
 def test_needs_console_only_for_command_line_usage():
-    """双击开界面（无参数）不该去连控制台，命令行用法才连。"""
+    """无参数或仅有串号时无需连接控制台，命令行选项会触发连接。"""
     from main import _needs_console
 
     assert _needs_console([]) is False
-    assert _needs_console(["50000001"]) is False  # 只给串号：可能是在终端里导出
+    assert _needs_console(["50000001"]) is False
     assert _needs_console(["--version"]) is True
     assert _needs_console(["--help"]) is True
     assert _needs_console(["--selftest"]) is True
@@ -420,7 +405,7 @@ def test_needs_console_only_for_command_line_usage():
 
 
 def test_attach_parent_console_is_skipped_outside_frozen_build(monkeypatch):
-    """源码运行时不动任何标准流（否则测试和终端都会被搅乱）。"""
+    """源码运行时跳过父进程控制台的连接检查。"""
     import main as main_module
 
     monkeypatch.delattr(main_module.sys, "frozen", raising=False)
@@ -432,14 +417,12 @@ def test_attach_parent_console_is_skipped_outside_frozen_build(monkeypatch):
     assert calls == []
 
 
-# ------------------------------------------------------- PDF 纸张 / 边距（命令行）
-#
-# 命令行的职责只有两件：把用户给的值（或配置里的值）凑成 PdfOptions 传给导出器，
-# 以及值写错时说一句中文、别开工。真实渲染由 tests/test_pdf_render.py 覆盖。
+# PDF 参数校验与导出设置
+# 这里只检查传给导出器的参数，实际渲染由 tests/test_pdf_render.py 覆盖。
 
 
 def capture_pdf_options(monkeypatch, thread_id: int = 5005) -> list:
-    """记下 create_exporter 收到的 pdf_options；不真导出、不联网。"""
+    """记录传给 create_exporter 的 pdf_options，跳过实际渲染。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     seen: list = []
 
@@ -482,12 +465,12 @@ def test_parser_knows_pdf_page_options():
     assert args.pdf_orientation == "landscape"
     assert args.pdf_margin == "narrow"
     assert args.pdf_margin_mm == "12.5"
-    assert args.pdf_scale == "0.9"  # 字符串：非法值好说中文，不走 argparse 的英文 exit 2
+    assert args.pdf_scale == "0.9"  # 保留原始字符串，便于后续校验时用中文提示错误。
     assert args.pdf_pages == "1-3,5"
 
 
 def test_parser_pdf_options_are_none_when_not_given():
-    """没写这些开关时必须是 None，才能区分「用户没给」与「用户给了 default」。"""
+    """用 None 区分未指定的选项和显式传入的 default。"""
     args = build_parser().parse_args(["7001"])
     for name in ("pdf_paper", "pdf_orientation", "pdf_margin", "pdf_margin_mm", "pdf_scale", "pdf_pages"):
         assert getattr(args, name) is None
@@ -495,7 +478,7 @@ def test_parser_pdf_options_are_none_when_not_given():
 
 
 def test_pdf_help_text_comes_from_pdf_opts():
-    """--help 里要列出可选值，且用的是 pdf_opts 的中文标签（而不是另抄一份）。"""
+    """帮助文本列出 PDF 选项，并使用 pdf_opts 中的中文纸张标签。"""
     import main as main_module
     from xdao import pdf_opts
 
@@ -536,19 +519,19 @@ def test_pdf_options_are_passed_to_the_exporter(out_dir, monkeypatch, capsys):
     assert code == 0
     options = seen[0]
     assert (options.paper, options.orientation) == ("a4", "landscape")
-    assert options.margin_mm == 12.5  # 自定义毫米数盖过 narrow 预设
+    assert options.margin_mm == 12.5  # 自定义毫米数优先于 narrow 预设。
     assert options.scale == 0.9
     assert options.page_ranges == "1-3,5"
     assert options.background is True
     assert options.needs_cdp is True
 
     out = capsys.readouterr().out
-    assert "PDF 设置" in out  # 生效的设置要说一声，别让用户猜
+    assert "PDF 设置" in out
     assert "A4" in out and "横向" in out
 
 
 def test_old_config_gets_v070_behaviour(out_dir, monkeypatch, capsys):
-    """老配置（一个 pdf_* 键都没有）→ 全默认，且不打扰用户。"""
+    """配置中没有 pdf_* 字段时，沿用默认设置并省略 PDF 设置摘要。"""
     from xdao.pdf_opts import PdfOptions
 
     seen = capture_pdf_options(monkeypatch, 5006)
@@ -557,12 +540,12 @@ def test_old_config_gets_v070_behaviour(out_dir, monkeypatch, capsys):
 
     assert code == 0
     assert seen[0] == PdfOptions()
-    assert seen[0].needs_cdp is False  # 不套纸张参数 = 升级前的成品外观
+    assert seen[0].needs_cdp is False
     assert "PDF 设置" not in capsys.readouterr().out
 
 
 def test_settings_values_are_used_and_cli_wins(out_dir, monkeypatch, capsys):
-    """配置里的纸张/边距生效；命令行显式给的那一项盖过配置，其余仍取配置。"""
+    """命令行只覆盖显式指定的 PDF 选项，其余设置沿用配置值。"""
     import xdao.settings as settings_module
 
     class PdfSettings(OfflineSettings):
@@ -583,8 +566,8 @@ def test_settings_values_are_used_and_cli_wins(out_dir, monkeypatch, capsys):
 
     assert code == 0
     options = seen[0]
-    assert options.paper == "a5"  # 命令行赢
-    assert options.orientation == "landscape"  # 没给的仍取配置
+    assert options.paper == "a5"
+    assert options.orientation == "landscape"
     assert options.scale == 0.8
     assert options.background is False
     assert options.page_ranges == "2,4"
@@ -594,7 +577,7 @@ def test_settings_values_are_used_and_cli_wins(out_dir, monkeypatch, capsys):
 
 
 def test_margin_also_accepts_a_plain_millimetre_number(out_dir, monkeypatch):
-    """``--pdf-margin 18`` 也是合法的（pdf_opts 允许直接写毫米数）。"""
+    """--pdf-margin 可直接指定毫米数。"""
     seen = capture_pdf_options(monkeypatch, 5010)
 
     code = main(["5010", "-f", "pdf", "-o", str(out_dir), "--pdf-margin", "18"])
@@ -604,14 +587,14 @@ def test_margin_also_accepts_a_plain_millimetre_number(out_dir, monkeypatch):
 
 
 def test_no_background_is_reported_even_though_paper_is_default(out_dir, monkeypatch, capsys):
-    """只关了背景时也要报一声：纸张没改，成品外观却变了。"""
+    """仅关闭背景打印时，仍需显示 PDF 设置摘要。"""
     seen = capture_pdf_options(monkeypatch, 5009)
 
     code = main(["5009", "-f", "pdf", "-o", str(out_dir), "--pdf-no-background"])
 
     assert code == 0
     assert seen[0].background is False
-    assert seen[0].is_default is True  # is_default 只看纸张/边距/缩放
+    assert seen[0].is_default is True  # 背景打印不影响 is_default。
     out = capsys.readouterr().out
     assert "PDF 设置" in out and "不打印背景" in out
 
@@ -629,7 +612,7 @@ def test_no_background_is_reported_even_though_paper_is_default(out_dir, monkeyp
     ),
 )
 def test_illegal_pdf_values_stop_before_any_work(monkeypatch, capsys, flag, value, expected):
-    """非法值：一句中文 + 退出码 2，而且不建目录、不抓取、不导出。"""
+    """PDF 参数无效时，报告具体选项和值并返回 2，跳过目录和导出器的创建。"""
     import shutil
 
     target = ARTIFACTS / "pdf-参数有误时不该建的目录"
@@ -642,17 +625,14 @@ def test_illegal_pdf_values_stop_before_any_work(monkeypatch, capsys, flag, valu
     err = capsys.readouterr().err
     assert code == 2
     assert "PDF 参数有误" in err
-    assert expected in err and value in err  # 说清是哪一项、收到的是什么
+    assert expected in err and value in err
     assert "Traceback" not in err
-    assert seen == []  # 导出器根本没被创建
-    assert not target.exists()  # 参数不对就不该先动手
+    assert seen == []
+    assert not target.exists()
 
 
 def test_pdf_flags_are_still_checked_for_other_formats(out_dir, monkeypatch, capsys):
-    """写错 PDF 参数时哪怕这次导的是网页版也要拦下来。
-
-    宁可让人看到「参数有误」，也别把一个错别字悄悄咽掉、让人以为生效了。
-    """
+    """导出 HTML 时也要校验显式传入的 PDF 参数。"""
     code = main(["5011", "-f", "html", "-o", str(out_dir), "--pdf-pages", "5-2"])
 
     assert code == 2
@@ -660,7 +640,7 @@ def test_pdf_flags_are_still_checked_for_other_formats(out_dir, monkeypatch, cap
 
 
 def test_pdf_settings_are_not_logged_for_other_formats(out_dir, monkeypatch, capsys):
-    """导 HTML 时不该出现 PDF 设置那一行。"""
+    """导出 HTML 时省略 PDF 设置摘要。"""
     import xdao.settings as settings_module
 
     class PdfSettings(OfflineSettings):
@@ -1023,8 +1003,8 @@ def test_watch_import_replace_keeps_entries_that_match_the_existing_list(
         json.dumps(
             {
                 "targets": [
-                    {"url_or_id": "7001111"},  # 配置里本来就有这一条
-                    {"url_or_id": "7002222"},  # 这一条是新的
+                    {"url_or_id": "7001111"},  # 已有规则
+                    {"url_or_id": "7002222"},  # 新增规则
                 ]
             },
             ensure_ascii=False,
@@ -1234,11 +1214,11 @@ def test_check_browser_progress_is_text_only(ok, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["ok"] is ok
 
 
-# ---------- 新版本检查（--check-update 这条路） ----------
+# --check-update 版本检查
 
 
 def _stub_update(monkeypatch, result):
-    """把问接口换成固定结果，用例只管参数与输出形态。"""
+    """模拟更新检查结果并记录调用参数。"""
     from xdao import update_check
 
     calls: list[dict] = []
@@ -1284,7 +1264,7 @@ def test_check_update_says_when_it_is_current(monkeypatch, capsys):
 
 
 def test_check_update_still_exits_zero_when_it_cannot_reach_github(monkeypatch, capsys):
-    """查不到不是程序出错：这条命令的用处是「快速查看」。"""
+    """无法连接 GitHub 时显示检查失败的原因，退出码仍为 0。"""
     from xdao import update_check
 
     failed = update_check.UpdateResult(ok=False, reason="连不上 GitHub（连接被重置）")
@@ -1319,7 +1299,7 @@ def test_check_update_json_outputs_only_json(monkeypatch, capsys):
 
 
 def test_offline_with_check_update_is_refused(monkeypatch, capsys):
-    """「只查本机」和「问一次 GitHub」是矛盾的，不能悄悄联网。"""
+    """--offline 与 --check-update 同时使用时返回 2，不发起更新检查。"""
     calls = _stub_update(monkeypatch, None)
 
     code = main(["--check-update", "--offline"])
@@ -1329,11 +1309,11 @@ def test_offline_with_check_update_is_refused(monkeypatch, capsys):
     assert "不能一起用" in capsys.readouterr().err
 
 
-# ---------- 导出范围：--max-pages / --until ----------
+# --max-pages 与 --until 导出范围
 
 
 def test_parser_max_pages_accepts_zero_and_rejects_junk():
-    """``--max-pages`` 认非负整数；0 表示默认安全上限，无效值报错。"""
+    """--max-pages 接受非负整数，0 表示使用默认安全上限。"""
     assert build_parser().parse_args(["50000001", "--max-pages", "0"]).max_pages == 0
     assert build_parser().parse_args(["50000001", "--max-pages", "3"]).max_pages == 3
     assert build_parser().parse_args(["50000001", "--max-pages", " ０３ "]).max_pages == 3
@@ -1346,7 +1326,7 @@ def test_parser_max_pages_accepts_zero_and_rejects_junk():
 
 
 def test_parser_until_keeps_the_raw_value():
-    """``--until`` 存原文（网址或串号都收），解析交给抓取层那一个函数。"""
+    """解析命令行时保留 --until 的原始网址或串号，供后续解析。"""
     args = build_parser().parse_args(["7001", "--until", "https://www.nmbxd1.com/t/7003"])
     assert args.until == "https://www.nmbxd1.com/t/7003"
     assert build_parser().parse_args(["7001"]).until is None
@@ -1403,7 +1383,7 @@ def test_until_keeps_the_cutoff_thread_and_skips_the_rest(out_dir, monkeypatch, 
     out = capsys.readouterr().out
     assert "串号上限 7003（含上限）" in out
     log = (out_dir / "xdao-export.log").read_text(encoding="utf-8")
-    assert "成功 2 / 2" in log  # 汇总按过滤后的数量报
+    assert "成功 2 / 2" in log  # 按筛选后的串数统计。
 
 
 def test_until_without_the_cutoff_thread_keeps_everything_at_or_below(
@@ -1461,7 +1441,7 @@ def test_until_that_blocks_every_thread_exits_cleanly(out_dir, monkeypatch, caps
     err = capsys.readouterr().err
     assert "没有可导出的串" in err and "7003" in err
     assert "小于或等于上限" in err and "--until" in err
-    assert not (out_dir / "xdao-export.log").exists()  # 什么都没导，不该留下日志
+    assert not (out_dir / "xdao-export.log").exists()
 
 
 def test_a_thread_id_that_cannot_be_parsed_says_so(out_dir, monkeypatch, capsys):
@@ -1499,7 +1479,7 @@ def test_a_mixed_list_warns_about_the_unreadable_ones_and_still_exports(
 
 
 def test_max_pages_reaches_the_fetcher(out_dir, monkeypatch):
-    """``--max-pages`` 要原样透传到抓取层（页数上限只在那一层生效）。"""
+    """将 --max-pages 指定的页数上限传给抓取器。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1526,7 +1506,7 @@ def test_max_pages_defaults_to_safety_limit(out_dir, monkeypatch, capsys):
 
 
 def test_max_pages_falls_back_to_the_saved_setting(out_dir, monkeypatch):
-    """命令行没写时用配置里存的那条上限（界面里填过就能在这条路上生效）。"""
+    """未指定 --max-pages 时沿用配置中的页数上限。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls = make_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -1548,15 +1528,14 @@ def test_max_pages_falls_back_to_the_saved_setting(out_dir, monkeypatch):
     assert [kwargs["max_pages"] for _, kwargs in calls] == [5]
 
 
-# ---------- 正文字号：--font-size ----------
-# 命令行应支持调整成品字号，以改善长文阅读。
+# --font-size 正文字号
 
 
 def test_parser_font_size_accepts_the_range_and_rejects_junk():
-    """``--font-size`` 只收 10~28；写错当场报错（他正是为"看不清"才来调的）。"""
+    """--font-size 仅接受 10 到 28 之间的整数，含两端。"""
     assert build_parser().parse_args(["50000001", "--font-size", "10"]).font_size == 10
     assert build_parser().parse_args(["50000001", "--font-size", "28"]).font_size == 28
-    assert build_parser().parse_args(["50000001"]).font_size is None  # 没给就用配置
+    assert build_parser().parse_args(["50000001"]).font_size is None
 
     for bad in ("9", "29", "0", "abc", "14.5", ""):
         with pytest.raises(SystemExit):
@@ -1570,7 +1549,7 @@ def test_help_mentions_font_size(capsys):
 
 
 def test_font_size_reaches_the_exporter(out_dir, monkeypatch):
-    """字号要原样交给导出器，并写进日志头。"""
+    """导出器和日志使用相同的正文字号。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])
     seen: list[dict] = []
@@ -1589,7 +1568,7 @@ def test_font_size_reaches_the_exporter(out_dir, monkeypatch):
 
 
 def test_font_size_defaults_to_fourteen(out_dir, monkeypatch):
-    """没给开关、配置里也没有这个键 → 14（＝旧版写死的值，成品外观不变）。"""
+    """命令行和配置均未指定字号时，默认使用 14px。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])
     seen: list[dict] = []
@@ -1606,7 +1585,7 @@ def test_font_size_defaults_to_fourteen(out_dir, monkeypatch):
 
 
 def test_font_size_falls_back_to_the_saved_setting(out_dir, monkeypatch):
-    """命令行没写时用配置里存的那条字号（界面里拖过就能在这条路上生效）。"""
+    """未指定 --font-size 时沿用配置中的正文字号。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])
     seen: list[dict] = []
@@ -1826,7 +1805,7 @@ def test_skip_existing_defaults_to_off(out_dir, monkeypatch):
     log = (out_dir / "xdao-export.log").read_text(encoding="utf-8")
     assert "已存在就跳过：关闭" in log
 
-# ------------------------------------------------------ 图片模式（v0.19.0）
+# 图片模式
 
 def test_image_mode_folder_reaches_the_exporter_for_html(out_dir, monkeypatch):
     exporters_module, cache_module = patch_offline(monkeypatch)
@@ -1862,11 +1841,7 @@ def test_image_mode_folder_is_downgraded_for_pdf(out_dir, monkeypatch, capsys):
 
 
 def test_exporter_gets_a_progress_printer(out_dir, monkeypatch, capsys):
-    """导出器也要能把进度说出来（v0.21.20）。
-
-    以前只给抓取层传了 progress，导出器这一段是哑的：抓完最后一页之后，
-    下载图片、整理正文、渲染 PDF 全都没有任何输出，看着像卡死。
-    """
+    """抓取完成后，导出器仍可通过进度回调在终端显示图片下载进度。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])
     seen: list[dict] = []
@@ -2006,11 +1981,11 @@ def test_missing_input_file_is_reported(out_dir, tmp_path, monkeypatch, capsys) 
     assert calls == []
     assert "找不到清单文件" in capsys.readouterr().err
 
-# ---------- --merge：合并导出（v0.21.0） ----------
+# --merge 合并导出
 
 
 def make_mergeable_exporter():
-    """记录 save / save_many 各被叫了几次，并写出一个文件。"""
+    """记录 save 和 save_many 的调用，并写入测试文件。"""
     calls: list[tuple[str, int]] = []
 
     class FakeExporter:
@@ -2039,7 +2014,7 @@ def test_parser_knows_the_merge_option() -> None:
 
 
 def test_batch_export_is_one_file_per_thread_by_default(out_dir, monkeypatch) -> None:
-    """不开 --merge：一个串一份文件，与旧版一致。"""
+    """未指定 --merge 时，每个串单独导出一个文件。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", make_recording_fetcher()[0])
     factory, calls = make_mergeable_exporter()
@@ -2243,11 +2218,11 @@ def test_merge_falls_back_with_a_note_for_formats_without_merge(out_dir, monkeyp
     assert saved == [50000001, 7001002]
     assert "不支持合并导出" in capsys.readouterr().err
 
-# ---------- 并行抓页：--page-workers（v0.21.21，可选项，默认 1） ----------
+# --page-workers 并行抓取页数
 
 
 def test_parser_page_workers_accepts_the_range_and_rejects_junk():
-    """``--page-workers`` 只收 1~6；默认是 None（＝看配置，配置默认 1）。"""
+    """--page-workers 接受 1 到 6 之间的整数，省略时解析为 None。"""
     assert build_parser().parse_args(["50000001"]).page_workers is None
     assert build_parser().parse_args(["50000001", "--page-workers", "1"]).page_workers == 1
     assert build_parser().parse_args(["50000001", "--page-workers", "6"]).page_workers == 6
@@ -2273,7 +2248,7 @@ def test_help_mentions_page_workers(capsys):
 
 
 def test_page_workers_reaches_the_fetcher(out_dir, monkeypatch):
-    """并发数要原样交给抓取层（真正干活的地方）。"""
+    """创建抓取器时传入命令行指定的并发数。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls, inits = make_init_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -2286,7 +2261,7 @@ def test_page_workers_reaches_the_fetcher(out_dir, monkeypatch):
 
 
 def test_page_workers_defaults_to_two_lanes(out_dir, monkeypatch):
-    """没给开关、配置里也没有这个键 → 2（v0.22.0 起默认两页一起抓）。"""
+    """命令行和配置均未指定并发数时，默认并行抓取两页。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls, inits = make_init_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -2299,7 +2274,7 @@ def test_page_workers_defaults_to_two_lanes(out_dir, monkeypatch):
 
 
 def test_page_workers_falls_back_to_the_saved_setting(out_dir, monkeypatch):
-    """命令行没写时用配置里存的那条并发数（界面里设过就能在这条路上生效）。"""
+    """未指定 --page-workers 时沿用配置中的并发数。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     fetcher_class, calls, inits = make_init_recording_fetcher()
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", fetcher_class)
@@ -2321,7 +2296,7 @@ def test_page_workers_falls_back_to_the_saved_setting(out_dir, monkeypatch):
 
 
 def test_watch_mode_hands_page_workers_to_every_check(out_dir, monkeypatch):
-    """监控也要用上并发数：长串每轮都要把页走一遍，串行时一轮能拖很久。"""
+    """监控模式下，首次检查也使用命令行指定的并发数。"""
     import xdao.watcher as watcher_module
 
     patch_offline(monkeypatch)
@@ -2345,13 +2320,11 @@ def test_watch_mode_hands_page_workers_to_every_check(out_dir, monkeypatch):
     assert kwargs["page_workers"] == 3
 
 
-# ---------------------------------------------------------------------------
-# 预计剩余时间 / 缺页缺图清单 / 被限流后退回（v0.22.0）
-# ---------------------------------------------------------------------------
+# 剩余时间估算、缺页缺图报告与限流处理
 
 
 def _fetcher_with_note(note: str = "", page_workers: int | None = None, *, truncated: bool | None = None):
-    """抓取替身：每串都带一句「缺页说明」，可选地报告「现在几路」。"""
+    """模拟抓取结果，可指定重试说明、并发数和截断状态。"""
 
     class RecordingFetcher:
         def __init__(self, *args, **kwargs) -> None:
@@ -2377,7 +2350,7 @@ def _fetcher_with_note(note: str = "", page_workers: int | None = None, *, trunc
 
 
 def test_cli_says_how_long_is_left(out_dir, monkeypatch, capsys):
-    """批量导出要报「还剩几个、大概还要多久」。"""
+    """批量导出时，终端和日志都应显示剩余串数和预计耗时。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", _fetcher_with_note())
     monkeypatch.setattr(exporters_module, "create_exporter", make_writing_exporter())
@@ -2392,7 +2365,7 @@ def test_cli_says_how_long_is_left(out_dir, monkeypatch, capsys):
 
 
 def test_cli_writes_a_report_when_a_thread_is_incomplete(out_dir, monkeypatch, capsys):
-    """缺页的串要在导出目录留一份清单 —— 窗口一关，日志里的说明就查不到了。"""
+    """抓取缺页时，在导出目录生成包含串号和失败原因的报告。"""
     note = "第 5 页抓了 3 次都没成功"
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", _fetcher_with_note(note))
@@ -2410,7 +2383,7 @@ def test_cli_writes_a_report_when_a_thread_is_incomplete(out_dir, monkeypatch, c
 
 
 def test_cli_writes_no_report_when_the_export_is_clean(out_dir, monkeypatch):
-    """干净的导出不留空文件。"""
+    """导出完整时不生成缺页缺图报告。"""
     exporters_module, cache_module = patch_offline(monkeypatch)
     monkeypatch.setattr(cache_module, "CachedThreadFetcher", _fetcher_with_note())
     monkeypatch.setattr(exporters_module, "create_exporter", make_writing_exporter())
