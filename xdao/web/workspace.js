@@ -98,6 +98,7 @@ function lock(active) {
 let prefs;
 let revision = 0;
 let retry = null;
+let pendingCancel = null;
 function checkRetryTarget() {
   if (!retry) return;
   if (retry.text === $("#thread").value && retry.cutoff === $("#export").elements.until_thread_id.value) return;
@@ -222,6 +223,12 @@ async function start(kind) {
       await new Promise(resolve => setTimeout(resolve,kind === "watch" ? 900 : 220));
     }
   } finally {
+    // 取消命令作用于当前任务。等它返回后再开放启动入口，避免误停下一项。
+    if (pendingCancel) {
+      $("#cancel").hidden = $("progress").hidden = true;
+      await pendingCancel;
+      pendingCancel = null;
+    }
     lock(false);
   }
 }
@@ -275,15 +282,16 @@ async function connect() {
   bind("add",() => editList("add",payload()));
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
-  bind("cancel",async () => {
-    if ($("#cancel").hidden || $("#cancel").disabled) return;
-    $("#cancel").disabled = true;
-    try {
-      await request("cancel");
-    } catch (error) {
-      $("#cancel").disabled = false;
-      throw error;
-    }
+  bind("cancel",() => {
+    const button = $("#cancel");
+    if (button.hidden || button.disabled) return;
+    button.disabled = true;
+    pendingCancel = request("cancel").catch(error => {
+      if (button.hidden) return;
+      button.disabled = false;
+      report(error);
+    });
+    return pendingCancel;
   });
   lock(false);
 }
