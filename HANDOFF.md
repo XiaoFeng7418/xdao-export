@@ -40,10 +40,10 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4505 项，数量以 `pytest --collect-only` 的收集结果为准。
+单元测试 4542 项，数量以 `pytest --collect-only` 的收集结果为准。
 其中 11 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中经典界面相关的 495 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
+其中经典界面相关的 507 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
 在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。`tests/test_docs_facts.py` 会核对下表中的文件名和测试数量。增删测试时请同步更新表格。
 
 打包版随 v0.13.0 重新构建。v0.13.0 加了**一键升级**（`xdao/updater.py`：下载到 `%TEMP%\xdao-export-update` → 只解顶层 `xdao-export-v*` 目录 → 拿**候选版本**跑`--selftest --offline` → 主线程二次确认 → 用**升级包里的那个 exe** 当帮手（`main.py --apply-update <目录> <payload> <pid> <启动程序>`，不依赖系统 Python/PowerShell）等老进程退出后换目录、启动新版、清暂存；旧目录改名成 `<名>.old-<时间戳>` 留 24 小时，每次启动同时清理；三条设计取舍＝先自检再替换、旧版本不删只改名、帮手用升级包里的 exe）。v0.12.0 加了**新版本检查**（`xdao/update_check.py`：命令行
@@ -122,7 +122,7 @@ xdao-export/
 │  ├─ test_repo_check.py   tools/repo_check.py：本地与远端检查、错误报告（17）
 │  ├─ test_make_release.py 发版：附件不在就别建 Release，发完再核一遍；另有三条盯着「取响应体的两个包装函数必须把值交出去」（v0.13.50 补）；另有一条盯着 Release 标题格式（v0.19.5 补）（40）
 │  ├─ test_build_zip.py   打包脚本：版本信息、.sha256、BOM、条目顺序、文档自检、版本号判定与 PE 版本资源（45）
-│  ├─ test_push_via_api.py 备用推送：提交对象逐字节重建、--exclude 写错先拦下（46）
+│  ├─ test_push_via_api.py 备用推送：提交对象逐字节重建、--exclude 写错先拦下（48）
 │  ├─ test_sync_from_api.py API 重建远端历史：合并的每条支线、工作区核对（23）
 │  ├─ test_ci_logs.py     取 CI 日志：红的记号、--job 拼错、--grep 没搜到都要说话（37）
 │  ├─ test_posix_check.py  tools/posix_check.py：六项逐条判定，参数透传/执行位/shebang 都要真查（29）
@@ -131,17 +131,17 @@ xdao-export/
 │  ├─ test_repo_info.py    仓库门面：写之前先验、写完再读回来核对（38）
 │  ├─ test_gui_probe.py    GUI 探针：看见主窗口才算起来，收尾要杀进程树（41）
 │  ├─ test_gui_shot.py     GUI 截图：一片同色不算截好，收尾要还 GDI 句柄（49）
-│  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆、监控停止状态、批量同名成品（245）
+│  ├─ test_gui_entry.py    界面入口、错误文案、监控列表导入导出、自检、更新与一键升级、启动清扫两种资料目录、取消导出（按钮切换与取消收尾）、监控条目编辑对话框、导出与监控互斥、成品已存在就跳过、从文件读串号清单、合并导出、编辑选中监控、主窗口角落分支、工作线程内层、监控/设置/更新与缓存的角落分支、主窗口骨架与兜底分支、并行抓页设置与透传、导出估时/缺页清单/退回记忆、监控停止状态、批量同名成品（250）
 │  ├─ test_gui_browser_login.py 「用浏览器登录」对话框（91，需真 Tk）
-│  ├─ test_login_layout.py 登录窗口布局与键盘操作（28）
+│  ├─ test_login_layout.py 登录窗口布局与键盘操作（36）
 │  ├─ test_bog_exporters.py B 岛多图、引用、时间戳与五种格式图片模式（57）
 │  ├─ test_offline_quotes.py X 岛离线楼层跳转、外链共存、筛选与重复合并隔离（20）
 │  ├─ test_exporters.py    HTML 行内样式与链接/TXT 外链与正文/公共文本处理/文件名模板/成品已存在就跳过/合并导出/流式写盘/正文图片地址归一化/图片目录刷新/内嵌图片缓存/写盘中断保护/批内文件名冲突（297；v0.13.49 起多 4 条钉住五个导出器共用的底座`Exporter`：构造签名统一、显示名与扩展名来自类属性、保存骨架由模板方法接管）
 │  ├─ test_watcher.py      监控、抓页和保存时取消、缺页保护、成品比对与恢复、配置（199）
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（102）
 │  ├─ test_epub.py         EPUB，含书名兜底、正文链接、图片识别与分批内嵌（50）
-│  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（9）
-│  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（69）
+│  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（10）
+│  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（86）
 │  ├─ test_partial_files.py 部分文件命名、合并保存、图片目录和已有文件保护（52）
 │  ├─ test_human.py        时长文案：秒 / 分 / 小时，坏值与负数当 0（18）
 │  ├─ test_dpi.py          高分屏：探测与夹取、间距与左栏随 DPI 变大、字号不随 DPI（10）
@@ -162,7 +162,7 @@ xdao-export/
 │  ├─ test_sites.py        站点 URL 识别与协议归一化（55）
 │  ├─ test_threadlist.py   清单文件：解析、去重、注释、认不出就报错（16）
 │  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变、单轮检查与监控收尾（252，需真 Tk）
-│  ├─ test_activity_layout.py 进度详情、日志筛选与错误定位（16）
+│  ├─ test_activity_layout.py 进度详情、日志筛选与错误定位（20）
 │  ├─ test_watch_layout.py 监控窗口布局、选择状态和规则保存（48）
 │  ├─ test_watch_dialog.py 监控规则展示、添加反馈和检查间隔（11）
 │  └─ test_dev_tools.py    仓库自带开发脚本：纯函数、用法提示、全仓静态守卫与仓库门面（ruff 配置 / CI 那一步 / 超时与打包前先测试 / issue 与 PR 模板 / 自检那步是真检查）（20）
