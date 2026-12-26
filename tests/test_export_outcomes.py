@@ -400,16 +400,18 @@ def retry_export(partial_export):
     app.start = lambda urls=None, **kwargs: gui.App.start(app, urls, **kwargs)
     fetch = gui.CachedThreadFetcher.return_value.fetch
 
-    def run(*results, urls=None):
+    def run(*results, urls=None, fetched=None):
         fetch.reset_mock()
         fetch.side_effect = results
-        expected = list(app._last_failed) if urls is None else urls
+        if fetched is None:
+            fetched = list(app._last_failed) if urls is None else urls
         if urls is None:
             gui.App.retry_failed(app)
         else:
             app.start(urls)
         gui.App._poll_export(app)
-        assert [call.args[0] for call in fetch.call_args_list] == expected
+        assert [call.args[0] for call in fetch.call_args_list] == fetched
+        assert not app._exporting
 
     return app, run
 
@@ -466,6 +468,208 @@ def test_classic_retry_remembers_earlier_rounds_and_distinguishes_sites(retry_ex
     assert "xdao 正文 7001001" in (artifacts_dir / "同名.txt").read_text(encoding="utf-8")
     assert "正文 7001002" in (artifacts_dir / "No.7001002 同名.txt").read_text(encoding="utf-8")
     assert "bog 正文 7001001" in (artifacts_dir / "B.No.7001001 同名.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_classic_start_failure_preserves_the_previous_retry_batch(retry_export, artifacts_dir, monkeypatch, retry):
+    app, run = retry_export
+    app._set_export_controls = lambda **kw: gui.App._set_export_controls(app, **kw)
+    run(_retry_thread(7001001), OSError(), urls=["7001001", "7001002"])
+    previous = app._export_batch
+    original = artifacts_dir / "同名.txt"
+    before = original.read_bytes()
+    app.root.after = Mock()
+    showerror = Mock()
+    monkeypatch.setattr(gui.messagebox, "showerror", showerror)
+    app.logs.clear()
+
+    with monkeypatch.context() as patch:
+        worker = Mock()
+        worker.start.side_effect = RuntimeError("无法创建线程")
+        patch.setattr(gui.threading, "Thread", Mock(return_value=worker))
+        if retry:
+            gui.App.retry_failed(app)
+        else:
+            app.start(["7001003"])
+
+    assert app._last_failed == ["7001002"] and app._export_batch is previous
+    assert not app._exporting and app._export_stop is None
+    assert app.start_button.calls[-1][1]["text"] == "开始导出"
+    assert app.retry_button.calls[-1][1]["state"] == "normal"
+    assert app.progress_bar.calls[-1] == ("set_value", 0, 1)
+    assert app._activity_state[2] == "danger"
+    app.root.after.assert_not_called()
+    assert app._export_queue.empty()
+    assert not any(line.startswith(("开始导出", "重试 ")) for line in app.logs)
+    showerror.assert_called_once()
+    assert "无法创建线程" in showerror.call_args.args[1]
+    assert any("启动失败" in line and "无法创建线程" in line for line in app.logs)
+
+    run(_retry_thread(7001002))
+    assert not app._last_failed and original.read_bytes() == before
+    assert "正文 7001002" in (artifacts_dir / "No.7001002 同名.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_classic_report_failure_does_not_reclassify_written_files(
+    retry_export, artifacts_dir, monkeypatch, merge, partial,
+):
+    app, run = retry_export
+    app.settings.merge_export = merge
+    urls = ["7001001", "7001002", "7001003"]
+    run(_retry_thread(7001001), OSError(), OSError(), urls=urls)
+    app.until_thread_id = lambda: 7001002
+    item = _retry_thread(7001002, title="另一个串")
+    if partial:
+        item.truncated = True
+        item.failed_pages = [101]
+    monkeypatch.setattr("xdao.ui.export.write_report", Mock(side_effect=RuntimeError("测试报告异常")))
+    app.logs.clear()
+    gui.messagebox.showwarning.reset_mock()
+    run(item, fetched=urls[1:2])
+
+    assert app._last_failed == urls[2:]
+    assert any("正文 7001002" in path.read_text(encoding="utf-8") for path in artifacts_dir.glob("*.txt"))
+    assert any("写入失败" in line and "测试报告异常" in line for line in app.logs)
+    assert not any("失败清单" in line for line in app.logs)
+    dialog = gui.messagebox.showwarning if partial else gui.messagebox.showinfo
+    dialog.assert_called_once()
+    _, body = dialog.call_args.args
+    assert "仍有 1 项待重试" in body and "截止串号" in body
+    assert ("第 101 页" in body) == partial
+    assert "失败 1 个" not in body and "失败 1 个" not in app.progress_var.get()
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_classic_retry_distinguishes_missing_pages_from_pending_inputs(retry_export, merge):
+    app, run = retry_export
+    app.settings.merge_export = merge
+    urls = ["7001001", "7001002", "7001003"]
+    run(OSError(), OSError(), OSError(), urls=urls)
+    app.until_thread_id = lambda: 7001002
+    item = _retry_thread(7001001)
+    item.truncated = True
+    item.failed_pages = [101]
+    run(item, OSError(), fetched=urls[:2])
+
+    assert app._last_failed == urls[1:]
+    _, body = gui.messagebox.showwarning.call_args.args
+    assert "第 101 页" in body and "失败 1 个" in body and "仍有 2 项待重试" in body
+    assert "截止串号" in body and "重试失败项" in body and "开始导出" in body
+    assert ("重新导出原来的全部串" if merge else "重新导出对应的串") in body
+    assert "不会补齐" in body
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "cutoff"])
+def test_classic_retry_keeps_unfinished_items_and_previous_files(retry_export, artifacts_dir, interruption):
+    from xdao.cancel import ExportCancelled
+
+    app, run = retry_export
+    urls = ["7001001", "7001002", "7001003", "7001004"]
+    run(_retry_thread(7001001), OSError(), OSError(), OSError(), urls=urls)
+    if interruption == "cancel":
+        run(_retry_thread(7001002), ExportCancelled(), fetched=urls[1:3])
+        assert app.progress_bar.calls[-1] == ("set_value", 1, 3)
+    else:
+        app.until_thread_id = lambda: 7001001
+        run(fetched=[])
+        assert app._last_failed == urls[1:]
+        app.until_thread_id = lambda: 7001002
+        run(_retry_thread(7001002), fetched=urls[1:2])
+        assert app.progress_bar.calls[-1] == ("set_value", 1, 1)
+        app.until_thread_id = lambda: None
+
+    assert app._last_failed == urls[2:]
+    title, body = gui.messagebox.showinfo.call_args.args
+    assert title == ("已取消导出" if interruption == "cancel" else "还有待重试项")
+    assert ("截止串号" in body) == (interruption == "cutoff")
+    for text in (body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)):
+        assert "仍有 2 项待重试" in text and "失败 0 个" not in text
+    assert "重试失败项" in body and "开始导出" in body
+    run(_retry_thread(7001003), _retry_thread(7001004))
+
+    assert not app._last_failed
+    for url in urls:
+        name = "同名.txt" if url == urls[0] else f"No.{url} 同名.txt"
+        assert f"正文 {url}" in (artifacts_dir / name).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("first_succeeds", [False, True])
+def test_classic_retry_keeps_each_failed_occurrence_in_input_order(retry_export, artifacts_dir, first_succeeds):
+    app, run = retry_export
+    repeated = "7001002"
+    deferred = "https://bog.ac/t/7001006"
+    urls = [repeated, deferred, "7001001", "7001003", repeated, "7001005", repeated]
+    run(*(OSError() for _ in urls), urls=urls)
+    assert app._last_failed == urls
+
+    # 第 2、6 行超过截止串号，第 3 行跳过已有文件。三条重复输入中只有一条成功。
+    app.until_thread_id = lambda: 7001003
+    app.settings.skip_existing = True
+    existing = artifacts_dir / "已有.txt"
+    existing.write_bytes(b"keep")
+    first, second = OSError(), _retry_thread(7001002)
+    if first_succeeds:
+        first, second = second, first
+    run(
+        first, _retry_thread(7001001, "已有"), _retry_thread(7001003), second, OSError(),
+        fetched=[repeated, "7001001", "7001003", repeated, repeated],
+    )
+
+    assert existing.read_bytes() == b"keep"
+    assert app.progress_bar.calls[-1] == ("set_value", 3, 5)
+    pending = [deferred, repeated] if first_succeeds else [repeated, deferred]
+    assert app._last_failed == [*pending, "7001005", repeated]
+    _, body = gui.messagebox.showwarning.call_args.args
+    assert "失败 2 个" in body and "仍有 4 项待重试" in body and "截止串号" in body
+
+
+@pytest.mark.parametrize("stage", ["fetch", "write"])
+def test_classic_retry_keeps_all_unsaved_merge_inputs(retry_export, artifacts_dir, monkeypatch, stage):
+    from xdao.cancel import ExportCancelled
+    from xdao.exporters import TxtBuilder
+
+    app, run = retry_export
+    app.settings.merge_export = True
+    urls = ["7001001", "https://www.nmbxd1.com/t/7001002", "7001003"]
+    threads = [_retry_thread(number) for number in (7001001, 7001002, 7001003)]
+    run(OSError(), OSError(), OSError(), urls=urls)
+    if stage == "fetch":
+        run(threads[0], OSError(), ExportCancelled())
+    else:
+        write = TxtBuilder.write_text
+
+        def cancel_before_replace(builder, path, text):
+            write(builder, path, text)
+            app._export_stop.set()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TxtBuilder, "write_text", cancel_before_replace)
+            run(*threads)
+
+    assert not list(artifacts_dir.glob("*.txt")) and not list(artifacts_dir.glob("*.part"))
+    assert app.progress_bar.calls[-1] == ("set_value", 0, 3)
+    assert app._last_failed == urls
+    _, body = gui.messagebox.showinfo.call_args.args
+    assert "仍有 3 项待重试" in body and "重试失败项" in body
+    run(*threads)
+
+    assert not app._last_failed
+    merged = (artifacts_dir / "同名 等 3 个串.txt").read_text(encoding="utf-8")
+    assert all(thread.posts[0].content in merged for thread in threads)
+
+
+def test_classic_retry_does_not_carry_old_or_cancelled_items_into_a_new_export(retry_export, artifacts_dir):
+    from xdao.cancel import ExportCancelled
+
+    app, run = retry_export
+    run(_retry_thread(7001001), OSError(), urls=["7001001", "7001002"])
+    assert app._last_failed == ["7001002"]
+    run(_retry_thread(7001003), OSError(), ExportCancelled(), urls=["7001003", "7001004", "7001005"])
+
+    assert app._last_failed == ["7001004"]
+    assert "正文 7001003" in (artifacts_dir / "同名.txt").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("new_batch", [False, True])

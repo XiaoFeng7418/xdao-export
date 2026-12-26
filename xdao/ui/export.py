@@ -58,6 +58,20 @@ def _issue_label(pages: bool, image_count: int) -> str:
     return "和".join(labels)
 
 
+class _RetryPlan:
+    """按上次失败清单的行号移除已保存或已跳过的项，保留重复输入的次序。"""
+
+    def __init__(self, urls: list[str], skipped: list[str]) -> None:
+        self.pending = dict(enumerate(urls))
+        self.excluded = len(skipped)
+        # 截止号只取决于串号，同一网址的所有行必然同时入选或排除。
+        excluded = set(skipped)
+        self._rows = [row for row, url in self.pending.items() if url not in excluded]
+
+    def saved(self, index: int) -> None:
+        del self.pending[self._rows[index - 1]]
+
+
 class ExportController:
     """导出队列、取消和完成通知。"""
 
@@ -131,6 +145,7 @@ class ExportController:
                 "只导出小于或等于截止串号的串。请调大或清空「截止串号」后重试。",
             )
             return
+        retry_plan = _RetryPlan(urls, skipped) if retry else None
         urls = kept
 
         # 仅在本次实际导出的清单含 X 岛串时询问登录。
@@ -146,12 +161,9 @@ class ExportController:
                 return
             self.log("未登录，X 岛长串的后续页面可能受限。")
 
-        resolved = self.prepare_export_dir()
-        if resolved is None:
+        output_dir = self.prepare_export_dir()
+        if output_dir is None:
             return
-        # 结束通知需要本次实际使用的目录。
-        self._output_dir = resolved
-        output_dir = resolved
 
         self.persist_prefs()
         self.apply_settings_to_client()
@@ -176,7 +188,6 @@ class ExportController:
         batch = getattr(self, "_export_batch", None) if retry else None
         if batch is None and len(urls) > 1:
             batch = ExportBatch()
-        self._export_batch = batch
 
         self._exporting = True
         # 抓取器与导出器共用取消信号。
@@ -186,23 +197,6 @@ class ExportController:
         self.progress_bar.start(12)
         self.progress_var.set("开始导出…")
         gui.App._present_activity(self, "准备中", "正在准备抓取与导出", "accent")
-        authors = "仅 PO 发言" if scope == "po" else "所有人发言"
-        if include_hashes:
-            authors = f"只导出指定的 {len(include_hashes)} 位作者的发言"
-        self.log(
-            f"开始导出：{len(urls)} 个串，格式 {format_key}，{authors}，"
-            f"缓存 {'启用' if use_cache else '关闭'}。"
-        )
-        self.log(f"导出目录：{output_dir}")
-        self.log(gui._describe_export_range(max_pages, until_thread_id, skipped))
-        if format_key in ("html", "pdf", "epub"):
-            self.log(f"正文字号：{font_size} CSS 像素。")
-        if skip_existing:
-            self.log("已开启「跳过已有的非空文件」。同名空文件仍会重新导出。")
-        self._log_image_mode_note()
-        if format_key == "pdf":
-            if pdf_options.needs_cdp:
-                self.log(f"PDF 设置：{pdf_options.describe()}")
 
         def queue_log(message: str) -> None:
             send(("log", message))
@@ -241,6 +235,7 @@ class ExportController:
             elif merge_export:
                 queue_log("合并导出：所有串将保存到同一文件。")
             merged_threads: list[ThreadData] = []
+            merged_rows: list[int] = []
 
             # 跳过的串计入处理进度，汇总时与本次写出的串分列。
             succeeded = 0
@@ -298,12 +293,16 @@ class ExportController:
                         queue_log(f"[{index}/{len(urls)}] 提示：{result.cache_warning}")
                     if merge_export:
                         merged_threads.append(thread)
+                        if retry_plan:
+                            merged_rows.append(index)
                         queue_log(f"[{index}/{len(urls)}] 已加入合并队列")
                     else:
                         path = exporter.save(
                             thread, scope, Path(output_dir), include_hashes=include_hashes
                         )
                         succeeded += 1
+                        if retry_plan:
+                            retry_plan.saved(index)
                         if getattr(exporter, "last_skipped", False):
                             reused += 1
                             queue_log(f"[{index}/{len(urls)}] 跳过已有文件：{path.name}")
@@ -362,6 +361,9 @@ class ExportController:
                     queue_log(f"合并失败：{detail}")
                 else:
                     succeeded = len(merged_threads)
+                    if retry_plan:
+                        for row in merged_rows:
+                            retry_plan.saved(row)
                     omitted = finish_merged_report(report_entries, exporter, merged_path)
                     if getattr(exporter, "last_skipped", False):
                         reused = len(merged_threads)
@@ -384,7 +386,8 @@ class ExportController:
             report_label = "合并导出报告" if omitted else "缺页/缺图的清单"
             try:
                 report_path = write_report(Path(output_dir), report_entries)
-            except OSError as exc:
+            except Exception as exc:
+                # 成品已写入，报告异常不影响成功数和重试清单。
                 report_path = None
                 queue_log(f"{report_label}写入失败：{exc}")
             if report_path is not None:
@@ -394,7 +397,9 @@ class ExportController:
             done = (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled)
             offer = suggest_login and succeeded == 1 and bool(incomplete) and not cancelled
             images = _image_warning(report_entries, report_path)
-            if filter_error:
+            if retry_plan:
+                send(("done", (*done, offer, images, omitted, reused, filter_error, retry_plan)))
+            elif filter_error:
                 send(("done", (*done, offer, images, omitted, reused, filter_error)))
             elif omitted or reused:
                 send(("done", (*done, offer, images, omitted, reused)))
@@ -409,9 +414,47 @@ class ExportController:
                 worker_body()
             except Exception as exc:  # noqa: BLE001
                 queue_log(f"导出失败：{type(exc).__name__}: {exc}")
-                send(("done", (0, len(urls), list(urls), 0.0, [], False)))
+                done = (0, len(urls), list(urls), 0.0, [], False)
+                if retry_plan:
+                    done += (False, None, (), 0, "", retry_plan)
+                send(("done", done))
 
-        gui.threading.Thread(target=worker, daemon=True).start()
+        try:
+            gui.threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError as exc:
+            self._exporting = False
+            self._export_stop = None
+            self._set_export_controls(running=False)
+            self.progress_bar.set_value(0, len(urls))
+            message = f"导出启动失败：{exc}"
+            self.progress_var.set(message)
+            gui.App._present_activity(self, "启动失败", message, "danger")
+            self.log(message)
+            messagebox.showerror("导出启动失败", f"{exc}\n\n请稍后重试。", parent=self.root)
+            return
+        # 新任务启动成功后才替换上批重试所需的文件名记录。
+        self._export_batch = batch
+        self._output_dir = output_dir
+        authors = "仅 PO 发言" if scope == "po" else "所有人发言"
+        if include_hashes:
+            authors = f"只导出指定的 {len(include_hashes)} 位作者的发言"
+        if retry_plan:
+            self.log(f"重试 {len(urls)} 个失败项。")
+        self.log(
+            f"开始导出：{len(urls)} 个串，格式 {format_key}，{authors}，"
+            f"缓存 {'启用' if use_cache else '关闭'}。"
+        )
+        self.log(f"导出目录：{output_dir}")
+        self.log(gui._describe_export_range(max_pages, until_thread_id, skipped))
+        if format_key in ("html", "pdf", "epub"):
+            self.log(f"正文字号：{font_size} CSS 像素。")
+        if skip_existing:
+            self.log("已开启「跳过已有的非空文件」。同名空文件仍会重新导出。")
+        self._log_image_mode_note()
+        if format_key == "pdf":
+            if pdf_options.needs_cdp:
+                self.log(f"PDF 设置：{pdf_options.describe()}")
+
         self.root.after(50, self._poll_export)
 
     def cancel_export(self) -> None:
@@ -445,7 +488,6 @@ class ExportController:
             messagebox.showinfo("提示", "没有失败项需要重试。")
             return
         urls = list(self._last_failed)
-        self.log(f"重试 {len(urls)} 个失败项。")
         self.start(urls, retry=True)
 
     def _poll_export(self) -> None:
@@ -501,6 +543,7 @@ class ExportController:
         omitted: tuple[str, ...] = (),
         reused: int = 0,
         filter_error: str = "",
+        retry_plan: _RetryPlan | None = None,
     ) -> None:
         from .. import gui
 
@@ -509,8 +552,8 @@ class ExportController:
         cancelled = cancelled or (stop is not None and stop.is_set())
         self._exporting = False
         self._export_stop = None
-        self._last_failed = list(failed)
-        if not failed:
+        self._last_failed = list(retry_plan.pending.values()) if retry_plan else list(failed)
+        if not self._last_failed:
             self._export_batch = None
         output_dir = self._resolved_output_dir()
         notes = [line for line in (incomplete or []) if line]
@@ -522,6 +565,15 @@ class ExportController:
         filter_retry = f"{filter_error}调整后点击「重试失败项」。" if filter_error else ""
         if filter_error and len(failed) > 1:
             filter_retry += "各串详情见日志。"
+        if failed:
+            self.log("失败清单：" + "、".join(failed))
+        pending_suffix = pending_hint = ""
+        if retry_plan and len(self._last_failed) > len(failed):
+            pending_suffix = f"，仍有 {len(self._last_failed)} 项待重试"
+            if retry_plan.excluded:
+                pending_hint = f"有 {retry_plan.excluded} 项超出截止串号。请调大或清空「截止串号」。"
+            pending_hint += "点「重试失败项」继续。点「开始导出」会新建一批。"
+            self.log(f"提示：{pending_hint}")
         if notes or images or omitted:
             # 文件已写出，取消或同时有失败项时也要保留缺页、缺图提示。
             issues = "缺页" if notes else "缺图"
@@ -543,7 +595,7 @@ class ExportController:
                 summary += f"，{skipped_text}"
             if failed:
                 summary += f"，失败 {len(failed)} 个"
-                self.log("失败清单：" + "、".join(failed))
+            summary += pending_suffix
             self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
             self.log(f"警告：{summary}，用时 {elapsed:.1f} 秒。")
             if notes:
@@ -567,8 +619,10 @@ class ExportController:
                 retry = f"如需完整合并文件，请{skip_hint}重新导出原来的全部串。"
             if filter_retry:
                 retry += f"\n{filter_retry}"
-            elif failed:
+            elif failed and not pending_hint:
                 retry += "\n「重试失败项」仅重新导出失败的串。"
+            if pending_hint:
+                retry += f"\n{pending_hint}重试不会补齐已写出的文件。"
             if getattr(self, "_closing", False):
                 return
             if suggest_login and not cancelled and succeeded == total == 1 and not failed:
@@ -590,54 +644,56 @@ class ExportController:
             breakdown = f"新导出 {succeeded - reused} 个串，{skipped_text}"
             if failed:
                 breakdown += f"，失败 {len(failed)} 个"
-        elif filter_error:
+        elif failed:
             breakdown = f"失败 {len(failed)} 个"
             if succeeded or cancelled:
                 breakdown = f"成功 {succeeded} / {total} 个串，{breakdown}"
         if cancelled:
             summary = (f"已处理 {succeeded + len(failed)} / {total} 个串，{breakdown}" if reused
                        else breakdown or f"完成 {succeeded} / {total} 个串")
+            summary += pending_suffix
             self.progress_var.set(f"已取消：{summary}，用时 {elapsed:.0f} 秒")
-            gui.App._present_activity(
-                self, "已取消", breakdown or "已导出的文件仍在导出目录。", "warn", succeeded, total
-            )
+            gui.App._present_activity(self, "已取消", summary, "warn", succeeded, total)
             self.log(f"已取消：{summary}，用时 {elapsed:.1f} 秒。")
             if succeeded > reused:
-                self.log("已保留导出的文件，剩余的串未处理。")
+                self.log("已保留导出的文件。")
             self.refresh_cache_info()
             location = "已经导出的文件保存在" if succeeded > reused else "导出目录"
-            retry = f"{filter_retry}\n\n" if filter_retry else ""
+            retry = filter_retry or ("点击「重试失败项」可重试失败的串。" if failed and not pending_hint else "")
+            hint = pending_hint or "可重新导出未完成的串。启用缓存后可复用已保存的页面。"
+            if retry:
+                hint = f"{retry}\n{hint}"
             messagebox.showinfo(
                 "已取消导出",
-                f"取消前{summary}。\n\n{retry}"
-                f"{location}：\n{output_dir}\n\n"
-                "可重新导出未完成的串。启用缓存后可复用已保存的页面。",
+                f"取消前{summary}。\n\n{hint}\n\n{location}：\n{output_dir}",
             )
             return
         all_skipped = not failed and 0 < reused == succeeded == total
-        failure_phase = "有失败项" if succeeded else "导出失败"
         phase = "全部跳过" if all_skipped else "完成"
-        if filter_error:
-            phase = failure_phase
-        summary = breakdown or f"成功 {succeeded} / {total} 个串"
-        self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
-        log_title = phase if all_skipped or filter_error else "全部处理完毕"
-        self.log(f"{log_title}：{summary}，用时 {elapsed:.1f} 秒。")
         if failed:
-            self.log("失败清单：" + "、".join(failed))
+            phase = "有失败项" if succeeded else "导出失败"
+        elif pending_hint:
+            phase = "还有待重试项"
+        summary = (breakdown or f"成功 {succeeded} / {total} 个串") + pending_suffix
+        self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
+        log_title = "全部处理完毕" if phase == "完成" else phase
+        self.log(f"{log_title}：{summary}，用时 {elapsed:.1f} 秒。")
         self.refresh_cache_info()
         if failed:
-            detail = breakdown or f"{summary}，失败 {len(failed)} 个"
-            activity = breakdown or f"{len(failed)} 个串失败。查看日志后可点「重试失败项」。"
-            retry = filter_retry or "请查看日志了解原因，再点击「重试失败项」。"
+            retry = filter_retry or ("请查看日志了解失败原因。" if pending_hint else "请查看日志了解原因，再点击「重试失败项」。")
+            if pending_hint:
+                retry += f"\n{pending_hint}"
             gui.App._present_activity(
-                self, failure_phase, f"{detail}。{filter_error}" if filter_error else activity,
+                self, phase, f"{summary}。{filter_error}" if filter_error else summary,
                 "warn" if succeeded else "danger", succeeded, total,
             )
             messagebox.showwarning(
-                "导出失败" if filter_error and not succeeded else "部分失败",
-                f"{detail}。\n\n{retry}\n\n导出目录：\n{output_dir}",
+                "部分失败" if succeeded else "导出失败",
+                f"{summary}。\n\n{retry}\n\n导出目录：\n{output_dir}",
             )
+        elif pending_hint:
+            gui.App._present_activity(self, phase, summary, "warn", succeeded, total)
+            messagebox.showinfo(phase, f"{summary}。\n\n{pending_hint}\n\n导出目录：\n{output_dir}")
         elif all_skipped:
             detail = f"{breakdown}。同名文件未更新。"
             gui.App._present_activity(self, phase, detail, "warn", succeeded, total)

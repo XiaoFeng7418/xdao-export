@@ -979,8 +979,8 @@ def test_finish_reports_the_directory_without_a_local_output_dir(
 
     app._finish(0, 1, ["https://www.nmbxd1.com/t/12345678"], 18.4, [])  # noqa: SLF001
 
-    assert dialogs, "部分失败时必须弹提示"
-    assert dialogs[0][0] == "部分失败"
+    assert dialogs, "导出失败时必须弹提示"
+    assert dialogs[0][0] == "导出失败"
     assert r"<盘符>\X岛备份" in dialogs[0][1]
     assert app._exporting is False  # noqa: SLF001
     assert app._last_failed == ["https://www.nmbxd1.com/t/12345678"]  # noqa: SLF001

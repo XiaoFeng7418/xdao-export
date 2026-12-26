@@ -1239,6 +1239,27 @@ def test_gui_export_warns_when_the_cutoff_blocks_every_thread(
     assert "调大或清空「截止串号」" in popped[0][2]
 
 
+def test_retry_failed_logs_only_items_admitted_by_the_cutoff(artifacts_dir, monkeypatch):
+    calls = _patch_gui_export(monkeypatch)
+    dialogs = _messagebox_calls(monkeypatch)
+    settings = AppSettings(_path=artifacts_dir / "config.json", userhash="TESTHASH")
+    app = _FakeAppWithRange(settings, artifacts_dir, until=7001)
+    app.start = lambda urls, **kwargs: gui.App.start(app, urls, **kwargs)
+    app._last_failed = ["7002", "7003"]
+
+    gui.App.retry_failed(app)
+    assert dialogs and not calls
+    assert not any("重试" in line for line in app.logs)
+    assert app._last_failed == ["7002", "7003"]
+
+    app._until = 7002
+    gui.App.retry_failed(app)
+    assert [url for url, _ in calls] == ["7002"]
+    retry_logs = [line for line in app.logs if "重试" in line]
+    assert len(retry_logs) == 1 and "1 个" in retry_logs[0]
+    assert gui._log_tone(retry_logs[0]) == "info"
+
+
 class _FakeWatchApp:
     """为单轮检查与持续监控提供主窗口状态。"""
 
@@ -2514,6 +2535,56 @@ def test_finish_after_cancel_says_what_was_kept(tmp_path, monkeypatch):
     assert app.progress_bar.calls == [("stop", None), ("set_value", 2, 5)]
     assert any("已保留导出的文件" in line for line in app.logs)
 
+
+@pytest.mark.parametrize("succeeded", [0, 1])
+def test_finish_cancelled_after_failure_keeps_failed_count_and_list(tmp_path, monkeypatch, succeeded):
+    app = _fake_app(tmp_path)
+    dialogs = _messagebox_calls(monkeypatch)
+    failed = ["https://bog.ac/t/7001234"]
+
+    gui.App._finish(app, succeeded, 3, failed, 7.0, cancelled=True)
+
+    (_, title, body), = dialogs
+    phase, detail, tone, done, total, _ = app._activity_state
+    assert title == "已取消导出" and (phase, tone, done, total) == ("已取消", "warn", succeeded, 3)
+    assert app._last_failed == failed
+    assert any("失败清单" in line and failed[0] in line for line in app.logs)
+    for text in (body, detail, app.progress_var.get(), "\n".join(app.logs)):
+        assert "失败 1 个" in text
+
+
+def test_finish_cancelled_without_files_does_not_suggest_any_were_saved(tmp_path, monkeypatch):
+    app = _fake_app(tmp_path)
+    dialogs = _messagebox_calls(monkeypatch)
+
+    gui.App._finish(app, 0, 3, [], 2.0, cancelled=True)
+
+    (_, title, body), = dialogs
+    assert title == "已取消导出" and app._activity_state[0] == "已取消"
+    for text in (body, app._activity_state[1], "\n".join(app.logs)):
+        assert "已导出的文件" not in text and "已经导出的文件" not in text and "已保留导出的文件" not in text
+
+
+def test_finish_all_failed_reports_the_same_outcome_everywhere(tmp_path, monkeypatch):
+    app = _fake_app(tmp_path)
+    dialogs = _messagebox_calls(monkeypatch)
+    failed = ["7001234", "https://bog.ac/t/7002345"]
+
+    gui.App._finish(app, 0, 2, failed, 9.0)
+
+    (kind, title, body), = dialogs
+    phase, detail, tone, done, total, _ = app._activity_state
+    assert kind == "showwarning" and title == phase == "导出失败"
+    assert (tone, done, total) == ("danger", 0, 2)
+    assert app._last_failed == failed
+    assert any("失败清单" in line and all(url in line for url in failed) for line in app.logs)
+    assert app.progress_var.get().startswith(phase)
+    assert any(line.startswith(phase) and gui._log_tone(line) == "danger" for line in app.logs)
+    assert not any(gui._log_tone(line) == "ok" for line in app.logs)
+    for text in (body, detail, app.progress_var.get(), "\n".join(app.logs)):
+        assert "失败 2 个" in text
+
+
 def test_finish_after_failures_lists_what_failed_and_where_the_rest_went(tmp_path, monkeypatch):
     """部分导出失败时显示警告，记录失败的串并保留重试清单。"""
     app = _fake_app(tmp_path)
@@ -2541,7 +2612,10 @@ def test_finish_after_failures_lists_what_failed_and_where_the_rest_went(tmp_pat
     ], "失败清单要留着，重试按钮靠它"
     assert any("失败清单" in line for line in app.logs)
     assert any("7001234" in line for line in app.logs), "点不到具体是哪个串就白记了"
-    assert app.progress_var.get() == "完成：成功 3 / 5 个串，用时 91 秒"
+    assert app._activity_state[0] == "有失败项" and app._activity_state[2:5] == ("warn", 3, 5)
+    for text in (app._activity_state[1], app.progress_var.get(), "\n".join(app.logs)):
+        assert "失败 2 个" in text
+    assert not any(gui._log_tone(line) == "ok" for line in app.logs)
 
 
 def test_finish_warns_about_threads_that_were_only_partly_fetched(tmp_path, monkeypatch):
@@ -3668,7 +3742,7 @@ def test_retry_failed_hands_the_list_back_to_start(monkeypatch) -> None:
     app.retry_failed()
 
     assert started == [(["50000001", "12345678"], {"retry": True})]
-    assert logs == ["重试 2 个失败项。"]
+    assert logs == []  # 由 start 校验通过后按实际入选数量记录。
     # 传入副本，避免 start() 修改原失败清单。
     assert started[0][0] is not app._last_failed
 
