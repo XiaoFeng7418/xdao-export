@@ -17,27 +17,29 @@
 
 Windows desktop workspace with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-The project is stable and maintained as needed. The [v0.25.11 Windows release](docs/releases/RELEASE_NOTES_v0.25.11.md) opens the WebView2 workspace by default and falls back to the classic interface if the system runtime is unavailable. The desktop UI is in Chinese.
+[Version 0.26.0](docs/releases/RELEASE_NOTES_v0.26.0.md) checks long threads for missing pages, lets you start in classic mode and opens the login dialog directly from the workspace. Windows opens the WebView2 workspace by default and falls back to the classic interface if the runtime is unavailable. You can also [set classic mode as the startup preference](docs/desktop.md#打开工作区). The desktop UI is in Chinese.
 
 ## Your first export in three steps
 
-1. **Download and unzip.** Get `xdao-export-v0.25.11-win64.zip` and `xdao-export-v0.25.11-win64.zip.sha256` from the official **v0.25.11** release. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
-2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. X island guests can read the first 100 pages. For longer threads, switch to classic mode from “设置” and sign in via “登录 / 设置饼干”.
-3. **Choose a format and destination.** Click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` to export.
+1. **Verify and unzip.** Use the archive and checksum file for the same version. For v0.26.0, download `xdao-export-v0.26.0-win64.zip` and `xdao-export-v0.26.0-win64.zip.sha256`. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
+2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. To sign in to X island, select “登录 X 岛” at the top of the workspace. The native dialog opens without losing your list or settings. In classic mode, select “登录 / 设置饼干”.
+3. **Choose a format and destination.** In WebView2, click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` in the thread list to export.
 
-The portable build is unsigned. Check its source before opening it. Login cookies are stored **unencrypted** on your device.
+**If a long thread ends early**, check the log and export report. The app detects repeated pages in older caches and fetches them again. If pages are still missing, it adds “（未完整）” to the new filename and preserves the existing document. The app and your everyday browser use separate logins. Check your login in the app, review the page limit, keep caching enabled and turn off “跳过已有” (skip existing files) before retrying. See the [recovery steps in Chinese](docs/USAGE.md#长串只导出了一部分).
+
+The portable build is unsigned. Check its source before opening it. Selecting “记住登录状态” saves the login cookie **unencrypted** on your device.
 
 <details>
 <summary>Verify the SHA256 checksum and review signing status</summary>
 
-Put the zip and checksum file in the same folder, then run in PowerShell:
+Put the archive and checksum file in the same folder. These PowerShell commands use the v0.26.0 filenames. Substitute the filenames for your version.
 
 ```powershell
-Get-FileHash .\xdao-export-v0.25.11-win64.zip -Algorithm SHA256
-Get-Content .\xdao-export-v0.25.11-win64.zip.sha256
+Get-FileHash .\xdao-export-v0.26.0-win64.zip -Algorithm SHA256
+Get-Content .\xdao-export-v0.26.0-win64.zip.sha256
 ```
 
-The SHA256 values should match. This verifies the downloaded bytes against the published checksum; it does not replace checking the download source or protect against both release assets being replaced together.
+The SHA256 values should match. This checks the archive against the checksum file. Verify the source separately, as a matching pair of files could both have been replaced.
 
 **Code signing**
 
@@ -48,7 +50,7 @@ Current releases are unsigned. Windows may show “Unknown publisher” or a Sma
 <details>
 <summary>Browser support and login profiles</summary>
 
-Browser login supports Chromium-based browsers such as Edge and Chrome; Firefox is not supported. Login uses a separate, app-managed browser profile and does not read your everyday browsing profile. It normally starts with a temporary profile, but may reuse an existing app window or fall back to a persistent profile that retains site login data. Complete any CAPTCHA yourself. If no compatible browser is available, use cookie paste or account/password login.
+Browser login and PDF export support Edge, Chrome, Chromium and Brave. Firefox is unsupported. Login uses a separate, app-managed browser profile and does not read your everyday browsing profile. It normally starts with a temporary profile, but may reuse an existing app window or fall back to a persistent profile that retains site login data. Complete any CAPTCHA yourself. If no compatible browser is available, use cookie paste or account/password login.
 
 </details>
 
@@ -74,7 +76,9 @@ python main.py
 ```
 
 - Select “预览” to fetch the first page of the first thread within the ID limit, without attachments. The list stays in input order. Filter by author or original poster, expand the reading pane or press `Ctrl+Enter` to export.
-- Switch to the classic interface from “设置” for login, proxy settings, diagnostics and updates. Both interfaces share preferences. Copy any unsaved input before switching.
+- Copy any unsaved input before switching to classic mode via “设置 → 切换到经典版” for proxy settings, diagnostics or updates. Both interfaces share saved preferences.
+- To start in classic mode, check “启动时优先打开经典版” at the bottom of the classic settings dialog and save. Clear it to restore the default. Setting `XDAO_UI=tk` or `XDAO_UI=webview` overrides this preference.
+- Preview classic mode in [light](docs/classic.png) or [dark](docs/classic-dark.png) mode.
 - **CLI and classic mode** use only the Python 3.10+ standard library. Classic mode requires tkinter. `python main.py` falls back to classic mode if desktop components are unavailable. Set `$env:XDAO_UI = 'tk'` in PowerShell to select it directly.
 
 <details>
@@ -98,7 +102,8 @@ For the portable build, replace `python main.py` with `xdao-export.exe`. The [us
 <details>
 <summary>Privacy, request limits and responsible use</summary>
 
-- Login cookies are stored **unencrypted** in a local configuration file. Plaintext account passwords are not saved. Do not share the configuration folder or include cookies, account details or private thread content in an issue.
+- In either interface, clear “记住登录状态” to keep the login for this workspace only. Closing it ends the temporary session and leaves any saved login unchanged. Both interfaces and the CLI can use a saved login. The separate browser profile may retain site login data.
+- Saved cookies are **unencrypted** in the local configuration file. The app does not save plaintext passwords. Do not share the configuration folder or include cookies, account details or private thread content in an issue.
 - No telemetry, advertising or crash reporting. Cookies are sent only to the site; network activity serves login, thread/image retrieval, GitHub update checks and upgrades explicitly started in the app. Export processing stays local. See the [privacy policy](docs/PRIVACY.md).
 - `--offline` selects local self-checks; it is not a global network-blocking option.
 - Defaults use a 0.08-second request interval, up to two retries, and the server's `Retry-After` response. Watches check every five minutes by default. Keep a reasonable request rate; do not bypass limits or scrape at scale.

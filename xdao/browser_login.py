@@ -1,20 +1,8 @@
-"""在自己熟悉的浏览器里登录，再由程序把 userhash 取回来。
+"""浏览器登录流程与兼容接口。
 
-独立设置该模块的原因是：程序需要 userhash 才能取串，而它只存在浏览器的 cookie 里。
-原本只能让用户按 F12、翻开发者工具、复制 cookie —— 对普通用户来说这一步最容易卡死。
-这里换个路子：程序用系统自带的 Edge/Chrome 打开一个**独立用户目录**的窗口，
-用户在窗口里正常登录，程序通过 Chrome DevTools Protocol（CDP）把 cookie 读走，
-顺便自动「应用一块饼干」把 userhash 落到这个会话里。
-
-Chrome 与 Edge 都是 Chromium，CDP 协议完全一致，所以同一套实现同时支持两者。
-
-协议层刻意只用标准库：CDP 需要的只是一次 HTTP 升级握手加几条文本帧，
-socket + base64 + hashlib + struct 就够；多一个第三方依赖，打包体积和
-「装不上」的风险都要跟着涨。帧协议与 CDP 会话本身在 :mod:`xdao.cdp` 里
-（PDF 渲染也走同一条通道），窗口与进程生命周期在 :mod:`xdao.browser`。
-本模块保留登录流程、接口接线和兼容导出。
-
-本模块只做逻辑，不含任何界面代码（界面层见 gui.py）。
+用户在独立资料目录的 Edge 或 Chrome 窗口中登录。CDP 通信由
+:mod:`xdao.cdp` 处理，与 PDF 渲染共用标准库实现。窗口和进程的生命周期
+由 :mod:`xdao.browser` 管理。
 """
 
 from __future__ import annotations
@@ -119,55 +107,30 @@ from .browser.windows import (
 )
 from .browser_flags import launch_flags as launch_flags
 
-#: 关掉 Edge 的「隐式登录」和同步（v0.17.7）。程序起的是全新的一次性资料目录，
-#: 可 Edge 会拿Windows 登录账号自动登录、同时把云端数据同步进来 —— 表现是窗口里
-#: 弹出「正在同步浏览数据」、自动填充里出现云端保存的密码，整罐里也多出 msn/bing
-#: 一堆饼干。2026-10-25 实测：不加这两个开关，新窗 9 秒内整罐 11 块里 10 块是微软
-#: 家族的；加上之后只剩站点自己的那块。
+#: 禁用 Edge 隐式登录，避免在独立资料目录中自动使用 Windows 账号。
 _DISABLE_FEATURES = "Translate,msImplicitSignin"
-# 收进程树时走哪条路（taskkill / kill）。写成模块级常量、测试改它，而不是去改
-# ``os.name``：``os`` 是全局共享的模块对象，改 ``os.name`` 会同时改掉 ``pathlib``
-# 的行为（它按 ``os.name`` 在模块级决定 ``Path`` 用哪个具体类）；Linux 上一边把
-# ``os.name`` 改成 "nt" 一边有小用例失败，pytest 格式化失败信息时构造 ``WindowsPath``
-# 就会直接 `NotImplementedError`，把真正的失败盖成 INTERNALERROR。
+# 测试替换此常量可避免修改全局 os.name，后者会影响 pathlib 和 pytest。
 _IS_WINDOWS = os.name == "nt"
 COOKIE_LIST_PATH = "/Member/User/Cookie/index.html"
 COOKIE_SITE = "https://www.nmbxd1.com"
 
-# 浏览器的调试端口文件是先创建、后写入的，读到半截要接着等，所以轮询间隔取小一点。
+# 调试端口文件可能尚未写完，需短间隔轮询。
 _POLL_INTERVAL = 0.2
-# 关浏览器时先 terminate 给足它写盘的时间，超时才 kill。
+# 先等待浏览器写盘退出，超时后才强制终止。
 _STOP_GRACE = 8.0
-# 删临时资料目录时最多等多久（浏览器刚退出时句柄还没松，删不掉就再试）。
-# 和 updater._remove_tree 一样：删掉就立刻返回，只有真删不掉才耗满。
+# 浏览器退出后可能仍有文件句柄未释放，删除临时资料目录时允许短暂重试。
 TEMP_PROFILE_WAIT = 3.0
-#: 启动进程先退出、窗口留下来时，最多等多久让它把端口接上（秒，v0.17.4）。
-#: 实际运行环境 2026-10-18：一次点击 16 秒里起了五扇窗 —— 每次都被判成「刚起来就退出」，
-#: 而窗口其实活着，只是被 Popen 记下的那个进程先行交棒退出了。
+#: 启动进程可能在窗口就绪前退出，预留等待调试端口的时间，避免重复开窗。
 RELAUNCH_GRACE = 8.0
-#: 删临时目录前要不要先把「命令行里带这个目录」的浏览器进程收掉（见
-#: :func:`_kill_processes_using_profile`）。用例会把它改成 False —— 那一手要真起
-#: 一个 powershell，不该在每个用例里跑一遍。
-#: 让 powershell 按 UTF-8 回话（v0.14.0）。中文 Windows 上 powershell 5.1 的 stdout 是
-#: ANSI/GBK 代码页，而这几处一律按 UTF-8 解码 —— 于是带中文的资料目录会变成 `D:\С����\…`
-#: 这种乱码（v0.13.51 实际运行环境详单里的「罐路径」段就是这样）。在脚本开头钉一句输出编码，
-#: 解码那侧不用动。
+#: 指定 PowerShell 输出编码，避免中文资料目录在重定向时出现乱码。
 _PS_UTF8 = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
 
 
 def _decode_ps_output(raw: bytes | str) -> str:
-    """解 powershell 的回话：先按 UTF-8，解出替换符再按系统代码页解一次。
+    """解码 PowerShell 输出，字符串直接返回。
 
-    脚本里已经钉了 ``[Console]::OutputEncoding``，但 Windows PowerShell 5.1 在
-    **stdout 被重定向**时并不总听这一句（运行环境反馈：带中文的资料目录回来仍是乱码，
-    也就是技术债里那条「``profile_of_process`` 中文乱码待实际环境验证」）。只钉脚本是
-    「指望对方听话」，这里再补一手「不管对方按什么编码回，都尽量解对」：
-
-    * UTF-8 能干净解出来 → 就是它；
-    * 出现 ``\\ufffd``（替换符）说明其实不是 UTF-8，按 ``gbk``（中文 Windows 的
-      系统代码页）再解一次；``mbcs`` 在非 Windows 上不存在，解不到就退回 UTF-8 的结果。
-
-    ``str`` 直接原样返回：用例里的替身回话是字符串，不必为了这一手把替身也改成 bytes。
+    Windows PowerShell 5.1 重定向输出时可能忽略指定的 UTF-8 编码。
+    发现替换字符后，按顺序尝试 GBK 和系统代码页。
     """
     if isinstance(raw, str):
         return raw
@@ -177,45 +140,34 @@ def _decode_ps_output(raw: bytes | str) -> str:
     for encoding in ("gbk", "mbcs"):
         try:
             return raw.decode(encoding, errors="replace")
-        except LookupError:  # pragma: no cover —— 只有非 Windows 上会走到
+        except LookupError:  # pragma: no cover  非 Windows 环境可能缺少 mbcs
             continue
     return text
 
+
+#: 清理临时目录前尝试结束仍占用该目录的浏览器进程。测试时可禁用此步骤。
 _KILL_PROFILE_PROCESSES = _IS_WINDOWS
-#: 普查要不要再问操作系统一遍「谁此刻用着项目家的资料目录」（见 :func:`program_profile_dirs`）。
-#: 端口普查只认「名字猜得到」的目录（:func:`live_browser_dirs`）：备用目录的名字带着
-#: **当时那个进程**的 PID 和时间戳，新进程猜不出 —— 实际复现时的「饼干窗硬刷新不弹回、
-#: 对账却 页=1」就是这么来的。当时还有另一半原因：``_launch`` 会同时把目标目录里那份
-#: ``DevToolsActivePort`` 删掉（怕读到上次崩溃留下的过期端口），而那一眼可能正删在
-#: **一扇还开着的窗**头上；v0.13.38 起不改别人的文件了，那份端口文件一律留着。
-#: 用例会把它换成 False（或直接换掉函数本身）：这一手要真起一个 powershell。
+#: 补查进程以识别名称带进程号和时间戳的临时目录。保留现有窗口的端口文件。
 _PROCESS_CENSUS = _IS_WINDOWS
-# 多扇窗里挑一扇复用时（见 :meth:`LoginBrowser._order_by_login`），问一扇窗「罐里有没有
-# userhash」的预算：够连上、够读一次饼干，又不至于让「哪扇登录过」这个问题拖慢开窗。
-# 只连本地调试端口、只读饼干，不动用户正看着的那一页。
+# 限制每个候选窗口的只读检查时间，避免多窗口场景下启动过慢。
 WINDOW_PROBE_TIMEOUT = 3.0
-# 「现场」那一行（见 :func:`browser_jar_witness`）的预算：它每隔十几秒就要问一遍浏览器端点，
-# 而它**只是证据** —— 不能反过来把 1.5 秒一轮的登录读循环拖慢。问不出来就少写一段。
+# 限制周期性诊断耗时，避免阻塞登录轮询。
 JAR_WITNESS_TIMEOUT = 1.5
-# 判断「裸粘贴」的字符集：整段的粘贴不会只由这些字符组成，因此能挡掉 HTML/JSON 残渣。
+# 限制单个粘贴值的字符集，排除 HTML 和 JSON 片段。
 _BARE_VALUE_RE = re.compile(r"^[A-Za-z0-9._~+/=-]+$")
-# 「浏览器刚起来就退出了」这句错误文案里的固定部分：启动失败与读调试接口失败的
-# 两处提示都带着它，``_dead_on_startup`` 靠它认出这一类失败（换目录、换浏览器重试）。
+# 启动和连接失败提示共用此文本。重试逻辑依赖该文本识别启动后立即退出的进程。
 _DEAD_ON_STARTUP_MARKER = "刚起来就退出了"
 
 
 def _site_host() -> str:
-    """站点的域名，用来判断「当前页面是否已经在站内」。"""
+    """返回用于判断站内页面的主机名。"""
     return urllib.parse.urlsplit(COOKIE_SITE).hostname or ""
 
 
 def ensure_login_page(session: "CDPSession") -> bool:
-    """确保这个会话停在登录页，返回「是否真的导航过」。
+    """仅在标签页位于站外或尚为空白时导航到登录页，返回是否执行了导航。
 
-    只在页面确实不在站内时才导航：用户可能已经登录、正在自己的页面上点，
-    没必要每隔几秒就把标签页拽回登录页。
-    需要它的场景是：项目连上的那个标签还停在 ``about:blank``（浏览器刚起来、
-    起始地址还没落地），这时候不导航的话，页面里的 ``fetch`` 根本读不到饼干。
+    保留用户正在操作的站内页面。空白页缺少同源上下文，不能用于站内请求。
     """
     try:
         current = session.current_url()
@@ -233,17 +185,12 @@ def browser_open(
     proxy: str = "",
     timeout: float = 20.0,
 ) -> LoginBrowser:
-    """启动浏览器并等它就绪，返回一个可以用 ``with`` 收尾的句柄。"""
+    """启动浏览器并等待就绪，返回支持上下文管理的句柄。"""
     return LoginBrowser(info, profile, proxy, timeout).start()
 
 
-# ---------------------------------------------------------------- 协议层
-#
-# 帧协议与 CDP 会话都在 ``xdao/cdp.py`` 里：浏览器登录与 PDF 渲染共用同一条通道，
-# 这一层不再留在本模块。下面这组名字是**兼容出口**：本模块的既有调用方
-# （界面层、测试、实际运行环境脚本）一直按这些名字引用，保留别名就不用全体改一遍。
-# 这些名字在本模块里确实「定义了不用」——它们就是出口本身。pyflakes 会一直
-# 报 ``imported but unused``，是知道的：别照着提示删，删了界面层与测试当场断。
+# 协议层兼容导出
+# 界面、测试和外部脚本依赖以下名称，即使模块内没有直接引用也应保留。
 from .cdp import (  # noqa: E402, F401
     _SITE_WAIT,
     OPCODE_BINARY,
@@ -265,30 +212,20 @@ from .cdp import (  # noqa: E402, F401
     read_frame,
 )
 
-# ``BrowserLoginError`` 是历史名字（报错文案没变，类也确实是同一个），
-# 放在这里是因为它要等 cdp 的名字导入进来才能绑定。
+# 保留原有异常名称和类型，兼容旧调用方。
 BrowserLoginError = CdpError
 
 
-# 站点地址前缀交给会话：``connect()`` 靠它挑对页面标签，
-# 这样 cdp.py 自己不必知道业务站点是哪个。
+# 由调用方指定站点前缀，使通用 CDP 模块无需依赖站点配置。
 SITE_URLS = (COOKIE_SITE, LOGIN_URL)
 
 
 def _new_session(
     ws_url: str, timeout: float = 15.0, failure_hint: Callable[[], str] | None = None
 ) -> CDPSession:
-    """建一条会话：带上「本站点」前缀，并让会话用本模块的 ``_http_json`` 读标签列表。
+    """用站点前缀创建会话，调用时解析 CDPSession 和 _http_json，便于替换测试依赖。
 
-    两个名字都在**调用时**从本模块的名字表里取：
-    * ``CDPSession`` —— 调用方（界面测试）会替换本模块的 ``CDPSession`` 来塞替身，
-      必须取替换后的那个，不能是导入时就绑死的类对象；
-    * ``_http_json`` —— 老代码里读 ``/json/list`` 就发生在本模块，把「怎么读」
-      显式交给会话，替换这个名字才仍然换得掉会话的行为。
-
-    ``failure_hint`` 一路交给会话：读调试接口会在预算内重试，重试期间用它问
-    「浏览器进程还在吗」——不在了就当场报死因，别让用户干等（见
-    :meth:`LoginBrowser.devtools_failure_hint`）。
+    调试接口重试期间通过 failure_hint 检查进程状态，进程退出时可提前报告原因。
     """
     names = globals()
     return names["CDPSession"](
@@ -301,7 +238,7 @@ def _new_session(
 
 
 def _pick_page(pages: list[dict]) -> dict:
-    """挑一个页面标签：优先本站点，其次任意非内部页，最后兜底第一个。"""
+    """优先选择站内标签页，其次选择非浏览器内部页面，最后使用首个标签页。"""
     from .cdp import pick_page, pick_site_page
 
     site = pick_site_page(pages, list(SITE_URLS))
@@ -309,40 +246,29 @@ def _pick_page(pages: list[dict]) -> dict:
 
 
 def _pick_site_page(pages: list[dict]) -> dict | None:
-    """挑出属于本站点的标签；没有就返回 None。"""
+    """返回站内标签页，找不到时返回 None。"""
     from .cdp import pick_site_page
 
     return pick_site_page(pages, list(SITE_URLS))
 
 
-# ---------------------------------------------------------------- 饼干
+# 登录信息解析
 
 
-#: 「这明显是一句话，不是一个值」：中日韩文字与全角标点。
-#:
-#: 站点把人话（「没权限访问」之类）塞进正文时，粗筛得能挡住；除此之外一律放行。
+#: 排除站点返回的错误提示等自然语言文本，包括中日韩文字和全角标点。
 _LOOKS_LIKE_PROSE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
 
 
 def looks_like_userhash(value: str) -> bool:
-    """像不像一个 userhash：非空、至少 6 位、无空白、无 ``;``、不成句中文。
+    """粗略检查输入格式，实际有效性需由服务端验证。
 
-    X 岛的 userhash 是 8 位左右的不透明串。这里是给「用户粘贴了一堆东西」和
-    「站点正文里抠出来的值」兜底用的粗筛，不要求它懂 X 岛的内部规则 ——
-    真假由 :func:`xdao.gui.verify_userhash_live` 去问服务端。
-
-    2026-10-02（v0.13.25）放宽：以前要求**全是可打印 ASCII**。实际运行中站点从导出页
-    回给项目的值只要含一个非 ASCII 字符（正文里的字节被解码成替换字符，或高位字节），
-    这里就判「不像」；而调用方当时是**一声不响**地丢掉，界面上只剩「还没有 userhash」。
-    复现结果正是这样：用户自己在站点里看饼干列表一切正常，程序却一个字都不说。
-    现在只挡一眼就不是值的东西（空白、``;``、尖括号、成句的中文）。
+    输入可能包含非 ASCII 字符。只排除长度不足、空白、分隔符和明显的页面文本。
     """
     if not value or len(value) < 6:
         return False
     if ";" in value or "<" in value or ">" in value:
         return False
-    # 空白要显式挡：``str.isprintable()`` 认为空格是可打印的，只靠它会把
-    # 「ABC 12345」这种两句拼在一起的东西当成一个值。
+    # 空格也属于可打印字符，需单独排除。
     if any(character.isspace() for character in value):
         return False
     if _LOOKS_LIKE_PROSE.search(value):
@@ -351,12 +277,7 @@ def looks_like_userhash(value: str) -> bool:
 
 
 def _bare_candidate(token: str) -> str | None:
-    """把一小段文本当成「只是一个值」去认：去掉成对引号后再粗筛。
-
-    带 ``=`` 的片段一律不认：那说明这是 ``名字=值`` 的残留（比如用户只复制了
-    ``userhash=`` 这半行），而值本身就带等号的情况由上面那条 ``userhash=``
-    正则负责——那条路径才是「用户明确贴了前缀」的证据。
-    """
+    """去除成对引号后检查单个值。含等号的片段交给明确带前缀的分支处理。"""
     candidate = token.strip().strip("\"'").strip()
     if "=" in candidate:
         return None
@@ -366,15 +287,10 @@ def _bare_candidate(token: str) -> str | None:
 
 
 def parse_userhash_input(text: str) -> str | None:
-    """从用户粘贴的内容里抠出 userhash，抠不到返回 None。
-
-    用户会贴进来的东西五花八门：整段 Cookie 串、``userhash=…`` 一行、
-    导出接口返回的 JSON、以及只把值本身复制过来（有时带引号或换行）。
-    按「越像整段粘贴的越先试」的顺序依次尝试。
-    """
+    """解析用户粘贴的内容，先识别结构化文本，再检查单个候选值。失败时返回 None。"""
     if not text or not text.strip():
         return None
-    # 值两侧可能带引号（"userhash=\"…\""），引号本身不能算进值里。
+    # 排除值两侧的引号。
     match = re.search(r"userhash\s*=\s*[\"']?([^;\"'\s]+)", text, re.IGNORECASE)
     if match:
         return match.group(1)
@@ -393,8 +309,7 @@ def parse_userhash_input(text: str) -> str | None:
     bare = _bare_candidate(text)
     if bare:
         return bare
-    # 从开发者工具的 cookie 表格里复制时会带上 "userhash" 这一行标题：
-    # 这时整段里只有唯一一个像值的片段。
+    # 从表格复制的文本可能带有列名，仅接受唯一候选项。
     values = [
         token
         for piece in re.split(r"[\s,;]+", text.strip())
@@ -406,15 +321,8 @@ def parse_userhash_input(text: str) -> str | None:
     return None
 
 
-# 「应用一块饼干」这一段全部走**导航**，不在页面里复刻接口。
-#
-# 无法直接通过 fetch 复现此流程（v0.13.15 的做法，实际运行环境失败）：站点自己的「应用」是
-# 跳转式的 —— 点下去先落到站点自己的「跳转提示」页（1496 字节、<title>跳转提示</title>、
-# <a id="href" href="…">），再由那一页跳到真正的落地页，userhash 是在落地那一跳里
-# 由主站种下的。页面里 fetch 拿回来的只是那张提示页的 HTML：它既不执行提示页里的
-# meta refresh、也不会发出第二跳，饼干罐里始终没有 userhash —— 用户明明登录好了，
-# 界面却一路等到超时（复现时的截图）。
-# 导航走的是浏览器自己的路：跳转页自己会跳，饼干也就种上了。
+# 此分支使用页面导航。站点的倒计时页依赖浏览器执行后续跳转，
+# 仅获取 HTML 无法触发页面脚本或 meta refresh。
 _FIND_APPLY_JS = r"""
 (() => {
   const COOKIE_BASE = __COOKIE_BASE__;
@@ -429,7 +337,7 @@ _FIND_APPLY_JS = r"""
     rows: 0,
     links: 0,
   };
-  // 站点自己的 success() 页：<a id="href" href="...">；也有写成 meta refresh 的。
+  // 登录成功页可能通过链接或 meta refresh 跳转。
   const anchor = document.querySelector('a#href') || document.getElementById('href');
   let jump = anchor ? (anchor.getAttribute('href') || '') : '';
   if (!jump) {
@@ -442,15 +350,10 @@ _FIND_APPLY_JS = r"""
     try { return new URL(raw, location.href).href; } catch (err) { return raw; }
   };
   if (jump) state.jump = absolute(jump);
-  // 站点自己的倒计时页（真机上是「饼干切换成功!」+「页面自动跳转 等待时间：1」）：
-  // userhash 是在**它跳完之后**那一跳的响应里由主站种下的。这一页上既没有 a#href
-  // 也没有 meta refresh，认不出来就等于「没什么可等的」——调用方会直接去读饼干罐、
-  // 再去导出页，把还在倒数的标签页拽走，那一跳就永远不发生了（复现截图：
-  // 标签页停在倒计时页，程序却报「还没登录」）。
+  // 倒计时结束后主站才会更新登录信息。等待期间不要离开当前页面。
   const bodyText = (document.body ? document.body.innerText : '') || '';
   state.countdown = /等待时间|自动\s*跳转|跳转提示/.test(bodyText);
-  // 列表行的「应用」链接：同一个 id 会有 switchTo 与 export 两个链接，
-  // 只记 switchTo（应用）那个；最新申领的饼干排在列表最后，所以取最后一个 id。
+  // 按页面顺序对 ID 去重，只保存「应用」链接。
   const actions = {};
   for (const link of document.querySelectorAll('a[href]')) {
     const raw = link.getAttribute('href') || '';
@@ -463,7 +366,7 @@ _FIND_APPLY_JS = r"""
     if (/switchTo/i.test(raw) && !actions[id]) actions[id] = absolute(raw);
   }
   if (state.ids.length === 0) {
-    // 兼容只有表格、没有链接的写法：每行第二个单元格是 id。
+    // 没有链接时，从表格第二列读取 ID。
     for (const row of document.querySelectorAll('tr')) {
       const cells = row.querySelectorAll('td');
       if (cells.length < 2) continue;
@@ -485,47 +388,35 @@ _FIND_APPLY_JS = r"""
 })()
 """
 
-# 跟着站点自己的「跳转提示」页最多跳几次：列表 → switchTo → 落地页，两次就够，
-# 上限只是防站点把跳转写成一圈。
+# 限制跳转次数，防止站点循环重定向。
 MAX_COOKIE_JUMPS = 3
-# 站点自己的「跳转提示 / 倒计时」页要等多久（v0.13.21）。实际运行环境那一页上写着
-# 「等待时间：1」，可那是站点自己的 JS 在倒数，慢一点的机器、慢一点的网都会拖几秒；
-# 等不到就等不到，别把用户的一页停在那儿不管。
+# 站点倒计时受脚本执行和网络延迟影响，等待时间需留有余量。
 JUMP_WAIT_SECONDS = 8.0
-# 应用之后等饼干罐里出现 userhash 等多久、隔多久看一眼（v0.13.21）：
-# 种 userhash 的是站点自己那一跳的响应，读早半拍罐里就是空的。
+# 落地响应可能晚于页面状态更新，短暂轮询以等待浏览器写入。
 COOKIE_WAIT_SECONDS = 4.0
 COOKIE_WAIT_POLL = 0.5
-# 一次导航最多等多久。等的是 ``document.readyState == 'complete'``：跳转提示页
-# 要在文档加载完之后才跳，早一瞬去读，读到的还是那张提示页。
+# 等待文档加载完成，避免将中间提示页误判为最终页面。
 NAVIGATE_TIMEOUT = 10.0
-# 导航期间轮询页面状态的间隔。
+# 导航期间的轮询间隔。
 NAVIGATE_POLL = 0.25
 
 
 def _cookie_action_base() -> str:
-    """``switchTo`` / ``export`` 两个接口所在的目录，从常量推出来免得写两遍。"""
+    """从站点常量推导操作接口的公共目录。"""
     prefix = COOKIE_LIST_PATH.rsplit("/", 1)[0]
     return f"{COOKIE_SITE}{prefix}/"
 
 
 def build_find_apply_script() -> str:
-    """返回「看看当前页有什么」的脚本（只读 DOM，不发请求）。
-
-    返回值里有：当前地址、是否登录页、跳转提示页的目标、列表里「应用」链接
-    指向哪、认出来的 id 有哪些、表格行数与链接数（后两个是给诊断用的）。
-    """
+    """生成只读 DOM 检查脚本，返回登录状态、跳转目标、列表信息和诊断计数。"""
     return _FIND_APPLY_JS.replace("__COOKIE_BASE__", json.dumps(_cookie_action_base()))
 
 
 @dataclass(frozen=True)
 class LeafCookie:
-    """领饼干的结果：成功给值，失败给一句能直接写进窗口的话。
+    """登录结果及供界面展示的失败原因。
 
-    保留 ``detail`` 信息的原因是：这条路以前是**静默**的（异常一律吞掉、返回 None），
-    实际运行中表现为「登录好了，程序一直等到超时」，用户截的图里没有任何线索。
-    ``navigated`` 表示这一次去动过用户的页面（导航过，或者读页面状态时就出错了）：
-    界面层拿它决定下一次重试要不要缓一缓 —— 连着几秒把标签页弹来弹去，比多等一会儿糟。
+    navigated 表示发生过导航或页面状态读取失败，供界面决定是否延后重试。
     """
 
     value: str | None = None
@@ -534,16 +425,11 @@ class LeafCookie:
 
 
 def cookie_urls_for(session: "CDPSession") -> list[str]:
-    """读饼干时该问哪些地址。
-
-    ``Network.getCookies`` 只回「会发给这些地址」的饼干，所以不能只问一个：
-    站点可能在 ``www`` 之外的域上种 userhash，也可能带路径限定；当前页面地址也
-    一起问上，免得漏掉只对那一页可见的那块。
-    """
+    """返回站点及当前页地址，兼顾域名和路径限制。"""
     urls = [f"{COOKIE_SITE}/", f"{COOKIE_SITE}{COOKIE_LIST_PATH}", "https://nmbxd1.com/"]
     try:
         current = (session.current_url() or "").strip()
-    except Exception:  # noqa: BLE001 —— 读不到地址不该让整件事失败
+    except Exception:  # noqa: BLE001  缺少当前地址时继续使用站点地址
         current = ""
     if current.startswith("http") and current not in urls:
         urls.append(current)
@@ -551,7 +437,7 @@ def cookie_urls_for(session: "CDPSession") -> list[str]:
 
 
 def userhash_from_cookies(cookies: Iterable[dict]) -> str | None:
-    """从饼干列表里挑 userhash：认值的形状，域只要沾 ``nmbxd1`` 就算。"""
+    """根据站点域名和格式筛选候选值。"""
     for cookie in cookies or []:
         if not isinstance(cookie, dict) or cookie.get("name") != "userhash":
             continue
@@ -567,38 +453,25 @@ def userhash_from_cookies(cookies: Iterable[dict]) -> str | None:
 def read_userhash_cookie(
     session: "CDPSession", urls: list[str] | None = None
 ) -> str | None:
-    """读一次饼干罐（不问服务端）。读不到或读失败都只是 ``None``。"""
+    """只查询本地状态，缺失或读取失败时返回 None。"""
     try:
         cookies = read_site_cookies(session, urls)
-    except Exception:  # noqa: BLE001 —— 这里只回答「罐里有没有」
+    except Exception:  # noqa: BLE001  读取失败按未找到处理
         return None
     return userhash_from_cookies(cookies)
 
 
 def _probe_http_json(url: str, timeout: float = 5.0) -> object:
-    """读一次调试接口，**不重试** —— 多扇窗挑一扇时的「问一句就走」。
-
-    此处不直接使用会话默认的 ``_http_json``：它带着 ``cdp._DEVTOOLS_READ_BUDGET``
-    （8 秒）的预算，那是留给「端口文件刚写出来、调试服务还没开始收连接」的时差的。
-    挑窗时那扇窗的端口刚被 :func:`_profile_in_use` 验过是活的（用的是同一个不重试的
-    读法），真读不通就不必替它等满预算 —— 否则「哪扇窗登录过」这一个问题能把开窗
-    拖慢十几秒。
-    """
+    """检查已有窗口时只尝试一次，避免对每个窗口重复等待启动超时。"""
     from .cdp import _http_json_once
 
     return _http_json_once(url, timeout)
 
 
 def window_userhash(ws_url: str, timeout: float = WINDOW_PROBE_TIMEOUT) -> str:
-    """问一扇**已经开着的**窗口：「你罐里有没有 userhash」（v0.13.38）。
+    """只读检查已有窗口的登录状态，供窗口复用时排序。
 
-    实际运行中：世界上有过两扇程序窗，用户在 A 窗里登录着（罐里有 userhash），
-    程序却接上了 B 窗（空罐）—— 于是「F12 里有饼干、程序说没有」，怎么点「应用」
-    都对不上。两扇窗谁先开的、谁最新，跟「谁登录过」没有半点关系，能回答这个问题
-    的只有罐本身。这里只跟那扇窗的调试端口说两句话：连上去、读一次饼干、断开；
-    不导航、不点按钮、不看页面，用户正停着的那一页连闪都不会闪。
-
-    读不到（连不上、罐是空的、超了预算）一律回空串，调用方按「这扇没有登录痕迹」处理。
+    窗口的启动顺序无法说明登录状态。检查期间不导航或操作页面，失败时返回空串。
     """
     names = globals()
     try:
@@ -608,34 +481,29 @@ def window_userhash(ws_url: str, timeout: float = WINDOW_PROBE_TIMEOUT) -> str:
             site_urls=list(SITE_URLS),
             http_json=_probe_http_json,
         )
-    except Exception:  # noqa: BLE001 —— 连会话都建不起来，就当这扇问不出来
+    except Exception:  # noqa: BLE001  会话初始化失败
         return ""
     try:
         session.connect()
-    except Exception:  # noqa: BLE001 —— 连不上、或者它一个页面标签都没有
+    except Exception:  # noqa: BLE001  连接失败或无可用标签页
         return ""
     try:
         return read_userhash_cookie(session) or ""
-    except Exception:  # noqa: BLE001 —— 读的过程中那扇窗退了
+    except Exception:  # noqa: BLE001  读取期间窗口可能已关闭
         return ""
     finally:
         try:
             session.close()
-        except Exception:  # noqa: BLE001 —— 关连接失败不值得往上抛
+        except Exception:  # noqa: BLE001  忽略断开连接时的异常
             pass
 
 
 def _open_window_session(
     ws_url: str, timeout: float, *, browser_level: bool = False
 ) -> "CDPSession | None":
-    """连上一扇**已经开着的**窗口；连不上回 ``None``（调用方按「问不出来」处理）。
+    """连接已有窗口，失败时返回 None。
 
-    抽出来是因为 v0.13.45 起这同一手要连两次（问有没有登录痕迹、读整罐），
-    超时、替身与关连接的写法必须完全一致。
-
-    ``browser_level=True``（v0.13.47）表示「**就要挂在浏览器端点本身上**」：会话默认
-    会把 ``/devtools/browser/…`` 换成某个页面标签，而 ``Target.getBrowserContexts``
-    与「按上下文读饼干」只认浏览器端点。这条开关只有问「同一只浏览器里的别的罐」时用。
+    浏览器级操作需要保留原有端点，不能自动切换到页面标签。
     """
     names = globals()
     try:
@@ -646,17 +514,17 @@ def _open_window_session(
             http_json=_probe_http_json,
             browser_level=browser_level,
         )
-    except Exception:  # noqa: BLE001 —— 连会话都建不起来，就当这扇问不出来
+    except Exception:  # noqa: BLE001  会话初始化失败
         return None
     try:
         session.connect()
-    except Exception:  # noqa: BLE001 —— 连不上、或者它一个页面标签都没有
+    except Exception:  # noqa: BLE001  连接失败或无可用标签页
         return None
     return session
 
 
 def _close_window_session(session: "CDPSession") -> None:
-    """关掉问完的那扇连接；关连接失败不值得往上抛。"""
+    """关闭临时连接，忽略关闭时的异常。"""
     try:
         session.close()
     except Exception:  # noqa: BLE001
@@ -664,18 +532,13 @@ def _close_window_session(session: "CDPSession") -> None:
 
 
 def window_jar(ws_url: str, timeout: float = WINDOW_PROBE_TIMEOUT) -> list[dict]:
-    """读一扇**已经开着的**窗口的整罐，只留域沾 ``nmbxd`` 的（v0.13.45）。
-
-    跟 :func:`window_userhash` 是同一手：连上去、读一次、断开；不导航、不点按钮，
-    用户正停着的那一页连闪都不会闪。读不到（连不上、超预算、那扇刚好退了）一律
-    回空表 —— 调用方按「这一扇里没有」处理。
-    """
+    """只读查询已有窗口的站点条目，保留当前页面。连接或读取失败时返回空列表。"""
     session = _open_window_session(ws_url, timeout)
     if session is None:
         return []
     try:
         raw = session.read_all_cookies()
-    except Exception:  # noqa: BLE001 —— 读的过程中那扇窗退了
+    except Exception:  # noqa: BLE001  读取期间窗口可能已关闭
         return []
     finally:
         _close_window_session(session)
@@ -693,20 +556,14 @@ def live_window_jars(
     skip_port: int | None = None,
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> list[tuple[str, int, list[dict]]]:
-    """把**每一扇活着的程序窗**都问一遍：目录名、端口、那一罐里有哪些饼干（v0.13.45）。
+    """汇总各程序窗口的站点状态，以便区分不同窗口的结果。
 
-    原因（复现时的定案）：同一时刻世界上可能不止一扇程序窗 —— 程序此刻接的
-    那一扇罐里只有匿名会话号，用户登录的那一扇罐里有 userhash，两扇窗的 F12 长得
-    一模一样。此前对账行只报「程序接的那一扇」看见了什么，于是「F12 里有三条、
-    程序只报两条」从日志里永远分辨不出：是同一只罐读漏了，还是本来就两只罐。
-    这里挨个端口问一次，名单并排进对账行的 ``逐窗=`` 段 —— 两只罐的现场一张截图定案。
-
-    ``skip_port`` 那扇跳过（调用方自己刚读过，别问第二遍）。普查本身出问题就回空表。
+    skip_port 指定已检查的窗口，避免重复查询。枚举失败时返回空列表。
     """
     found: list[tuple[str, int, list[dict]]] = []
     try:
         candidates = live_browser_dirs(profile)
-    except Exception:  # noqa: BLE001 —— 普查出问题不该带崩对账
+    except Exception:  # noqa: BLE001  窗口枚举失败不影响其他诊断
         return found
     for candidate in candidates:
         try:
@@ -715,7 +572,7 @@ def live_window_jars(
                     encoding="utf-8", errors="replace"
                 )
             )
-        except (OSError, CdpError):  # pragma: no cover —— 探测和读之间它退了
+        except (OSError, CdpError):  # pragma: no cover  窗口可能在检查后关闭
             continue
         if not port or (skip_port is not None and int(port) == int(skip_port)):
             continue
@@ -730,12 +587,9 @@ def userhash_across_windows(
     skip_port: int | None = None,
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> tuple[str, list[str]]:
-    """挨个问每一扇活着的程序窗「你罐里有没有 userhash」（v0.13.45）。
+    """返回首个候选值和各窗口的名称摘要。缺少候选值时返回空串。
 
-    返回 ``(认出来的第一块 userhash 或空串, 每扇窗一句话的名单)``；名单的形如
-    ``端口64231 browser-profile：PHPSESSID``，认出来那一扇会带上「← userhash 在这一扇」。
-    第一块认出来的饼干值交给界面层照常走 ``verify_userhash_live`` 验一遍 ——
-    饼干在别人的罐里不等于它还有效。
+    候选值仍需服务端验证，摘要不得包含其内容。
     """
     value = ""
     notes: list[str] = []
@@ -752,20 +606,12 @@ def userhash_across_windows(
 
 
 def _looks_like_browser_endpoint(url: str) -> bool:
-    """给的地址是否**浏览器端点**本身（``…/devtools/browser/<id>``）。"""
+    """判断调试地址是否指向浏览器级端点。"""
     return "/devtools/browser" in str(url or "")
 
 
 def _browser_endpoint(ws_url: str, timeout: float) -> str:
-    """把「随便哪个调试地址」换成**浏览器端点**（v0.13.47）。
-
-    该步骤的设计依据是：界面层手里那个 ``browser_ws_url`` 实际运行中常常是**页面**地址
-    （``DevToolsActivePort`` 第二行给的就是页面的调试路径，见
-    :meth:`LoginBrowser.start`），而 ``Target.*`` 与「按浏览器上下文读饼干」只认
-    浏览器端点。这里拿地址里的主机端口去问一句 ``/json/version``，把它的
-    ``webSocketDebuggerUrl`` 拿回来；本来就已经是浏览器端点就直接用；问不到回空串
-    （调用方按「这一问问不出来」处理）。
-    """
+    """将页面调试地址转换为浏览器级端点。已有浏览器端点直接返回，失败时返回空串。"""
     text = str(ws_url or "").strip()
     if not text:
         return ""
@@ -778,7 +624,7 @@ def _browser_endpoint(ws_url: str, timeout: float) -> str:
         return ""
     try:
         info = _probe_http_json(f"http://{host}:{port}/json/version", timeout)
-    except Exception:  # noqa: BLE001 —— 端口不答话就是「问不出来」
+    except Exception:  # noqa: BLE001  调试端口无响应
         return ""
     if isinstance(info, dict):
         got = str(info.get("webSocketDebuggerUrl") or "").strip()
@@ -792,21 +638,10 @@ def browser_level_jars(
     *,
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> list[tuple[str, list[dict]]]:
-    """从**浏览器级**端点把每一份罐都读一遍（v0.13.47）。
+    """按浏览器上下文返回带标签的结果列表。
 
-    还需要验证：``v0.13.45`` 的 ``逐窗=`` 问的是**别的浏览器进程**（别的
-    端口），可复现时的形状是「**同一扇**挂着程序横条的窗、同一个端口，
-    F12 里明明白白有 userhash，程序四条读法一条都没看见」。同一只浏览器内部还能
-    分出好几份罐 —— cookie 是按 ``BrowserContext`` 分开存的（无痕窗、Edge 的
-    「工作区」那种各一份，互相看不见）。页面级连接只能看见自己那一份，浏览器级
-    才问得到别人的：这里先读默认那份，再按 :meth:`CDPSession.browser_context_ids`
-    把每一份额外的罐都读一遍。
-
-    返回 ``[(标签, 饼干表)]``，标签形如 ``默认`` / ``上下文3f2a1b``；连不上浏览器级
-    端点就回空表（调用方按「问不出来」处理）。读某一份失败只跳过那一份。
-
-    给的地址不必是浏览器端点：界面层手里那个 ``browser_ws_url`` 实际运行中常常是**页面**
-    地址，这里先用 :func:`_browser_endpoint` 换成浏览器端点（本来就是的就直接用）。
+    同一浏览器的不同上下文各自隔离。连接失败时返回空列表，单个上下文
+    读取失败仅跳过该项。
     """
     if not browser_ws_url:
         return []
@@ -820,16 +655,16 @@ def browser_level_jars(
     try:
         try:
             jars.append(("默认", session.read_storage_cookies()))
-        except Exception:  # noqa: BLE001 —— 默认那份读不到就往下问问别的
+        except Exception:  # noqa: BLE001  默认上下文不可用时继续检查其余上下文
             pass
         try:
             contexts = session.browser_context_ids()
-        except Exception:  # noqa: BLE001 —— 问不到上下文名单（老浏览器/页面级连接）
+        except Exception:  # noqa: BLE001  旧浏览器或页面级连接可能不支持此查询
             contexts = []
         for context_id in contexts:
             try:
                 cookies = session.read_storage_cookies(context_id)
-            except Exception:  # noqa: BLE001 —— 那一份刚好没了
+            except Exception:  # noqa: BLE001  上下文可能已关闭
                 continue
             jars.append((f"上下文{context_id[:6]}", cookies))
     finally:
@@ -842,17 +677,9 @@ def browser_page_targets(
     *,
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> list[dict]:
-    """同一只浏览器里有哪些**页面标签**、各在哪份罐里（v0.13.48）。
+    """返回页面目标及所属上下文，失败时返回空列表。
 
-    独立查询页面目标的依据是：``页=`` 只数得出「几扇」（那一手读的是 HTTP ``/json/list``），
-    数不出「每扇挂在哪个浏览器上下文里」。复现时的形状正是「程序读的那扇
-    （login.html、罐里只有 PHPSESSID）和用户眼前那扇（已登录的 index.html）对不上，
-    而且 ``页=1``」—— 页面**各有几份罐**这件事只有浏览器的 ``Target.getTargets``
-    答得出来（``Target.getBrowserContexts`` 连无痕窗都不列，见
-    :meth:`CDPSession.browser_context_ids`）。
-
-    返回 ``[{"url": …, "context": …, "targetId": …, "ws": …}]``；给的地址不必是浏览器
-    端点（:func:`_browser_endpoint` 会换）。问不出来回空表，绝不往外抛。
+    普通标签页列表缺少上下文信息，无法判断同一浏览器中各页面的隔离关系。
     """
     if not browser_ws_url:
         return []
@@ -866,7 +693,7 @@ def browser_page_targets(
     try:
         try:
             info = session.call("Target.getTargets", {})
-        except Exception:  # noqa: BLE001 —— 问不出来就当「这一手没跑」
+        except Exception:  # noqa: BLE001  查询失败时省略此项
             return []
         raw = info.get("targetInfos") if isinstance(info, dict) else None
         for item in raw if isinstance(raw, list) else []:
@@ -888,11 +715,7 @@ def browser_page_targets(
 
 
 def describe_page_targets(rows: list[dict]) -> list[str]:
-    """把 :func:`browser_page_targets` 的结果写成对账行 ``窗口=`` 那一段的一句句（v0.13.48）。
-
-    每条形如 ``第1扇（默认）https://…`` / ``第2扇（上下文3f2a1b）https://…``：地址截 60 字，
-    上下文只写前 6 位（和 ``别路=`` 的叫法一致，对得上号）。地址不是秘密，可以进日志。
-    """
+    """格式化窗口诊断条目。每条包含序号、上下文缩写和截断后的页面地址。"""
     notes: list[str] = []
     for index, row in enumerate(rows, start=1):
         if not isinstance(row, dict):
@@ -905,11 +728,7 @@ def describe_page_targets(rows: list[dict]) -> list[str]:
 
 
 def _cookie_names(cookies: list[dict]) -> str:
-    """一份罐里有哪些名字（v0.13.51）：复用 :func:`summarize_cookies`，另标出分区那类。
-
-    分区饼干（CHIPS）在实际运行中常常正是「F12 看得见、按地址读看不见」的那一块，所以
-    单独用一句话点出来；值一个都不写。
-    """
+    """仅汇总 Cookie 名称并标注分区条目，不记录值。"""
     text = summarize_cookies(cookies)
     has_partition = any(
         isinstance(item, dict) and item.get("partitionKey") for item in cookies or []
@@ -924,22 +743,15 @@ def browser_jar_witness(
     *,
     timeout: float = JAR_WITNESS_TIMEOUT,
 ) -> str:
-    """把「这一刻浏览器里每一份罐各有哪些名字」写成一行（v0.13.51）。
+    """汇总各上下文的 Cookie 名称和页面信息，供周期性诊断使用。
 
-    复现时的死结是：同一扇窗、F12 里那块 70 字节的 userhash 明明白白，
-    程序四条读法一条也没看见，而「读罐对账」只在某一轮里写一行 —— 登录落在哪一秒、
-    落在哪一份罐里，日志上断不出前后。这一行每隔十几秒写一次（罐没变就不重复写），
-    于是「饼干罐是随登录一起长的，还是程序盯错了另一份罐」一对就清楚。
-
-    形状：``默认=PHPSESSID、memberUserspapapa｜上下文2c8811=PHPSESSID｜页=第1扇（上下文2c8811）https://…``
-    （``页=`` 那半段复用 :func:`describe_page_targets`）。任何一步问不出来就少写一段，
-    整条问不出来回空串，绝不往外抛。
+    省略无法读取的部分。完全不可用时返回空串，诊断失败不应影响登录。
     """
     if not browser_ws_url:
         return ""
     try:
         jars = browser_level_jars(browser_ws_url, timeout=timeout)
-    except Exception:  # noqa: BLE001 —— 这一手只是证据，不许拦下登录
+    except Exception:  # noqa: BLE001  诊断失败不影响登录
         return ""
     if not jars:
         return ""
@@ -958,12 +770,9 @@ def userhash_across_contexts(
     *,
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> tuple[str, list[str]]:
-    """同一只浏览器里，别的「罐」（浏览器上下文）里有没有 userhash（v0.13.47）。
+    """返回额外浏览器上下文中的首个候选值及名称摘要。
 
-    返回 ``(认出来的第一块 userhash 或空串, 名单)``。名单**只写默认那份之外的罐**
-    —— 默认那份调用方自己刚读过，重复一遍只是噪音；一份额外的罐都没有，名单就是空的
-    （``别路=`` 段不出现）。名单形如
-    ``上下文3f2a1b：PHPSESSID、userhash（userhash 在这一份里）``。
+    调用方已检查默认上下文，摘要不重复列出，也不包含候选值。
     """
     value = ""
     notes: list[str] = []
@@ -981,6 +790,20 @@ def userhash_across_contexts(
     return value, notes
 
 
+_LOGIN_DIAGNOSTIC_STEPS = ("按地址读", "整罐读", "页面JS", "浏览器级", "目标")
+
+
+def _diagnostic_count(read: Callable[[], list]) -> dict:
+    """只保留返回的条目数，异常也不记录原文或类型。"""
+    try:
+        rows = read()
+    except Exception:  # noqa: BLE001
+        return {"状态": "出错"}
+    if type(rows) is not list:
+        return {"状态": "出错"}
+    return {"状态": "完成", "条目数": len(rows)}
+
+
 def jar_dump(
     session: "CDPSession",
     *,
@@ -989,103 +812,64 @@ def jar_dump(
     profile_path: str = "",
     timeout: float = WINDOW_PROBE_TIMEOUT,
 ) -> dict:
-    """把「这一刻程序实际读到了什么」原样抄成一份可以拿去比对的数据（v0.13.47）。
+    """返回登录诊断摘要。为兼容旧调用保留 profile_path，但不记录资料路径。
 
-    增加该处理步骤的原因是：复现时，同一扇窗、同一个端口，F12 有
-    ``userhash``、程序四条读法全无。日志里只有**名字**，对不出「域、路径、分区键、
-    哪一份罐、哪条读法」实际差在哪 —— 名字一样的两块饼干可以分属不同上下文，
-    F12 那份和程序那份都可能各自成立。这里把每条读法的**原始返回**（含域、路径、
-    ``partitionKey``、``browserContextId`` 等全部字段）都抄下来，读不出来的字段写
-    出错原因，然后由 :func:`write_jar_dump` 落盘。
-
-    v0.13.48 多抄两样（复现时的怀疑：程序读的那扇页面 ≠ 用户眼前那扇，而
-    目录名又分不出「常驻罐」还是「一次性罐」）：
-
-    * ``罐路径``（``profile_path``）：这次真正在用的资料目录**完整路径**；
-    * ``目标``：浏览器里每个目标的原始 ``targetInfos``（含 ``type`` / ``url`` /
-      ``browserContextId``）—— 「同一扇窗、两份罐、各自读得到什么」逐字段对账要靠它。
-
-    里面**有饼干值**（会话凭据），只写在临时目录、只在等超时那一刻写一次，
-    内容仅用于诊断；函数本身只组装数据，不落盘。
+    浏览器级按返回的列表份数计，目标按页面数计。页面 JS 只记录步骤状态。
     """
-    dump: dict[str, object] = {
-        "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "页面地址": [],
-        "按地址读": None,
-        "整罐读": None,
-        "页面JS": None,
-        "浏览器级": [],
-        "罐路径": str(profile_path or ""),
-        "目标": [],
-    }
+    dump = {key: {"状态": "未执行"} for key in _LOGIN_DIAGNOSTIC_STEPS}
     urls = list(page_urls or [])
+    if urls:
+        dump["按地址读"] = _diagnostic_count(lambda: session.read_cookies(urls))
+    dump["整罐读"] = _diagnostic_count(session.read_all_cookies)
     try:
-        dump["按地址读"] = session.read_cookies(urls) if urls else None
-    except Exception as exc:  # noqa: BLE001 —— 这条读挂了要写下来，不能吞
-        dump["按地址读"] = f"出错（{type(exc).__name__}）：{exc}"
-    try:
-        dump["整罐读"] = session.read_all_cookies()
-    except Exception as exc:  # noqa: BLE001
-        dump["整罐读"] = f"出错（{type(exc).__name__}）：{exc}"
-    try:
-        dump["页面JS"] = session.evaluate("document.cookie")
-        dump["页面地址"] = [session.evaluate("location.href")]
-    except Exception as exc:  # noqa: BLE001
-        dump["页面JS"] = f"出错（{type(exc).__name__}）：{exc}"
-    rows: list[dict] = []
-    for label, jar in browser_level_jars(browser_ws_url, timeout=timeout):
-        rows.append({"罐": label, "饼干": jar})
-    dump["浏览器级"] = rows
-    # v0.13.48：浏览器里每个目标的原始信息（含 browserContextId）—— 「页=1 却有两扇
-    # 窗」这种矛盾，只有把目标表原样抄下来才定得了案（见 browser_page_targets）。
-    targets: list[dict] = []
-    for row in browser_page_targets(browser_ws_url, timeout=timeout):
-        targets.append(
-            {
-                "地址": row.get("url", ""),
-                "上下文": row.get("context", ""),
-                "目标": row.get("targetId", ""),
-            }
+        session.evaluate("document.cookie")
+        session.evaluate("location.href")
+        dump["页面JS"] = {"状态": "完成"}
+    except Exception:  # noqa: BLE001
+        dump["页面JS"] = {"状态": "出错"}
+    if browser_ws_url:
+        dump["浏览器级"] = _diagnostic_count(
+            lambda: browser_level_jars(browser_ws_url, timeout=timeout)
         )
-    dump["目标"] = targets
+        dump["目标"] = _diagnostic_count(
+            lambda: browser_page_targets(browser_ws_url, timeout=timeout)
+        )
     return dump
 
 
 def write_jar_dump(data: dict, *, stamp: str) -> Path:
-    """把 :func:`jar_dump` 的数据写进 ``%TEMP%``，返回落盘路径（v0.13.47）。
-
-    写在临时目录里、文件名带窗口号（``xdao-读罐详单-<窗口号>.json``）：诊断完就能删，
-    也不会混进用户的文档目录。写不进去不值得误事 —— 调用方自己吞异常。
-
-    人话：这份文件**有饼干值**。它只写在本机 ``%TEMP%``、只在等超时那一刻写一次，
-    用途是让「程序读到的」和「F12 里看到的」能逐字段对上；贴给别人之前请自己掂量，
-    用户看着实在没法自己解决时再贴。
-    """
-    safe = "".join(ch for ch in str(stamp or "no-stamp") if ch.isalnum() or ch in "-_")
-    path = Path(tempfile.gettempdir()) / f"xdao-读罐详单-{safe or 'no-stamp'}.json"
-    path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2, default=str),
-        encoding="utf-8",
-    )
-    return path
+    """在临时目录新建匿名诊断文件。保留 stamp 参数以兼容旧调用，文件名使用随机串。"""
+    # 写入前按固定字段重建，防止旧格式或新增的原始字段被意外序列化。
+    summary: dict[str, dict] = {}
+    for key in _LOGIN_DIAGNOSTIC_STEPS:
+        item = data.get(key) if type(data) is dict else None
+        status = item.get("状态") if type(item) is dict else None
+        if type(status) is not str or status not in ("完成", "出错"):
+            summary[key] = {"状态": "未执行"}
+            continue
+        summary[key] = {"状态": status}
+        count = item.get("条目数")
+        if status == "完成" and key != "页面JS" and type(count) is int and 0 <= count <= 9999:
+            summary[key]["条目数"] = count
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix="xdao-登录诊断-", suffix=".json", delete=False,
+    ) as handle:
+        json.dump(summary, handle, ensure_ascii=False, indent=2)
+        return Path(handle.name)
 
 
 def _page_state(session: "CDPSession") -> dict:
-    """读当前页面的状态；读不到就给空字典（调用方按「认不出来」处理）。"""
+    """返回页面状态，无法识别或读取时返回空字典。"""
     raw = session.evaluate(build_find_apply_script())
     try:
         state = json.loads(raw) if raw else {}
-    except Exception:  # noqa: BLE001 —— 浏览器回了意料之外的东西
+    except Exception:  # noqa: BLE001  浏览器返回的页面状态无效
         return {}
     return state if isinstance(state, dict) else {}
 
 
 def _navigate(session: "CDPSession", url: str) -> str:
-    """导航到 ``url`` 并等页面加载完，返回落地后的地址。
-
-    导航期间 ``Runtime.evaluate`` 会因为「换了文档」而失败，这是正常的，接着
-    轮询就是 —— 真正要等的是 ``readyState == 'complete'``。
-    """
+    """导航并返回最终地址。切换文档时页面求值可能暂时失败，需继续轮询加载状态。"""
     session.call("Page.navigate", {"url": url}, timeout=NAVIGATE_TIMEOUT)
     deadline = time.monotonic() + NAVIGATE_TIMEOUT
     href = ""
@@ -1104,20 +888,10 @@ def _navigate(session: "CDPSession", url: str) -> str:
 def _follow_jumps(
     session: "CDPSession", state: dict, hops: int, *, budget: float | None = None
 ) -> tuple[dict, int]:
-    """等站点自己的「跳转提示」页跳完，并跟着跳（最多 :data:`MAX_COOKIE_JUMPS` 跳）。
+    """在时间预算和最大跳转次数内等待站点跳转。
 
-    v0.13.21 之前这里是**一次性读**：读的那一刻页面上没有 ``a#href``/meta refresh 就
-    什么都不做。实际运行中正好踩中 —— 导航到 ``switchTo`` 之后站点回的是它自己的倒计时页
-    （「饼干切换成功!」+「页面自动跳转 等待时间：1」），那一刻页面上确实两个都没有，
-    于是这一跳被跳过，调用方紧接着把标签页拖去导出页，站点自己的第二跳就再也没发生，
-    userhash 永远种不上（复现现象）。
-
-    现在分两种「还得等」的情况：页面上已经写好了目标（``jump``）就直接跟过去；只写着
-    「等待时间」就**等它自己跳**，每 :data:`NAVIGATE_POLL` 秒重读一次页面状态，跳完
-    （不再是跳转/倒计时页）或超过 ``budget`` 秒才收手。
-
-    ``budget`` 缺省取 :data:`JUMP_WAIT_SECONDS`（**取在调用时**，用例把那个常量改小
-    才拦得住这条路上的等待）。
+    若页面提供明确目标，直接导航。仅显示倒计时的页面需等站点脚本执行，
+    过早导航会中断后续请求。默认等待时间在调用时读取，便于测试调整。
     """
     if budget is None:
         budget = JUMP_WAIT_SECONDS
@@ -1135,7 +909,7 @@ def _follow_jumps(
         try:
             fresh = _page_state(session)
         except CdpError:
-            continue  # 站点正在跳的时候读页面状态失败很正常，接着等
+            continue  # 导航切换文档时继续轮询
         if fresh:
             state = fresh
     return state, hops
@@ -1144,13 +918,9 @@ def _follow_jumps(
 def _wait_for_cookie(
     session: "CDPSession", urls: list[str] | None = None, *, budget: float | None = None
 ) -> str | None:
-    """应用之后**等**饼干罐里出现 userhash（v0.13.21），不是只读一次。
+    """在指定时间内等待浏览器更新登录状态，避免过早导航中断尚未完成的跳转。
 
-    站点是在跳转落地那一跳的响应里把 userhash 种进饼干罐的，读早半拍就是空；以前这里
-    只读一次，读空就判「应用了饼干，但浏览器里始终没出现 userhash」，然后去导出一趟 ——
-    正好把还在跳的标签页拽走，越试越不成功（复现现象是这么卡住的）。
-
-    ``budget`` 缺省取 :data:`COOKIE_WAIT_SECONDS`（取在调用时，方便用例调小）。
+    默认等待时间在调用时读取，便于测试调整。
     """
     if budget is None:
         budget = COOKIE_WAIT_SECONDS
@@ -1163,7 +933,7 @@ def _wait_for_cookie(
 
 
 def _page_text(session: "CDPSession") -> str:
-    """页面上的可见文字（导出页可能把值直接印在页面上）。"""
+    """返回当前页面的可见文本，兼容纯文本导出页。"""
     try:
         return session.evaluate("document.body ? document.body.innerText : ''") or ""
     except CdpError:
@@ -1171,13 +941,13 @@ def _page_text(session: "CDPSession") -> str:
 
 
 def userhash_from_export_text(text: str) -> str | None:
-    """导出接口的三种返回形态（照 ``client._extract_userhash_from_export`` 写）。"""
+    """兼容客户端支持的三种导出响应格式。"""
     body = (text or "").strip()
     if not body:
         return None
     try:
         data = json.loads(body)
-    except Exception:  # noqa: BLE001 —— 不是 JSON 就往下走文本匹配
+    except Exception:  # noqa: BLE001  非 JSON 响应继续按文本解析
         data = None
     if isinstance(data, dict):
         candidate = str(data.get("cookie") or "").strip()
@@ -1199,83 +969,55 @@ def fetch_leaf_cookie(
     navigate: bool = True,
     waiting_for_login: bool = True,
 ) -> LeafCookie:
-    """登录之后去站点的「饼干」页领一块饼干，返回 :class:`LeafCookie`。
+    """获取站点登录结果，失败时通过 LeafCookie.detail 提供界面提示。
 
-    每一步都可能没成，没成时带着一句人话回来（界面层把它挂在窗口上）：
+    navigate=False 时仅检查当前页面和本地状态，避免中断用户输入或触发循环跳转。
+    允许导航时先等待站点跳转完成，再处理列表中的最后一项并等待浏览器状态更新。
 
-      1. 还在登录页 → 只说「还没登录」，**绝不导航**：用户可能正在输验证码，
-         把他从表单上拽走比多等一会儿糟得多；
-      2. 当前页是站点自己的「跳转提示」页 → 等它跳完并跟着跳；
-      3. 当前页不是「饼干」列表 → 导航到列表页（再跟着跳）；
-      4. 列表里取最后一块（最新申领的权限最全）→ 导航到它的 ``switchTo`` 地址，
-         这一步会让主站把 userhash 种进浏览器；
-      5. 等饼干罐里出现 userhash；还是没有，就再导航一次导出页，从页面文字里找一遍。
-
-    ``navigate=False`` 时**只读页面状态和饼干罐**，一个标签页都不碰（v0.13.23 起界面层
-    固定走这一支）：站点那边「应用」是跳转式的，程序一导航，用户的标签页就会被留在
-    站点自己的「饼干切换成功!」倒计时页上原地重载 —— 用户看到的就是「一直无限跳转」
-    （复现现象）。领饼干的正事交给 :func:`apply_leaf_cookie_over_http`
-    （走 HTTP，见 ``XdaoClient.apply_cookie``）。
-
-    ``waiting_for_login=False``（界面层在**已经真去应用过**之后传，v0.13.21）表示
-    「页面停在登录页」不再按「用户正在打字」处理：程序自己那一趟导出页导航会把还没种上
-    userhash 的标签页弹到登录页，要是照旧早退，就再也不会去应用饼干，界面上只会每隔
-    几秒重复一句「这个窗口里还没登录（页面停在登录页）」直到超时（复现现象 卡住的
-    正是这一支）。这时宁可继续去「饼干」页试，也要把真实结果报回来。
+    waiting_for_login 为真时保留登录表单。尝试应用后若站点自动返回登录页，
+    调用方可关闭此保护，避免一直停留在等待输入的分支。
     """
     try:
         if not navigate:
             value = read_userhash_cookie(session, urls)
             if value:
                 return LeafCookie(value, "")
-            # 不导航，但**要看一眼页面**（v0.13.23）：用户还在登录页打字时，界面层得
-            # 如实说「还没登录」，而不是一句笼统的「试过了」——那种话在实际运行中跟卡死
-            # 没区别（v0.13.17 的教训）。看一眼不算打扰：只读 DOM，不动标签页。
+            # 只读模式仍需检查表单状态，区分等待用户输入和其他失败。
             try:
                 state = _page_state(session)
             except CdpError:
                 state = {}
             if (state.get("kind") == "login" or state.get("login")) and waiting_for_login:
-                return LeafCookie(None, "这个窗口里还没登录（页面停在登录页）：先在里面登录 X 岛。")
+                return LeafCookie(None, "请在当前浏览器窗口完成 X 岛登录。")
             page_url = str(state.get("url") or "")
             host = urllib.parse.urlsplit(page_url).hostname or ""
             if host and "nmbxd1" not in host:
-                return LeafCookie(
-                    None, f"浏览器窗口里现在打开的不是 X 岛（{host}），先在里面对 X 岛登录。"
-                )
+                return LeafCookie(None, "请在当前浏览器窗口返回 X 岛登录页。")
             return LeafCookie(
                 None,
-                # v0.13.36 补后半句（实际运行时复现）：这一支正是「页面不是登录页、罐里却
-                # 没有 userhash」——用户看到的多半是上次登录留下的「饼干列表」缓存画面，
-                # 得说破，否则他会以为已经登进去了、剩下的是程序的锅。
-                "自动取饼干这条路试过了：浏览器里还是没有 userhash。"
-                "你现在看到的页面可能是上次登录留下的缓存——请在这个窗口里回登录页，"
-                "重新提交账号密码验证码。",
+                # 缓存页面可能仍显示上次登录的列表。
+                "尚未读取到登录信息。若页面显示已登录，请刷新后重试。",
             )
         state = _page_state(session)
         if (state.get("kind") == "login" or state.get("login")) and waiting_for_login:
-            return LeafCookie(None, "这个窗口里还没登录（页面停在登录页）：先在里面登录 X 岛。")
+            return LeafCookie(None, "请在当前浏览器窗口完成 X 岛登录。")
         page_url = str(state.get("url") or "")
         host = urllib.parse.urlsplit(page_url).hostname or ""
         if host and "nmbxd1" not in host:
-            return LeafCookie(None, f"浏览器窗口里现在打开的不是 X 岛（{host}），先在里面对 X 岛登录。")
+            return LeafCookie(None, "请在当前浏览器窗口返回 X 岛登录页。")
         state, hops = _follow_jumps(session, state, 0)
         if state.get("login") and waiting_for_login:
-            # 实际运行中走到的就是这一支（匿名开「饼干」页 → 站点把页面跳到登录页）：
-            # `navigated` 必须按真跳没跳报，界面层拿它决定下次重试要不要缓一缓。
-            # 已经真去应用过之后（waiting_for_login=False）不再从这里返回：那多半是
-            # 程序自己那一趟导出页导航把标签页弹回来的，停在这里就再也领不到饼干了。
+            # 返回实际导航状态，供界面控制重试间隔。
             return LeafCookie(
-                None, "跟着站点的跳转回到了登录页 —— 这个窗口里的登录没成。", hops > 0
+                None, "站点已返回登录页。请在当前窗口完成登录。", hops > 0
             )
         if not state.get("ids") and COOKIE_LIST_PATH not in str(state.get("url") or ""):
-            # 用户停在论坛/用户首页都很正常：那些页面的 DOM 里没有列表，
-            # 自己去「饼干」页要一份（导航，不是 fetch）。
+            # 论坛和用户首页通常不含列表，需导航到列表页。
             _navigate(session, f"{COOKIE_SITE}{COOKIE_LIST_PATH}")
             state, hops = _follow_jumps(session, _page_state(session), hops)
             if state.get("login"):
                 return LeafCookie(
-                    None, "打开「饼干」页被弹回了登录页 —— 这个窗口里的登录没成。", True
+                    None, "查看饼干列表时返回了登录页。请在当前窗口重新登录。", True
                 )
         ids = [str(item) for item in (state.get("ids") or []) if str(item).strip()]
         if not ids:
@@ -1283,10 +1025,10 @@ def fetch_leaf_cookie(
             links = int(state.get("links") or 0)
             if state.get("kind") == "empty" or (rows == 0 and links == 0):
                 return LeafCookie(
-                    None, "「饼干」页里没有可以应用的饼干（这个账号可能还没领过一块）。", True
+                    None, "未找到可用饼干。请在 X 岛的「我的饼干」中确认。", True
                 )
             return LeafCookie(
-                None, f"「饼干」页的写法没认出来（{rows} 行 / {links} 个链接）。", True
+                None, f"无法识别饼干列表（{rows} 行，{links} 个链接）。请刷新页面后重试。", True
             )
         last = ids[-1]
         href = str(state.get("href") or "") or (
@@ -1294,8 +1036,7 @@ def fetch_leaf_cookie(
         )
         _navigate(session, href)
         state, hops = _follow_jumps(session, _page_state(session), hops)
-        # 等它种上（v0.13.21）：站点是在上面那一跳的**落地响应**里种 userhash 的，
-        # 读早半拍罐里就是空的 —— 以前读空就往下走去导出了。
+        # 等待最终响应完成后再判断结果。
         value = _wait_for_cookie(session, urls)
         if value:
             return LeafCookie(value, "", True)
@@ -1306,23 +1047,18 @@ def fetch_leaf_cookie(
         value = userhash_from_export_text(_page_text(session))
         if value:
             return LeafCookie(value, "", True)
-        return LeafCookie(None, "应用了饼干，但浏览器里始终没出现 userhash。", True)
-    except CdpError as exc:
-        return LeafCookie(None, f"跟浏览器打交道时出错：{exc}", True)
+        return LeafCookie(None, "应用饼干后仍未读取到登录信息。请在当前窗口重新登录。", True)
+    except CdpError:
+        return LeafCookie(None, "无法与登录窗口通信。请确认窗口仍然打开。", True)
 
 
 def apply_leaf_cookie(session: "CDPSession") -> str | None:
-    """只要值的老签名；要诊断就调 :func:`fetch_leaf_cookie`（界面层走那条）。"""
+    """兼容仅返回值的旧接口。需要失败原因时使用 fetch_leaf_cookie。"""
     return fetch_leaf_cookie(session).value
 
 
 def named_userhash_entries(cookies: Iterable[dict]) -> list[dict]:
-    """罐里所有叫 userhash、域沾 ``nmbxd1`` 的饼干（v0.13.29，诊断用）。
-
-    与 :func:`userhash_from_cookies` 的差别只在**不认值的形状**：名字和域对上了就收。
-    界面层拿它区分「罐里根本没有」和「有但值长得不对」—— 后一句以前只能写成
-    「还没有 userhash」，跟真没有一模一样，界面截图里查无可查。
-    """
+    """仅匹配名称和域，便于诊断时区分条目缺失与格式无效。"""
     found: list[dict] = []
     for cookie in cookies or []:
         if not isinstance(cookie, dict) or cookie.get("name") != "userhash":
@@ -1335,29 +1071,10 @@ def named_userhash_entries(cookies: Iterable[dict]) -> list[dict]:
 
 
 def read_site_cookies(session: "CDPSession", urls: list[str] | None = None) -> list[dict]:
-    """把浏览器里属于本站点的饼干**整罐**读出来（不只是 userhash，v0.13.22）。
+    """汇总站点范围内的 Cookie，按名称、域和路径去重。
 
-    界面层拿它去走 HTTP 那条熟路（:func:`apply_leaf_cookie_over_http`）：浏览器只负责
-    让用户把验证码认过去，剩下的协议交给 ``XdaoClient``。
-
-    v0.13.29 起这罐是**两读合并**：先按地址过滤的 ``Network.getCookies``，再补一次
-    不问地址的整罐读（:meth:`CDPSession.read_all_cookies`），只留域沾 ``nmbxd`` 的、
-    按（名字、域、路径）去重。起因是实际运行中 ``getCookies`` 会系统性漏掉存储里明明白白
-    存在的 userhash（2026-10-02 的四张截图：对话框名单里从头到尾没有 userhash，同
-    一个浏览器的 F12 Application 面板里却一直有），过滤维度定位不出来，那就干脆把
-    不过滤的那一读也问一遍。整罐读失败不拖累主路，只用按地址那一读的结果。
-
-    v0.13.42 起整罐那一读本身是 ``Network.getAllCookies`` 与 ``Storage.getCookies``
-    的并集（:meth:`CDPSession.read_all_cookies`）：F12「应用程序 → Cookie」面板读的
-    是 ``Storage`` 那一族，两条路各问一次、谁的名单更全用谁的 —— 实际运行中 里
-    「F12 有 ``userhash``、四读合并却说没有」就是这种「某一条读法漏了」的形状
-    （v0.13.44 实际环境验证后改准：运行环境 Edge 上 ``Network.getAllCookies`` 也读得到分区
-    饼干，并集留着的理由是「不赌浏览器版本」，不是「另一条一定瞎」）。
-
-    按地址那一读读不到就**抛**（v0.13.23）：以前这里把异常吞成空列表，界面层于是把
-    「读不出来」和「罐里没登录」当成同一件事 —— 实际运行中表现为 HTTP 那条路一声不响地
-    被跳过，界面截图里只剩 CDP 那句「还没登录」，查无可查（复现现象）。现在调用方会把
-    这句话原样说出来。
+    各浏览器版本的过滤行为可能不同，合并结果可减少遗漏。按地址读取失败时
+    向调用方报告错误，以区分读取异常和未登录。补充读取失败保留已有结果。
     """
     cookies = session.read_cookies(list(urls) if urls else cookie_urls_for(session))
     merged = [item for item in (cookies or []) if isinstance(item, dict)]
@@ -1367,7 +1084,7 @@ def read_site_cookies(session: "CDPSession", urls: list[str] | None = None) -> l
     }
     try:
         whole = session.read_all_cookies()
-    except Exception:  # noqa: BLE001 —— 兜底路失败不该把主路也噤声
+    except Exception:  # noqa: BLE001  补充查询失败时保留已有结果
         whole = []
     for item in whole or []:
         if not isinstance(item, dict):
@@ -1380,12 +1097,7 @@ def read_site_cookies(session: "CDPSession", urls: list[str] | None = None) -> l
             continue
         seen.add(key)
         merged.append(item)
-    # v0.13.34 第四读：页面自己的 document.cookie（F12 同源视角）。实际运行时复现：
-    # 用户的 F12 面板里 userhash 明明躺着，程序三条 CDP 读法却都看不见 —— 探针
-    # （_scratch/probe_jar_read_v1334.py）证明管道对任何 flag 组合都读得到，剩下的
-    # 偏差只能出在「CDP 问的存储上下文 ≠ 页面所在的上下文」。页面 JS 看见的就是
-    # 用户看见的，这一读直接把那个视角接进合并罐；HttpOnly 的饼干它看不见，所以
-    # 只当补充源，不作废前三读。全程可失败：读不到就当没有，绝不打扰主路。
+    # 页面无法访问 HttpOnly 条目，此处仅补充结果，读取失败不影响已有数据。
     for item in read_page_document_cookies(session):
         key = (str(item.get("name")), str(item.get("domain")), str(item.get("path")))
         if key in seen:
@@ -1396,10 +1108,9 @@ def read_site_cookies(session: "CDPSession", urls: list[str] | None = None) -> l
 
 
 def parse_document_cookie(text: str, host: str) -> list[dict]:
-    """把 ``document.cookie`` 那串拆成和 CDP 读同形的条目（v0.13.34）。
+    """将页面返回的文本规范化为与 CDP 一致的条目。
 
-    只拆「名=值」；值里允许再出现 ``=``（按第一个等号切）。域记成当前页的 host、
-    路径记成 ``/`` —— JS 本来就不暴露这两样，这样合并去重时能对上 CDP 条目的键。
+    仅按首个等号分隔。页面未提供域和路径，以当前主机和根路径作为合并键。
     """
     entries: list[dict] = []
     for chunk in str(text or "").split(";"):
@@ -1417,11 +1128,7 @@ def parse_document_cookie(text: str, host: str) -> list[dict]:
 
 
 def read_page_document_cookies(session: "CDPSession") -> list[dict]:
-    """读被盯页面自己的 ``document.cookie``（v0.13.34）。
-
-    只在页面确实站在 X 岛站内时才读（别的域的 JS 罐与本程序无关），并且**一切
-    异常都咽掉回空列表**：这是第四视角的补充源，它出任何问题都不许影响前三读。
-    """
+    """仅在站内页面执行补充读取，失败时返回空列表。"""
     try:
         current = str(session.current_url() or "")
     except Exception:  # noqa: BLE001
@@ -1445,20 +1152,10 @@ _STORAGE_SCAN_SCRIPT = (
 
 
 def userhash_from_page_storage(session: "CDPSession") -> str:
-    """在页面自己的本地存储里找一块像 userhash 的值（v0.13.51）。
-
-    复现时的形状是「同一扇窗、F12 的 Cookie 列表里 70 字节的 userhash 明明
-    在那里，程序四条读法一条也没看见」。饼干罐既然排除了分区那条路（探针
-    ``probe_chips_response.py``：真 CHIPS 饼干四条读法都看得见），还有一种可能：
-    站点把登录态**同时**写进了 ``localStorage``/``sessionStorage``，或者只写在那里。
-    这一手就是把那两个存储扫一遍。
-
-    只做**粗筛**（:func:`looks_like_userhash`），认下来的值照样要过服务端那一关
-    （界面层拿到后走 ``verify_userhash_live``），所以宁松勿严。任何一步出问题回空串。
-    """
+    """检查当前页面的本地状态，失败时返回空串。候选值仍需由服务端验证。"""
     try:
         raw = session.evaluate(_STORAGE_SCAN_SCRIPT)
-    except Exception:  # noqa: BLE001 —— 页面读不了就当没有
+    except Exception:  # noqa: BLE001  页面不可用时返回空串
         return ""
     if not isinstance(raw, str) or not raw:
         return ""
@@ -1490,11 +1187,7 @@ def userhash_from_page_storage(session: "CDPSession") -> str:
 
 
 def summarize_cookies(cookies: Iterable[dict]) -> str:
-    """罐子里有哪些饼干：只报**名字**（值一律不写，日志要能直接贴给人看）。
-
-    给界面层报诊断用（v0.13.23）：实际运行中「读不到饼干」和「只读了匿名会话号」看起来
-    一模一样，把名字写进提示行和运行日志，界面截图就能说清卡在哪。
-    """
+    """仅汇总 Cookie 名称供界面诊断使用，禁止记录值。"""
     names: list[str] = []
     for item in cookies or ():
         if not isinstance(item, dict):
@@ -1516,82 +1209,15 @@ def jar_forensics(
     pages_tag: str = "",
     jar_path: str = "",
 ) -> str:
-    """「读罐对账」一行：挂着哪页、读的是哪份罐、四路各自看见哪些**名字**（v0.13.34）。
+    """为运行日志汇总各读取步骤的结果，区分页面、浏览器上下文和窗口差异。
 
-    原因：F12 看得见 userhash、程序四路合并读却报没有，而对话框
-    只说合并结果 —— 分不出漏在哪一读。这一行把每一路的名单并排写进运行日志，
-    下次一张截图就能定位（漏在按地址读。整罐读。还是挂错了上下文）。
-    规矩与 :func:`summarize_cookies` 相同：**只报名字，值一个字符都不写** ——
-    日志要能直接贴给人看，userhash 就是通行证本身。
+    仅记录 Cookie 名称、计数和必要属性，禁止写入值。未过滤的总数和属性用于判断
+    域或分区限制是否影响结果。单独列出存储读取，便于比较各接口的返回范围。
 
-    v0.13.35 补三段（复现时的教训：四路名单一致、却仍定不了案）：
-    ``罐=`` 是这份资料目录的目录名 —— 和日志里「开窗前普查」那句对得上，就能排除
-    「用户登录的窗口 ≠ 程序读的窗口」；``全罐=N`` 是**不滤域**的原始条数，用来分清
-    「罐里真没有」和「被 nmbxd 过滤吃掉了」；``原始userhash=`` 直接在原始罐里按名字
-    找，报它的域/路径/HttpOnly/是否分区（CHIPS 分区饼干是探针没测过的读法差异），
-    照样绝不报值。``jar_tag`` 空就不写罐段。
-
-    v0.13.36 补一段 ``页=``（复现时的僵局：可见窗口显示已登录的饼干列表页，
-    可对账行里 ``挂=`` 一直是 login.html —— 一扇窗里实际是几页站点标签、程序每轮
-    重挑时看见的顺序是什么，光看 ``挂=`` 定不了案）：报**此刻**浏览器里能挂上的
-    页面标签条数与各自地址（每条截 60 字、最多列 4 条，地址不是秘密，可以进日志）。
-    僵尸标签、双标签顺序翻转，从此一张截图就能看出来。
-
-    v0.13.37 补一段 ``接=``（复现时的定案：饼干窗硬刷新都不弹回、程序对账
-    却写 页=1 只有登录页 —— 用户和程序各看着一扇窗，两个罐永远对不上）：报程序
-    此刻**接的是哪一扇**（调试端口）。端口号是 CDPSession 自己不知道的（它只知道
-    WebSocket 地址），所以由调用方传：``link_tag`` 空就不写这段。
-
-    v0.13.42 补一段 ``存储读=``（复现时的僵局：同一扇窗的 F12「应用程序 →
-    Cookie」里躺着一条 ``userh…``（70 字节），对账行却写 全罐=2、原始userhash=无）。
-    F12 面板读的是 ``Storage.getCookies``；此前 ``Storage`` 那条只在 ``Network`` 报错
-    时才当兜底问一次，于是「两条读法名单不一致」的现场无迹可查。现在 ``整罐读=`` 与
-    ``全罐=`` 报的是两条路的并集，``存储读=`` 单列 ``Storage`` 自己看见的名单 ——
-    下一张截图就能分清「Storage 有、别的没有」还是「两边都没有」（后者 = 读错了罐）。
-    v0.13.44 实际环境验证：并集存在的理由是两条路名单可能不一致（本机复验里按地址读就是
-    会漏分区饼干），不是「``Network`` 那条一定看不见分区饼干」。
-
-    v0.13.45 补一段 ``逐窗=``（复现时的僵局：同一扇被程序盯着、还挂着本程序
-    横幅的窗口，F12 里躺着三条饼干含 70 字节的 ``userh…``，对账行却一路写
-    ``全罐=1``/``合并=PHPSESSID``）。本机三版探针（分区饼干、跨标签、浏览器端点）
-    已排除「读法漏了」这条路，剩下的解释只有「程序读的那一扇 ≠ 用户登录的那一扇」——
-    所以这一行现在把**每一扇活着的程序窗**各报一句：端口、罐名、那一罐里的名字清单
-    （``windows_tag`` 由调用方用 :func:`userhash_across_windows` 取）。同一只罐读漏了
-    还是两只罐，从此一张截图分得清。
-
-    v0.13.46 两处补强（复现时的第二张截图：``逐窗=`` 一句都没有 —— 用户和程序
-    都读不出「实际是没别的窗，还是这一手没跑」）：
-
-    * ``逐窗=`` **always 写**：一扇活窗都没有时写「没有别的活窗口」，不再靠「这段缺席」
-      传达意思（缺席的含义太容易被读成「程序没查」）；
-    * 新增一段 ``哑窗=``（``stale_tag``）：有 ``DevToolsActivePort`` 文件、但那个端口
-      **不答话**的自家目录名（见 :func:`stale_window_dirs`）—— 那正是「另一扇窗的调试
-      端口已经死了」的形状：端口普查看不见它、进程还在。空就不写这段（没有才是常态）；
-    * 新增一段 ``同罐进程=``（``procs_tag``）：命令行里正拿着这个资料目录的浏览器
-      进程数（见 :func:`profile_process_pids`）。多于 1 = 还有第二个实例在共用这只罐
-      （目录名一样、内存罐各自独立 ⇒ CDP 读的那一只里当然没反馈现象登录挣来的饼干）。
-      查不到就不写这段。
-
-    v0.13.47 补一段 ``别路=``（复现时的死结：同一扇挂着本程序横幅、
-    同一个端口的窗，F12 里 70 字节的 ``userh…`` 明明白白，程序四条读法
-    （``按地址读``/``整罐读``/``存储读``/``页面JS``）从头到尾没有它；四路读法与 F12
-    同源同全这一点，重复探针验证已确认）。剩下的解释只有「读的不是同一份罐」——
-    Chromium 的 cookie 按 ``BrowserContext`` 分开存（无痕窗、Edge 的「工作区」各一份，
-    互相看不见），而 v0.13.45 的 ``逐窗=`` 只问**别的浏览器进程**，问不到同一只浏览器里
-    的别的上下文。``contexts_tag`` 由调用方用 :func:`userhash_across_contexts` 取：
-    只写**默认之外**的罐（默认那份就是上面四路的读数，重复一遍只是噪音），
-    一份额外的罐都没有就不写这段。
-
-    v0.13.48 补两段（实际运行中：v0.13.47 那轮的对账行里既没有 ``别路=``
-    也没有 ``同罐进程=``，而界面截图里同一扇窗的 F12 明明有三条饼干含 userhash ——
-    「程序读的那一扇/那一份罐 ≠ 用户登录的那一扇/那一份罐」这个猜测还是定不了案）：
-
-    * ``窗口=``（``pages_tag``）：同一只浏览器里**每个页面标签**的地址与所属上下文
-      （由调用方用 :func:`browser_page_targets` 取）。``页=`` 只数得出「几扇」，
-      数不出「各在哪份罐里」—— 用户开着无痕窗时这两件事必须并排看；
-    * ``罐路径=``（``jar_path``）：这份资料目录的**完整路径**。只写目录名分不出
-      「配置目录下的常驻罐」与「%TEMP% 里的一次性罐」——而实际运行中这两个名字可能
-      长得一样（都叫 ``browser-profile``），文件系统里的位置才是唯一的证据。
+    逐窗检查即使没有其他窗口也显示结果。调用方可补充端口、失效窗口、共用目录的
+    进程、非默认上下文和所属页面。相同目录名可能指向不同位置，因此允许附加路径。
+    此日志可能包含页面地址和本机路径，分享前需脱敏。匿名诊断文件由 jar_dump
+    和 write_jar_dump 单独生成。
     """
     parts: list[str] = []
     try:
@@ -1601,7 +1227,7 @@ def jar_forensics(
     parts.append(f"挂={url[:70]}")
     try:
         pages = session.list_page_targets()
-    except Exception as exc:  # noqa: BLE001 —— 替身没这个读法也走这里，明说读不到
+    except Exception as exc:  # noqa: BLE001  明确标记读取失败
         parts.append(f"页=读不到（{type(exc).__name__}）")
     else:
         shown = "｜".join(
@@ -1700,23 +1326,10 @@ def apply_leaf_cookie_over_http(
     timeout: float = 20.0,
     user_agent: str = "",
 ) -> LeafCookie:
-    """拿浏览器里的饼干，走 HTTP 那条路「应用饼干」并读出 userhash（v0.13.22）。
+    """使用 HTTP 客户端处理站点操作，避免在用户正在操作的标签页中重复导航。
 
-    此流程不再让浏览器导航至站点的跳转页（v0.13.21 的做法）：站点给 userhash 的地方是
-    **导出页的响应体**（``{"cookie": "…"}``），而浏览器那条路上，导出页会被弹回登录页、
-    跳转页会自己原地重载 —— 用户看到的就是「停在『饼干切换成功!』一直跳」（复现现象）。
-    HTTP 这条路从 v0.6.1 起就在用（:meth:`XdaoClient.apply_cookie`）：认「跳转提示」页、
-    跟着跳、相对地址补前缀、从导出页正文里抠值、读 cookie jar 兜底，全都是现成的。
-
-    ``user_agent``（v0.13.30）：实际运行中 上这条路「登录后没能进入用户系统
-    （X 岛把请求弹回了登录页）」，而同一时刻用户的浏览器里回帖是成功的 —— 会话活着，
-    被弹的是**重放**：饼干罐是 Edge 建立的，嘴却是 urllib 的缺省 UA（Chrome/124），
-    站点把两张嘴认成了两个人。界面层把浏览器自报的 UA（:func:`read_user_agent`）传进来，
-    这一趟才像在跟自己的会话说话。留空时按缺省 UA 走（老行为）。
-
-    ``client`` 只给用例注入用；给 None 时自己建一个 :class:`XdaoClient`（用缺省网络设置，
-    登录窗口本来就不带用户设置）。失败时把服务端/网络层那句话原样放进 ``detail`` ——
-    界面层会把它写进「程序试过的几步」，是界面截图里唯一的书面线索。
+    user_agent 为空时沿用客户端默认设置。测试可注入 client。网络或服务端错误
+    通过结果的 detail 字段反馈给界面。
     """
     from .client import XdaoClient, XdaoError
 
@@ -1728,37 +1341,26 @@ def apply_leaf_cookie_over_http(
     try:
         session_client.import_cookies(cookies)
         value = session_client.apply_cookie()
-    except XdaoError as exc:
-        return LeafCookie(None, str(exc))
-    except Exception as exc:  # noqa: BLE001 —— 网络层的意外也要变成一句人话
-        return LeafCookie(None, f"走 HTTP 领饼干时出错：{exc}")
+    except XdaoError:
+        return LeafCookie(None, "未能通过 HTTP 请求应用饼干。请在 X 岛确认登录状态和可用饼干。")
+    except Exception:  # noqa: BLE001  避免在界面和日志中显示异常原文
+        return LeafCookie(None, "登录请求失败。请检查网络连接后重试。")
     return LeafCookie(value, "")
 
 
 def read_user_agent(session: "CDPSession") -> str:
-    """浏览器自报的 User-Agent（v0.13.30），读不到给空串。
-
-    这样处理的原因是：HTTP 重放那条路（:func:`apply_leaf_cookie_over_http`）在实际运行中被弹回
-    登录页，而同一时刻用户的浏览器里回帖是成功的（复现现象）—— 会话活着，被弹的是
-    **重放**：饼干是 Edge 建立的，嘴是 urllib 的缺省 UA。界面层把这里读到的 UA 传进 HTTP
-    重放，让它用原主的嗓音说话。读不到就空串 —— 它是辅助，不该拦住领饼干本身。
-    """
+    """返回浏览器的 User-Agent，读取失败时返回空串，允许客户端沿用默认设置。"""
     try:
         return str(session.evaluate("navigator.userAgent") or "").strip()
-    except Exception:  # noqa: BLE001 —— 页面正在换文档之类：没有就算了
+    except Exception:  # noqa: BLE001  文档切换期间读取可能失败
         return ""
 
 
 def build_page_fetch_script(url: str) -> str:
-    """生成「在页面里用 fetch GET 一个同源地址」的脚本（v0.13.30）。
+    """生成后台同源 GET 脚本，保留当前文档。
 
-    采用 fetch 的依据是：请求由浏览器自己发出 —— UA、头、TLS 指纹、饼干罐（含 HttpOnly/Secure）
-    全是原主的，不存在 HTTP 重放那种「换一张嘴说话就被弹回登录页」的问题；而它是后台请求，
-    **一个标签页都不碰**（v0.13.21 立的规矩是不动用户的页面，不是不能用浏览器发请求）。
-    ``redirect:'follow'`` 让真 302 由浏览器自己跟完；站点的「跳转提示」页是 200 加 JS 倒数，
-    得由调用方认正文里的目标再决定下一跳。``credentials:'same-origin'`` 带上整罐饼干。
-    结果是一个 JSON 字符串：成功 ``{url, status, text}``；fetch 抛错
-    ``{url:'', status:0, text:'', error:"…"}``。
+    浏览器会跟随 HTTP 重定向。对于返回成功状态的站点倒计时页，调用方需判断后续跳转。
+    结果为包含地址、状态码和正文的 JSON 字符串，失败时附带错误信息。
     """
     return (
         "(async () => {"
@@ -1775,14 +1377,14 @@ def build_page_fetch_script(url: str) -> str:
 
 
 def _fetch_in_page(session: "CDPSession", url: str) -> dict | None:
-    """页面内 GET 一趟：成回 ``{url,status,text}``，fetch 报错也回（带 ``error``）；意外回 None。"""
+    """返回页面请求结果，包括请求错误。脚本执行或结果解析失败时返回 None。"""
     try:
         raw = session.evaluate(build_page_fetch_script(url), True)
-    except Exception:  # noqa: BLE001 —— CSP 拦脚本、换文档之类：这一趟就是「没问动」
+    except Exception:  # noqa: BLE001  内容安全策略或文档切换可能导致脚本执行失败
         return None
     try:
         data = json.loads(raw)
-    except Exception:  # noqa: BLE001 —— 浏览器回了个认不出的形状，按没回话处理
+    except Exception:  # noqa: BLE001  响应结构无效
         return None
     if not isinstance(data, dict) or "text" not in data:
         return None
@@ -1793,40 +1395,12 @@ WATCH_BANNER_ID = "__xdaoWatchBanner"
 
 
 def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
-    """给被盯的窗口钉一条「程序正在看这个窗口」的横条（v0.13.33）。
+    """生成站内登录横幅，在窗口底部提示用户登录及返回方式。
 
-    原因：登录这条路历史上一直分不清「用户在操作哪扇窗」—— 程序读的是它挂着
-    的那个实例的饼干罐，用户在另一扇长得一模一样的窗口里登录、点「应用」，程序
-    这边就永远「取不到饼干」（实际运行中）。横幅只出现在**程序正在读的那扇
-    窗**里：窗口上有条棕色横条 = 对；没有 = 你正站在别的窗口里，别看这里了。
-
-    v0.13.35 两处补强（实际运行中：横幅在两扇窗里可能同时存在 —— 旧程序退出后
-    它注入的横幅会**冻**在那扇幸存的窗里，用户分不清哪扇是活的）：
-
-    * ``stamp`` 非空时文案尾带「【窗口号 XXXX】」，界面话术报同一个号 —— 直接比较
-      就知道眼前这扇是否程序此刻在盯的；
-    * 已存在的横幅**也刷新文案**（旧横幅带着旧号/旧版话术，不刷就成了假信号）。
-
-    v0.13.46 两处改形（实际运行中：横条钉在页面**顶上**，把「我的饼干」列表的
-    复选框与『应用』按钮压住了一半）：
-
-    * 横条挪到**窗口底部**、字更小、只占一行 —— 站点的操作区都在上半屏，从此不再
-      遮住要点的地方；横条本身 ``pointer-events:none``（点它等于点在页面上），
-      只有右上角那个「×」收得起（v0.13.46 新增，用户可随时收起）；
-    * 文案尾带端口（``port`` 非空时）——「窗口号 + 端口」两样一起报，日志里的
-      ``接=端口…`` 与眼前的窗对得上号。拿到 userhash 后由
-      :func:`remove_watch_banner` 把横条摘掉，不再留个假信号。
-
-    规矩两条：**只在 X 岛站内的页面上出现**（横幅是给登录流程看的，别跑到别的
-    网站顶上碍事），**幂等** —— 同一个 id 已经在就不重复钉（登录过程会刷好几页，
-    worker 每一轮都注一次，绝不能越叠越厚）。全程吞异常：横幅是辅助说明，
-    它出什么问题都不许把登录带崩。
+    同一页面轮询期间保留隐藏状态，窗口号或端口变化时重新显示。
+    仅关闭按钮接收点击。登录完成后移除横幅。
     """
-    text = (
-        "串导出程序正在看这个窗口 —— 就在这里登录 X 岛；"
-        "登录成功站点会自己带上你当前的饼干；"
-        "十几秒还没拿到，就到「我的饼干」点一行『应用』。"
-    )
+    text = "X 岛串导出 · 请在此窗口登录。登录后会自动返回导出工具。"
     stamp = str(stamp or "").strip()
     if stamp:
         tail = f"【窗口号 {stamp}"
@@ -1844,7 +1418,10 @@ def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
         "    const existing = document.getElementById(id);\n"
         "    if (existing) {\n"
         "      const label = existing.querySelector('span');\n"
-        "      if (label && label.textContent !== text) label.textContent = text;\n"
+        "      if (label && label.textContent !== text) {\n"
+        "        label.textContent = text;\n"
+        "        existing.hidden = false;\n"
+        "      }\n"
         "      return 'present';\n"
         "    }\n"
         "    const bar = document.createElement('div');\n"
@@ -1856,11 +1433,13 @@ def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
         "    label.textContent = text;\n"
         "    const close = document.createElement('button');\n"
         "    close.textContent = '×';\n"
-        "    close.title = '收起这条横条（程序还在读这扇窗）';\n"
+        "    close.type = 'button';\n"
+        "    close.title = '隐藏提示，不影响登录';\n"
+        "    close.setAttribute('aria-label', '隐藏登录提示');\n"
         "    close.setAttribute('style', 'pointer-events:auto;position:absolute;right:4px;"
         "top:50%;transform:translateY(-50%);background:transparent;border:0;color:#ffffff;"
         "font:15px/1 sans-serif;cursor:pointer;padding:2px 6px;');\n"
-        "    close.onclick = function () { try { bar.remove(); } catch (e) { } };\n"
+        "    close.onclick = function () { bar.hidden = true; };\n"
         "    bar.appendChild(label);\n"
         "    bar.appendChild(close);\n"
         "    document.documentElement.appendChild(bar);\n"
@@ -1871,7 +1450,7 @@ def build_watch_banner_script(stamp: str = "", port: int | None = None) -> str:
 
 
 def build_remove_watch_banner_script() -> str:
-    """把横条摘掉的页面脚本（v0.13.46）：拿到 userhash 之后就不该再挂着它。"""
+    """生成登录完成后移除横幅的脚本。"""
     return (
         "(() => {\n"
         f"  const id = {json.dumps(WATCH_BANNER_ID)};\n"
@@ -1886,57 +1465,46 @@ def build_remove_watch_banner_script() -> str:
 
 
 def ensure_watch_banner(session: "CDPSession", stamp: str = "", port: int | None = None) -> str:
-    """往被盯的标签注入横幅（带窗口号/端口）；一切失败都咽掉，回一句状态码给测试用。"""
+    """显示或更新当前标签页的登录横幅，返回操作状态，忽略显示异常。"""
     try:
         return str(session.evaluate(build_watch_banner_script(stamp, port)))
-    except Exception:  # noqa: BLE001 —— 横幅不许把登录带崩
+    except Exception:  # noqa: BLE001  横幅异常不影响登录
         return ""
 
 
 def remove_watch_banner(session: "CDPSession") -> str:
-    """把横幅从被盯的标签上摘掉（v0.13.46）；同样一切失败都咽掉。"""
+    """移除当前标签页的登录横幅，忽略移除异常。"""
     try:
         return str(session.evaluate(build_remove_watch_banner_script()))
-    except Exception:  # noqa: BLE001 —— 横幅不许把登录带崩
+    except Exception:  # noqa: BLE001  横幅异常不影响登录
         return ""
 
 
 def apply_leaf_cookie_in_browser(
     session: "CDPSession", urls: list[str] | None = None
 ) -> LeafCookie:
-    """在浏览器页面里把「列表 → 应用 → 导出」走一遍，全程 fetch、不导航（v0.13.30）。
+    """在页面后台按站点流程处理列表、应用与导出，保留原标签页。
 
-    增加该处理路径的原因是（实际运行中）：HTTP 重放被弹回登录页、浏览器里回帖却成功 ——
-    差的是客户端长相（UA/头/TLS 指纹），不是会话。页面内 fetch 由浏览器自己发，身份**天然
-    全等**，把这些变量一次消掉；它不导航，所以不会重演 v0.13.21 的「把用户拖去站点倒计时页
-    原地重载」。协议照 :meth:`XdaoClient.apply_cookie`（v0.6.1 起线上跑通）逐条搬：
-    GET「饼干」列表 → 认「跳转提示」页跟跳（相对地址按当前落点补全）→ 正则/``<td>`` 两样
-    认 id → GET ``switchTo``（主站就是在这趟的响应里把 userhash 种进罐）→ GET ``export``
-    从正文抠值 → 读罐兜底。任何一步没成都带一句人话回来，界面层照旧回落 HTTP 重放。
+    跳转目标可能为相对地址，需按当前响应地址解析。失败时返回原因，由调用方决定
+    是否改用 HTTP 客户端。
     """
     from .client import XdaoClient  # 局部导入：避开与 client 的循环依赖
 
     try:
         current = str(session.current_url() or "")
-    except Exception:  # noqa: BLE001 —— 读地址的意外也算「这一趟没问动」
+    except Exception:  # noqa: BLE001  当前地址不可用
         current = ""
     if not current:
-        return LeafCookie(None, "浏览器窗口里现在没有可读的页面，页面内领饼干这条路走不了。")
+        return LeafCookie(None, "暂时无法读取当前页面。请等待页面加载完成。")
     host = urllib.parse.urlsplit(current).hostname or ""
     if "nmbxd1" not in host:
-        # v0.13.33：地址读得到、可 host 为空（about:blank、data: 这类）以前会**直通** ——
-        # fetch 落在非站内的文档里，`credentials:'same-origin'` 一块饼干也不发，
-        # 站点必然把它当陌生人弹回登录页，界面就谎报「这个窗口里的登录没成」
-        # （实际运行时复现 排查时发现的口径漏洞：那句话得留着说真弹回的场景）。
-        return LeafCookie(
-            None,
-            f"程序挂的这个标签现在不在 X 岛页面（{current[:120]}），先等它回到站内再领。",
-        )
+        # 空白页和无主机名的文档缺少站内同源上下文，应与登录失效区分。
+        return LeafCookie(None, "请在当前浏览器窗口返回 X 岛登录页。")
 
     index_url = f"{_cookie_action_base()}index.html"
     page = _fetch_in_page(session, index_url)
     if page is None:
-        return LeafCookie(None, "在浏览器页面里问「饼干」列表没问动（页面可能正在换地址）。")
+        return LeafCookie(None, "暂时无法加载饼干列表。请等待页面加载完成后重试。")
     final_url = str(page.get("url") or index_url)
     text = str(page.get("text") or "")
     hops = 0
@@ -1946,7 +1514,7 @@ def apply_leaf_cookie_in_browser(
             break
         nxt = _fetch_in_page(session, urllib.parse.urljoin(final_url, target))
         if nxt is None:
-            return LeafCookie(None, "跟着站点的「跳转提示」页走时，页面内 fetch 没问动。")
+            return LeafCookie(None, "无法加载跳转后的页面。请刷新登录窗口后重试。")
         page = nxt
         final_url = str(page.get("url") or final_url)
         text = str(page.get("text") or "")
@@ -1954,7 +1522,7 @@ def apply_leaf_cookie_in_browser(
 
     ids = re.findall(r"Cookie/(?:switchTo|export)/id/([^/\s\"'<]+)", text)
     if not ids:
-        # 兼容只有表格、没有链接的写法：每行第二个单元格是 id（同 apply_cookie）。
+        # 兼容无链接的表格布局，第二列为条目编号。
         for row in re.findall(r"<tr[^>]*>(.*?)</tr>", text, flags=re.S):
             cells = re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.S)
             if len(cells) >= 2:
@@ -1964,22 +1532,16 @@ def apply_leaf_cookie_in_browser(
     if not ids:
         if "login" in final_url:
             message = XdaoClient.jump_page_message(text)
-            detail = f"X 岛回话：{message}。" if message else "X 岛把页面弹回了登录页。"
-            return LeafCookie(
-                None,
-                f"在浏览器页面里问「饼干」列表也被弹回了登录页（{detail}）—— "
-                "这个窗口里的登录没成。请重新登录。",
-            )
+            # 站点提示可能包含个人信息，仅在浏览器中查看原文。
+            detail = "请查看站点提示并重新登录。" if message else "请在当前窗口重新登录。"
+            return LeafCookie(None, f"查看饼干列表时返回了登录页。{detail}")
         message = XdaoClient.jump_page_message(text)
         if message:
-            return LeafCookie(None, f"浏览器页面里没能读到「饼干」列表（X 岛回话：{message}）。")
-        return LeafCookie(
-            None, "浏览器页面里的「饼干」列表没认出可应用的饼干（这个账号可能还没领过一块）。"
-        )
+            return LeafCookie(None, "站点未返回饼干列表。请在登录窗口查看站点提示。")
+        return LeafCookie(None, "未找到可用饼干。请在 X 岛的「我的饼干」中确认。")
 
     cookie_id = re.sub(r"\.html?$", "", ids[0], flags=re.IGNORECASE)
-    # switchTo 的响应正是主站把 userhash 种进罐的那一趟；这一跳没问动也继续往下 ——
-    # 值可能已经种上了，导出与读罐各认一遍再说。
+    # 请求失败时站点可能已经完成更新，继续检查最终结果。
     _fetch_in_page(session, f"{_cookie_action_base()}switchTo/id/{cookie_id}.html")
     export = _fetch_in_page(session, f"{_cookie_action_base()}export/id/{cookie_id}.html")
     value = userhash_from_export_text(str(export.get("text") or "")) if export else None
@@ -1987,4 +1549,4 @@ def apply_leaf_cookie_in_browser(
         value = read_userhash_cookie(session, urls)
     if value:
         return LeafCookie(value, "")
-    return LeafCookie(None, "浏览器里应用了饼干，可导出页正文和罐里都没看到 userhash。")
+    return LeafCookie(None, "应用饼干后仍未读取到登录信息。请在当前窗口重新登录。")

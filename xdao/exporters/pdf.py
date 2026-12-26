@@ -1,29 +1,14 @@
-"""PDF 导出器：调用本机浏览器的无头模式把 HTML 渲染成 PDF。
+"""通过本机 Chrome 或 Edge 的无头模式将 HTML 打印为 PDF。
 
-思路：先复用 :class:`~xdao.exporters.html.HtmlBuilder` 生成**图片已内嵌**的单文件 HTML，
-再交给无头浏览器打印成 PDF。这样 PDF 完全离线可用，不依赖网络。
-
-两条渲染路径：
-
-1. **命令行**（``--print-to-pdf``）：默认走这条。命令行的打印选项是写死的，
-   输出与老版本逐字节一致，纸张沿用网页自己的 ``@page`` 样式。
-2. **CDP**（``Page.printToPDF``）：用户改了纸张/页边距/方向/缩放/背景/页码范围时走这条
-   —— 命令行没有这些开关，只有 CDP 能设。
-
-采用浏览器排版的依据是：中文字体、长文分页、图片缩放这些交给浏览器最稳妥，
-也不必引入任何第三方依赖（项目一直保持纯标准库）。
-
-已知限制：
-
-- 需要本机装有 Chrome 或 Edge（Windows 上基本都有）；都没有时给出明确提示；
-- 内容很多的串（例如内嵌上百张图）渲染会比较慢，且 PDF 体积可能很大；
-- 页眉页脚由 `--print-to-pdf-no-header` 关闭。
+正文和图片由 :class:`~xdao.exporters.html.HtmlBuilder` 生成。默认使用命令行
+``--print-to-pdf``，自定义纸张、方向、边距、缩放或页码范围时使用 CDP。
 """
 
 from __future__ import annotations
 
 import base64
 import errno
+import json
 import os
 import shutil
 import subprocess
@@ -44,7 +29,7 @@ from ._shared import ThreadData, ensure_writable
 from .base import Exporter, staged_output
 from .html import HtmlBuilder
 
-# 常见安装位置，按顺序探测（用户自己装的优先于系统自带的 Edge）。
+# Windows 默认安装路径，优先查找 Chrome。
 BROWSER_CANDIDATES = (
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
@@ -52,11 +37,14 @@ BROWSER_CANDIDATES = (
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 )
 
-# 单次渲染的等待上限。图多的大串需要更久，留足余量。
+# 单次渲染的超时秒数，预留大量内嵌图片的加载时间。
 DEFAULT_TIMEOUT = 900
 
-# 等浏览器子进程时每隔多久回来看一眼取消位。
+# 等待浏览器退出时检查取消请求的间隔，单位为秒。
 _POLL_INTERVAL = 0.2
+
+# 只读末尾一小段，避免为校验再次载入整份长串 PDF。
+_PDF_TAIL_BYTES = 1024
 
 
 class PdfError(Exception):
@@ -93,22 +81,12 @@ def find_browser(explicit: str | Path | None = None) -> BrowserInfo:
 
 
 def is_frozen() -> bool:
-    """当前是否运行在 PyInstaller 打好的可执行文件里。
-
-    判据只有一处（``browser_flags``），免得两处各写一份、哪天改歪一处。
-    """
+    """判断当前进程是否为 PyInstaller 打包程序。"""
     return browser_flags.is_frozen()
 
 
 def browser_launch_failure_hint(returncode: int) -> str:
-    """针对浏览器启动失败给出更有用的解释。
-
-    实测：打包版里的 Chrome/Edge 会在读参数阶段被系统中断
-    （``STATUS_BREAKPOINT``，0x80000003）。v0.10.0 起冻结环境会自动补
-    ``--no-sandbox`` 绕开它（见 ``browser_flags``），所以这个提示只在
-    「补了开关还是起不来」时才出现 —— 那种情况多半是浏览器路径不对、
-    或者安全软件拦下了进程。
-    """
+    """根据浏览器退出码和当前运行环境生成启动失败提示。"""
     hint = ""
     unsigned = returncode & 0xFFFFFFFF
     if unsigned == 0x80000003:
@@ -136,17 +114,9 @@ def render_html_to_pdf(
     stop=None,
     html_writer=None,
 ) -> Path:
-    """把一段 HTML 渲染成 PDF，返回写入的路径。
+    """将 HTML 渲染为 PDF，返回输出路径。
 
-    这是模块级的实现，:class:`PdfBuilder` 只是把它和 HTML 生成串起来，
-    这样渲染部分可以单独调用与测试。
-
-    走哪条路取决于 ``options``：没给、或者「旧命令行能表达的那些项都没动过」时走命令行，
-    输出与老版本逐字节一致；用户真改了纸张/边距/缩放，或者只填了页码时改走 CDP。
-
-    判断用的是 :attr:`PdfOptions.needs_cdp` 而**不是** ``is_default``：
-    ``is_default`` 不看 ``page_ranges``，只填页码时会误判成「没改过」，
-    于是用户填的页码范围被静默丢掉。
+    改动排版、页码或背景时通过 CDP 打印。
     """
     if options is None or not options.needs_cdp:
         return _render_with_command_line(
@@ -178,14 +148,13 @@ def _prepare_staging(
     work_dir: Path | None,
     html_writer=None,
 ) -> tuple[Path, Path, Path]:
-    """开一个临时目录，把 HTML 写进去。
+    """准备临时工作区，返回 ``(temp_dir, source, profile)``。
 
-    浏览器对非 ASCII 路径支持不稳定，临时文件统一用 ASCII 名。
-    返回 ``(temp_dir, source, profile)``。
+    临时文件使用 ASCII 名称，减少浏览器处理非 ASCII 路径时的兼容性问题。
     """
     staging = Path(work_dir) if work_dir else output_pdf.parent
     staging.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(dir=staging, prefix=".xdao-pdf-"))
+    temp_dir = Path(tempfile.mkdtemp(dir=staging, prefix=".xdao-pdf-")).absolute()
     source = temp_dir / "source.html"
     profile = temp_dir / "profile"
     try:
@@ -203,7 +172,7 @@ def _prepare_staging(
 
 @dataclass
 class _FallbackHtml:
-    """只有允许降级的 save 才能把已生成的 source.html 留给用户。"""
+    """PDF 渲染失败时，按覆盖策略保存备用 HTML。"""
 
     write: Callable[[Path], Path]
     path: Path
@@ -212,7 +181,7 @@ class _FallbackHtml:
     skipped: bool = False
 
     def save(self, source: Path | None = None) -> None:
-        # 到确定需要回退时再查 HTML，不能因为有网页就直接跳过 PDF 打印。
+        # 仅在回退时检查同名 HTML，避免已有网页影响 PDF 导出。
         if self.should_skip(self.path):
             self.skipped = True
             return
@@ -235,7 +204,7 @@ def _pdf_workspace(
         yield temp_dir / "output.pdf", source, profile
     except PdfError:
         if isinstance(html_writer, _FallbackHtml):
-            # 浏览器出错时源文档已完整写好，重做可能重复下载，甚至丢掉第一次成功的图。
+            # 复用完整的源文档，避免重新下载图片时丢失已嵌入的内容。
             check_cancel(stop)
             html_writer.save(source)
         raise
@@ -244,19 +213,24 @@ def _pdf_workspace(
 
 
 def _check_and_move(target: Path, output_pdf: Path, stop=None) -> None:
-    """校验产物确实是 PDF，再挪到最终位置。"""
-    if not target.exists() or target.stat().st_size == 0:
+    """检查浏览器输出的文件头和结束标记，再替换已有 PDF。"""
+    size = target.stat().st_size if target.exists() else 0
+    if not size:
         raise PdfError("渲染结果为空，没有生成 PDF。")
     with target.open("rb") as handle:
         if handle.read(4) != b"%PDF":
             raise PdfError("渲染结果不是有效的 PDF 文件")
+        handle.seek(max(0, size - _PDF_TAIL_BYTES))
+        tail = handle.read(_PDF_TAIL_BYTES).rstrip()
+        if not tail.endswith((b"\n%%EOF", b"\r%%EOF")):
+            raise PdfError("浏览器生成的 PDF 不完整，缺少文件结束标记。")
     check_cancel(stop)
     try:
         os.replace(target, output_pdf)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-        # 只有显式指定跨盘 work_dir 时才需要复制；复制不完整也不能覆盖旧文件。
+        # 跨盘移动时先复制到目标目录的临时文件，避免中途失败覆盖旧文件。
         with staged_output(output_pdf, stop) as part:
             shutil.copyfile(target, part)
 
@@ -272,11 +246,7 @@ def _render_with_command_line(
     stop=None,
     html_writer=None,
 ) -> Path:
-    """命令行渲染路径（``--print-to-pdf``）：默认走这条，纸张沿用网页样式。
-
-    超时是**整趟共用**的一个截止时刻，不再每条目各自计时；轮询过程中也看取消位，
-    用户可以中途停掉一个已经开始渲染的长串（以前这条路只能干等到超时）。
-    """
+    """使用 ``--print-to-pdf`` 打印，纸张尺寸沿用网页样式。"""
     output_pdf = Path(output_pdf)
     browser = find_browser(browser_path)
     if progress:
@@ -293,24 +263,21 @@ def _render_with_command_line(
             "--disable-crash-reporter",
             "--disable-extensions",
             "--print-to-pdf-no-header",
-            # 书签目录：浏览器按页面里的 h1/h2 自动生成 /Outlines。
-            # 没有这个开关时，合并导出的 PDF 只有一叠页，翻起来找不到是哪个串。
+            # 根据网页标题层级生成 PDF 书签，方便定位合并导出的各个串。
             "--generate-pdf-document-outline",
             f"--print-to-pdf={target}",
-            # 打包版必须补的开关（冻结环境里浏览器会被系统中断，见 browser_flags 的说明）。
+            # 打包版的浏览器兼容参数由 browser_flags 统一提供。
             *launch_flags(),
             source.as_uri(),
         ]
-        # 浏览器不要继承本进程的 Tcl/Tk 变量：打包版会设它们，指向与系统版本
-        # 不匹配的 DLL，子进程加载后会直接崩掉。
+        # 避免浏览器继承打包程序的 Tcl/Tk 路径并加载不兼容的库。
         env = dict(os.environ)
         for key in ("TCL_LIBRARY", "TK_LIBRARY"):
             env.pop(key, None)
 
         started = time.monotonic()
         deadline = started + float(timeout)
-        # 用 Popen 轮询而不是 subprocess.run(timeout=…)：后者会一口气阻塞到超时，
-        # 期间看不见取消位，用户点了「取消导出」也得等浏览器慢慢渲染完。
+        # 分段等待子进程，以便渲染期间响应取消请求。
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -337,10 +304,14 @@ def _render_with_command_line(
                 process.kill()
                 process.communicate()
 
-        if not target.exists() or target.stat().st_size == 0:
+        check_cancel(stop)
+        missing = not target.exists() or target.stat().st_size == 0
+        if process.returncode != 0 or missing:
+            reason = "没有生成 PDF" if missing else "渲染 PDF 时异常退出"
             detail = (stderr or stdout or "").strip()[-400:]
             raise PdfError(
-                f"{browser.name} 没有生成 PDF（退出码 {process.returncode}）。\n{detail}{browser_launch_failure_hint(process.returncode)}"
+                f"{browser.name} {reason}（退出码 {process.returncode}）。\n"
+                f"{detail}{browser_launch_failure_hint(process.returncode)}"
             )
 
         _check_and_move(target, output_pdf, stop)
@@ -365,14 +336,9 @@ def print_html_to_pdf(
     stop=None,
     html_writer=None,
 ) -> Path:
-    """用 CDP 的 ``Page.printToPDF`` 渲染：只有这条路能设纸张与页边距。
+    """用 CDP 的 ``Page.printToPDF`` 应用自定义打印选项。
 
-    此处使用 CDP：``--print-to-pdf`` 没有任何纸张/边距开关，选项只能从 CDP 传。
-    走 CDP 要先起浏览器（复用浏览器登录那条 ``LoginBrowser``），再连上它的调试端口；
-    页面里的 ``document.readyState`` 变成 ``complete`` 之后才打印，否则会打出空白页。
-
-    ``timeout`` 是整趟共用的截止时刻：起浏览器、等加载、打印三段的等待都从同一个
-    预算里扣，以前三段各给一份 ``timeout``，实际最坏能拖到三倍。
+    启动浏览器、等待页面加载和打印共用同一超时期限。
     """
     from ..browser_login import LoginBrowser, find_browser as find_login_browser
 
@@ -396,36 +362,32 @@ def print_html_to_pdf(
         progress(f"正在用 {info.name} 渲染 PDF（{opts.describe()}）…")
 
     with _pdf_workspace(html, output_pdf, work_dir, html_writer, stop) as (target, source, profile):
-        # 用登录模块的浏览器句柄：它已经把「等调试端口 → 独立 profile → 不弹黑框」
-        # 这些实战细节做完了，PDF 渲染没必要再实现一遍。
         login_info = find_login_browser(explicit=str(info.path))
         if login_info is None:  # pragma: no cover - find_browser 刚确认过它存在
             raise PdfError(f"指定的浏览器不存在：{info.path}")
+        source_url = source.as_uri()
         browser = LoginBrowser(
             login_info,
             profile,
             timeout=remaining(60.0),
-            start_url=source.as_uri(),
-            # v0.17.3：PDF 只要渲染结果，不显示窗口，也不复用用户开着的窗 ——
-            # 实际运行中这条路的窗口被当成「程序乱弹浏览器」报告过；复用已打开的窗口还会
-            # 把它正在看的页面抢去导航成本地文件。
+            start_url=source_url,
+            # 使用独立的无头浏览器，避免将用户当前的标签页切换到本地 HTML。
             headless=True,
             attach_live=False,
         )
         with browser:
             session = CDPSession(
-                browser.browser_ws_url, timeout=remaining(60.0), site_urls=["file://"]
+                browser.browser_ws_url, timeout=remaining(60.0), site_urls=[source_url]
             )
             with session:
                 session.connect()
-                _wait_for_load(session, remaining(30.0))
+                _wait_for_load(session, remaining(30.0), source_url, stop)
                 check_cancel(stop)
                 params = _cdp_params(opts)
                 try:
                     result = session.call("Page.printToPDF", params, timeout=remaining())
                 except CdpError as exc:
-                    # 老版本浏览器不认 generateDocumentOutline：去掉它再打一次，
-                    # 宁可少一份书签，也不要因为一个可选参数让整趟导出失败。
+                    # 旧版浏览器可能不支持书签参数，移除该参数后重试。
                     if "generateDocumentOutline" in str(exc):
                         params.pop("generateDocumentOutline", None)
                         try:
@@ -436,6 +398,7 @@ def print_html_to_pdf(
                             raise PdfError(f"浏览器没能生成 PDF：{retry_exc}") from retry_exc
                     else:
                         raise PdfError(f"浏览器没能生成 PDF：{exc}") from exc
+        check_cancel(stop)
         data = _decode_pdf_data(result)
         target.write_bytes(data)
         _check_and_move(target, output_pdf, stop)
@@ -449,44 +412,52 @@ def print_html_to_pdf(
 
 
 def _cdp_params(options: PdfOptions) -> dict:
-    """把选项翻成 ``Page.printToPDF`` 的参数，并堵住一个会白选纸张的组合。
+    """构造 ``Page.printToPDF`` 参数。
 
-    ``preferCSSPageSize`` 与显式 ``paperWidth``/``paperHeight`` **不能同时出现**：
-    运行环境实测（见 ``_scratch/cmp_pdf_paths.py``）这种情况下浏览器改以页面 CSS 的
-    ``@page size`` 为准，用户选的纸张被静默忽略；而且它还是竞态 —— 同一份 HTML、
-    同一组参数连跑三次，只有 ``@page`` 还没解析完的那一次才按显式纸张出纸
-    （A3＝841.92×1191.12），其余两次都出成页面里写的 A4（594.96×841.92）。
-    即「选了 A3，出来 A4」，用户看到的还是时对时错。
-
-    所以只要纸张是显式指定的，就一律丢掉这个键：显式选择优先于页面样式。
+    指定纸张时移除 ``preferCSSPageSize``，避免网页的 ``@page`` 覆盖指定尺寸。
     """
     params = dict(options.to_cdp_params())
     if options.paper != DEFAULT_PAPER:
         params.pop("preferCSSPageSize", None)
-    # 书签目录：浏览器按页面里的 h1/h2 自动生成 /Outlines。
-    # 老版本浏览器不认识这个参数时，调用方会去掉它再打一次（见 print_html_to_pdf）。
+    # 与命令行渲染一致，按网页标题层级生成 PDF 书签。
     params["generateDocumentOutline"] = True
     return params
 
 
-def _wait_for_load(session: CDPSession, timeout: float) -> None:
-    """等页面加载完成；等不到也给一枪（CDP 自己会按当前状态打印）。"""
-    deadline = time.monotonic() + min(30.0, float(timeout))
-    while time.monotonic() < deadline:
+def _wait_for_load(session: CDPSession, timeout: float, source_url: str, stop=None) -> None:
+    """仅在本次导出的源文档加载完成后打印。"""
+    # 浏览器启动时的空白页也可能处于 complete 状态。
+    ready = (
+        "decodeURIComponent(document.documentURI) === "
+        f"decodeURIComponent(new URL({json.dumps(source_url)}).href)"
+        " && document.readyState === 'complete' && document.body !== null"
+        " && document.fonts.status === 'loaded'"
+    )
+    deadline = time.monotonic() + min(30.0, timeout)
+    while True:
+        check_cancel(stop)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise PdfError("浏览器加载导出页面超时，已停止打印。")
         try:
-            if session.evaluate("document.readyState") == "complete":
-                return
+            reply = session.call(
+                "Runtime.evaluate",
+                {"expression": ready, "returnByValue": True},
+                timeout=min(left, 2.0),
+            )
         except CdpError:
-            return  # 页面还没建好，交给下面的打印去报错
-        time.sleep(0.2)
+            # 导航时旧页面的脚本环境会失效，下一轮再检查新文档。
+            pass
+        else:
+            if reply.get("result", {}).get("value") is True:
+                return
+        time.sleep(min(_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
 
 
 def _decode_pdf_data(result: dict) -> bytes:
-    """把 ``Page.printToPDF`` 的结果解成 PDF 字节。
+    """严格解码 CDP 返回的 Base64 数据并检查 PDF 文件头。
 
-    ``validate=True`` 是故意的：默认的 ``b64decode`` 会**静默丢掉**非法字符
-    （中文之类的会变成空串），那样错误会以「渲染结果为空」的面目出现，
-    看不出真正的原因。
+    启用 ``validate`` 可在解码时报告非法字符，避免将损坏的数据误报为空文件。
     """
     payload = result.get("data") if isinstance(result, dict) else None
     if not payload:
@@ -504,7 +475,7 @@ class PdfBuilder(Exporter):
     """把串导出为 PDF。"""
 
     key = "pdf"
-    #: 合并导出：多个串先拼成一份 HTML，再交给浏览器渲染成一个 PDF。
+    #: 合并导出时先生成一份 HTML，再统一打印。
     supports_merge = True
     display = "PDF（浏览器渲染）"
     suffix = ".pdf"
@@ -524,28 +495,32 @@ class PdfBuilder(Exporter):
         super().__init__(client, progress, filename_template, **options)
         self.browser_path = browser_path
         self.timeout = int(pdf_timeout or DEFAULT_TIMEOUT)
-        # 浏览器启不来时是否退而保存 HTML（对用户总比什么都没有强）
         self.fallback_html = fallback_html
         self.fallback_note = ""
-        # 纸张/页边距这些打印选项；没给或全默认时走命令行，输出与老版本一致。
         self.pdf_options = pdf_options
-        # 复用 HTML 导出器：图片内嵌、正文渲染这些逻辑不再重复实现。
-        # 字号得跟着递过去：PDF 是把这份 HTML 打印出来的，正文字号就来自它的 CSS。
+        # PDF 的正文字号来自 HTML 样式，图片也由同一导出器处理。
         self._html = HtmlBuilder(
             client,
             progress=progress,
             filename_template=filename_template,
             font_size=options.get("font_size"),
+            print_options=pdf_options,
             image_mode=options.get("image_mode"),
             stop=options.get("stop"),
         )
-        # 图片模式以内部 HTML 导出器归一化后的值为准（认不出的值在那里会退回 embed）。
+        # 沿用 HTML 导出器归一化后的图片模式。
         self.image_mode = self._html.image_mode
         self.missing_images = self._html.missing_images
 
     def _reset_save_state(self) -> None:
         self.fallback_note = ""
         super()._reset_save_state()
+
+    def _output_targets(self, path: Path) -> Iterator[Path]:
+        # 选择文件名时一并检查备用 HTML，避免回退时覆盖或误用已有网页。
+        yield path
+        if self.fallback_html:
+            yield path.with_suffix(".html")
 
     def render_pdf(self, html: str | None, _work_dir: Path, output_pdf: Path, html_writer=None) -> Path:
         self.check_cancel()
@@ -573,10 +548,19 @@ class PdfBuilder(Exporter):
         )
         return self.render_pdf(None, output_pdf.parent, output_pdf, html_writer=writer)
 
-    def _save_pdf(self, path: Path, write_html: Callable[[Path], Path]) -> Path:
+    def _save_pdf(
+        self, path: Path, threads: list[ThreadData], scope: str, include_hashes: list[str] | None,
+        write_html: Callable[[Path], Path],
+    ) -> Path:
+        def check_destination(target: Path) -> bool:
+            return self._check_destination(target, threads, scope, include_hashes)
+
+        if check_destination(path):
+            return self.reuse_existing(path)
+        self._notify(self.save_message)
         if not self.fallback_html:
             return self.render_pdf(None, path.parent, path, html_writer=write_html)
-        fallback = _FallbackHtml(write_html, path.with_suffix(".html"), self._should_skip)
+        fallback = _FallbackHtml(write_html, path.with_suffix(".html"), check_destination)
         try:
             return self.render_pdf(None, path.parent, path, html_writer=fallback)
         except PdfError:
@@ -602,19 +586,13 @@ class PdfBuilder(Exporter):
         output_dir: Path | str = ".",
         include_hashes: list[str] | None = None,
     ) -> Path:
-        """多个串合并成一个 PDF（v0.21.0）：拼一份 HTML 再一次渲染。
-
-        失败时与单串一样可退而存 HTML（``fallback_html`` 打开时），
-        因为用户自己还能按 Ctrl+P 补出来。
-        """
+        """将多个串合并为一份 PDF。启用 ``fallback_html`` 时，渲染失败后改存 HTML。"""
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        path = self.merged_path(threads, output_dir)
-        if self._should_skip(path):
-            return self.reuse_existing(path)
-        self._notify(self.save_message)
+        path = self.merged_path(threads, output_dir, reserve=True)
         return self._save_pdf(
-            path, lambda target: self._html.write_merged(threads, scope, include_hashes, target)
+            path, threads, scope, include_hashes,
+            lambda target: self._html.write_merged(threads, scope, include_hashes, target)
         )
 
     def save(
@@ -624,13 +602,10 @@ class PdfBuilder(Exporter):
         output_dir: Path | str = ".",
         include_hashes: list[str] | None = None,
     ) -> Path:
-        # PDF 与 HTML 一样，先确认目录可写，别等渲染完才失败。
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self._save_path(thread, output_dir)
-        if self._should_skip(path):
-            return self.reuse_existing(path)
-        self._notify(self.save_message)
         return self._save_pdf(
-            path, lambda target: self._html.write_document(thread, scope, include_hashes, target)
+            path, [thread], scope, include_hashes,
+            lambda target: self._html.write_document(thread, scope, include_hashes, target)
         )

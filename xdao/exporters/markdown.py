@@ -1,20 +1,19 @@
-"""Markdown 导出器：生成便于二次编辑、粘贴到博客的纯文本。
+"""将串导出为 Markdown 文档。
 
-文本处理、文件名推导、图片解析都复用 ``._shared``，与其它导出器保持一致。
-图片处理方式（``image_mode``）与 HTML 对齐：``url`` 只留链接、``drop`` 丢掉、
-``folder`` 存到成品旁边的同名目录。Markdown 是纯文本，嵌 base64 只会把文件
-撑成几兆的文本，所以 X 岛的 ``embed`` 仍按 ``url`` 处理；
-归一化多图站点的 ``embed`` 则内嵌完整图片，便于离线留存。
+图片模式未指定或为 embed 时，X 岛沿用外链格式，其他站点内嵌 data URI。
+url 保留外链，drop 省略图片，folder 将图片保存到文档旁的同名 .files 目录。
 """
 
 from __future__ import annotations
 
 import datetime as _datetime
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 from ..client import Post
 from ._embedded import fetch_data_uri
+from ._inline import _BLOCK_START
 from ._shared import (
     ImageFolderWriter,
     ThreadData,
@@ -32,15 +31,14 @@ class MarkdownBuilder(Exporter):
     """把串导出成 Markdown 文档。"""
 
     key = "markdown"
-    #: 合并导出：多个串共用一个 .md，串与串之间用 ``---`` 隔开。
     supports_merge = True
     display = "Markdown（.md）"
     suffix = ".md"
     save_message = "正在生成 Markdown 文件…"
-    # 固定用 \n，避免在 Windows 上写出 CRLF。
+    # 在 Windows 上也使用 LF 换行。
     lf_newlines = True
 
-    #: 既有 X 岛输出的图片模式；embed 继续按 url 处理，以保持旧输出一致。
+    #: embed 按站点单独处理，X 岛沿用外链格式。
     IMAGE_MODES = ("url", "drop", "folder")
 
     def __init__(
@@ -58,15 +56,16 @@ class MarkdownBuilder(Exporter):
         self.image_mode = mode if mode in self.IMAGE_MODES else "url"
         self._embedded: dict[str, str] = {}
         self._images = ImageFolderWriter(self._notify)
+        self.saved_images = self._images.saved_files
         self.missing_images = self._images.missing
 
     def prepare_output(self, path: Path) -> None:
-        """「存到同名目录」需要先知道成品落在哪（基类 ``save()`` 建 build 之前调）。"""
+        """在写入文档前根据输出路径初始化图片目录。"""
         if self.image_mode == "folder":
-            self._images.prepare(path)
+            self._images.prepare(path, watch_path=self.watch_path)
 
     def _embedded_target(self, url: str) -> str:
-        """Embed normalized public-site images; legacy Markdown remains URL-only."""
+        """缓存图片的 data URI，下载失败时记录地址并缓存空字符串。"""
         if url not in self._embedded:
             self.check_cancel()
             value = fetch_data_uri(self._client, url)
@@ -76,15 +75,11 @@ class MarkdownBuilder(Exporter):
         return self._embedded[url]
 
     def _image_target(self, url: str) -> str:
-        """目录模式：下载并写盘，返回正文里该用的相对路径（失败返回空串）。"""
+        """保存图片并返回相对路径，失败时返回空字符串。"""
         return self._images.write(self._client, url)
 
     def _preload_images(self, posts: list[Post]) -> None:
-        """「存到同名目录」时先把图片并发下完，再逐楼渲染。
-
-        不预取也能出成品，但每楼渲染时一张张串行下，图多的串会像卡住，
-        而且中途点取消要等当前那张下完才响应。
-        """
+        """目录模式下并发预取图片，下载期间检查取消请求。"""
         if self.image_mode != "folder" or not self._images.enabled:
             return
         urls: list[str] = []
@@ -99,7 +94,7 @@ class MarkdownBuilder(Exporter):
         thread: ThreadData,
         reference_link: Callable[[int], str],
     ) -> str:
-        """单楼渲染。"""
+        """渲染楼层标题、作者信息、正文和附件。"""
         is_po = thread.is_po_post(post)
         prefix = "[PO] " if is_po else ""
         cookie = post.user_hash or "未知"
@@ -133,10 +128,14 @@ class MarkdownBuilder(Exporter):
             external_links=thread.site == "xdao",
         )
         if body:
+            if "<" in post.content and _BLOCK_START.search(post.content):
+                # 保留显式换行和原有列表编号，避免阅读器自动重新编号。
+                if re.search(r"<ol\b", post.content, re.IGNORECASE):
+                    body = re.sub(r"(?m)^([0-9]{1,9})\. ", r"\1\\. ", body)
+                body = re.sub(r"(?<!\n)\n(?!\n)", "  \n", body)
             lines.append("")
             lines.append(body)
 
-        # 正文之外的附件图单独附在正文后面。
         for attachment in attachment_image_urls(self._client, post) if self.image_mode != "drop" else []:
             lines.append("")
             lines.append(markdown_image(attachment, embedder))
@@ -153,7 +152,7 @@ class MarkdownBuilder(Exporter):
         *,
         anchor_prefix: str = "",
     ) -> str:
-        """Render a thread with references scoped to the exported posts."""
+        """生成单串正文，仅为本串已导出的楼层建立内部引用。"""
         export_time = _datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         posts = thread.filter_posts(scope, include_hashes)
         self._preload_images(posts)
@@ -178,7 +177,7 @@ class MarkdownBuilder(Exporter):
             "---",
             "",
         ]
-        # 先收集实际引用，再给目标楼层加锚点，普通 X 岛正文仍保持纯 Markdown。
+        # X 岛仅为被引用的楼层添加锚点，其他站点为全部导出楼层添加锚点。
         blocks = []
         for index, post in enumerate(posts, start=1):
             self.check_cancel()
@@ -195,7 +194,7 @@ class MarkdownBuilder(Exporter):
         scope: str = "all",
         include_hashes: list[str] | None = None,
     ) -> str:
-        """scope: 'all' 导出全部楼层，'po' 只导出 PO（主帖始终保留）。"""
+        """按楼层范围和饼干筛选生成单串文档。"""
         self.missing_images.clear()
         try:
             document = self._build(thread, scope, include_hashes)
@@ -211,7 +210,7 @@ class MarkdownBuilder(Exporter):
         scope: str = "all",
         include_hashes: list[str] | None = None,
     ) -> str:
-        """多个串拼一份：每串仍用 :meth:`build` 生成，之间用分隔线隔开。"""
+        """用分隔线拼接多个串，为每串分配独立的锚点前缀。"""
         self._notify(f"正在生成合并 Markdown（{len(threads)} 个串）…")
         self.missing_images.clear()
         try:

@@ -41,13 +41,46 @@ assert not set(sys.modules).intersection({'webview', 'pythonnet', 'clr', 'xdao.d
 ])
 def test_ui_selection_after_cli_dispatch(monkeypatch, mode, platform, version, expected):
     import main
+    from xdao.settings import AppSettings
 
+    monkeypatch.setattr(AppSettings, "load", lambda: AppSettings())
+    monkeypatch.delenv("XDAO_DESKTOP_PROBE", raising=False)
     if mode is None:
         monkeypatch.delenv("XDAO_UI", raising=False)
     else:
         monkeypatch.setenv("XDAO_UI", mode)
     calls = []
     monkeypatch.setattr(main, "sys", SimpleNamespace(platform=platform, version_info=version))
+    monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
+    monkeypatch.setattr(launcher, "run_desktop", lambda automatic: calls.append("auto" if automatic else "explicit") or 0)
+    assert main.main([]) == 0
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize(("mode", "extra", "probe", "expected"), [
+    (None, {"prefer_classic": True}, "", "tk"),
+    (" AUTO ", {"prefer_classic": True}, "", "tk"),
+    ("webview", {"prefer_classic": True}, "", "explicit"),
+    ("tk", {"prefer_classic": False}, "", "tk"),
+    ("auto", {"prefer_classic": True}, "probe", "tk"),
+    ("auto", {"prefer_classic": True}, "a" * 32, "auto"),
+    ("auto", {"prefer_classic": True}, "!" * 32, "tk"),
+    ("auto", {"prefer_classic": "true"}, "", "auto"),
+    ("auto", {"prefer_classic": 1}, "", "auto"),
+    ("auto", ["bad"], "", "auto"),
+])
+def test_classic_startup_preference(monkeypatch, mode, extra, probe, expected):
+    import main
+    from xdao.settings import AppSettings
+
+    if mode is None:
+        monkeypatch.delenv("XDAO_UI", raising=False)
+    else:
+        monkeypatch.setenv("XDAO_UI", mode)
+    monkeypatch.setenv("XDAO_DESKTOP_PROBE", probe)
+    monkeypatch.setattr(AppSettings, "load", lambda: AppSettings(extra=extra))
+    calls = []
+    monkeypatch.setattr(main, "sys", SimpleNamespace(platform="win32", version_info=(3, 13)))
     monkeypatch.setitem(sys.modules, "xdao.gui", SimpleNamespace(run=lambda: calls.append("tk")))
     monkeypatch.setattr(launcher, "run_desktop", lambda automatic: calls.append("auto" if automatic else "explicit") or 0)
     assert main.main([]) == 0
@@ -83,6 +116,23 @@ def test_host_is_lazy_and_reports_unavailable_platform(monkeypatch, capsys):
     assert "XDAO_UI" in capsys.readouterr().err
 
 
+def test_failed_native_login_reenables_the_owner(monkeypatch):
+    from xdao.desktop import login
+
+    restored = []
+    owner = SimpleNamespace(Enabled=True, Invoke=lambda action: action(), Activate=lambda: restored.append(owner.Enabled))
+
+    def fail(*args):
+        assert not owner.Enabled
+        raise RuntimeError('native problem')
+
+    monkeypatch.setitem(sys.modules, 'System', SimpleNamespace(Action=lambda f: f))
+    monkeypatch.setattr(login, '_show_dialog', fail)
+    with pytest.raises(RuntimeError, match='无法打开登录窗口'):
+        login.open_login(owner, None, None, 'dark')
+    assert owner.Enabled and restored == [True]
+
+
 @pytest.mark.parametrize(("value", "expected"), [
     ("12345678", {"site": "xdao", "id": "12345678"}),
     ("https://bog.ac/t/12345678/2?q=sample", {"site": "bog", "id": "12345678"}),
@@ -108,6 +158,27 @@ def test_document_only_loads_packaged_styles_and_scripts():
         assert f"'sha256-{digest}'" in doc
     assert "default-src 'none'" in doc and "'unsafe-inline'" not in doc
     assert len(doc.encode()) < 2 * 1024 * 1024
+    assert not any(key in doc.lower() for key in ('password', 'userhash', 'cookie', 'proxy'))
+
+
+def test_export_range_matches_fetcher_default(monkeypatch):
+    from xdao import cache
+
+    monkeypatch.setattr(cache, "SAFETY_MAX_PAGES", 1234)
+    doc = launcher.document()
+    assert "{{max_pages}}" not in doc
+    assert "每串最多抓取 1234 页，含首页" in doc
+    assert "含该串，跳过更大串号" in doc
+
+
+def test_page_limit_preserves_input_until_integer_validation():
+    from xdao.desktop import options
+
+    doc = launcher.document()
+    pages, = re.findall(r'<input [^>]*name="max_pages"[^>]*>', doc)
+    assert 'type="text"' in pages and 'inputmode="numeric"' in pages
+    assert f'data-limit="{options.LIMITS["max_pages"][1]}"' in pages
+    assert 'maxlength=' not in pages and 'required' not in pages
 
 
 def test_preview_is_opaque_and_uses_text_nodes():
@@ -116,6 +187,34 @@ def test_preview_is_opaque_and_uses_text_nodes():
     assert 'allow-scripts' not in doc and 'allow-same-origin' not in doc
     assert 'createHTMLDocument' in doc and '.textContent' in doc
     assert '.innerHTML' not in doc and 'insertAdjacentHTML' not in doc
+
+
+def test_only_successful_preview_hides_the_live_status():
+    doc = launcher.document()
+    assert '<output aria-live="polite">' in doc
+    success = doc.partition('if (kind === "preview" && !state.failed && !state.cancelled) {')[2].partition('}')[0]
+    assert '$("#status").hidden = true' in success
+    assert 'revision === version' in success and 'showPreview(state.preview)' in success
+    assert 'if (state.failed) tab(true)' in doc
+
+
+def test_relogin_tracks_the_submitted_list_and_cutoff():
+    doc = launcher.document()
+    result = doc.partition('if (kind === "export" && state.suggest_login && !state.cancelled && !state.failed) {')[2]
+    assert 'text:data.text' in result and 'cutoff:data.options.until_thread_id' in result
+    assert 'checkRetryTarget()' in result.partition('if (state.failed)')[0]
+    assert 'checkRetryTarget()' in doc.partition('function invalidate() {')[2].partition('}')[0]
+    assert 'invalidate()' in doc.partition('field.value = combined')[2].partition('}')[0]
+    check = doc.partition('function checkRetryTarget() {')[2].partition('}')[0]
+    assert '$("#thread").value' in check and 'elements.until_thread_id.value' in check
+    assert '$("#relogin").hidden = true' in check and 'retry.message' in check
+
+
+def test_only_successful_relogin_reveals_the_export_form():
+    login = launcher.document().partition('async function login() {')[2].partition('} finally')[0]
+    success = login.partition('if (!status) return;')[2].partition('if (!$("#relogin").hidden) {')[2].partition('}')[0]
+    assert 'focusReader(false)' in success and '同一窗口' in success
+    assert '.focus()' not in login and '.click()' not in login
 
 
 def test_only_the_initial_packaged_navigation_is_accepted():
@@ -132,25 +231,31 @@ def test_only_the_initial_packaged_navigation_is_accepted():
         assert args.Cancel == cancel
 
 
-@pytest.mark.parametrize('locks', [0, 2, 100])
-def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks):
+@pytest.mark.parametrize('release_after', [0, 0.2, 2.5, 6, 9, None])
+def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, release_after):
     import shutil
 
-    calls, waits = [], []
+    calls, waits, pending = [], [], []
     original = shutil.rmtree
     neighbor = artifacts_dir / 'other'
     neighbor.mkdir()
 
-    def remove(path):
+    def remove(path, *, ignore_errors):
+        assert ignore_errors
         calls.append(Path(path))
-        if len(calls) <= locks:
+        if release_after is None or sum(waits) < release_after:
             raise PermissionError('busy')
         original(path)
+
+    def defer(*, target, args, daemon):
+        assert not daemon
+        return SimpleNamespace(start=lambda: pending.append((target, args)))
 
     with monkeypatch.context() as patch:
         patch.setattr(launcher.tempfile, 'tempdir', str(artifacts_dir))
         patch.setattr(launcher.shutil, 'rmtree', remove)
         patch.setattr(launcher.time, 'sleep', waits.append)
+        patch.setattr(launcher.threading, 'Thread', defer)
         with pytest.raises(RuntimeError, match='renderer failed'):
             with launcher._runtime_storage() as runtime:
                 assert runtime.parent.parent == artifacts_dir
@@ -158,11 +263,44 @@ def test_runtime_cleanup_is_local_and_bounded(monkeypatch, artifacts_dir, locks)
                 (runtime / 'cache').write_bytes(b'example')
                 raise RuntimeError('renderer failed')
     assert neighbor.is_dir() and set(calls) == {runtime.parent}
-    assert len(calls) == len(waits) + 1 <= 6 and sum(waits) <= 2
-    if locks < 100:
-        assert not runtime.parent.exists() and len(waits) == locks
-    else:
-        assert 1 < len(calls) and runtime.exists()
+    assert len(calls) == len(waits) + 1 <= 4 and sum(waits) < 0.6
+    if release_after is not None and release_after <= 0.2:
+        assert not pending and not runtime.parent.exists() and sum(waits) == release_after
+        return
+
+    # 模拟切换到经典版后才解除的文件占用，或整个重试期间都无法删除。
+    assert 1 < len(calls) and runtime.exists()
+    (target, args), = pending
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.shutil, 'rmtree', remove)
+        patch.setattr(launcher.time, 'sleep', waits.append)
+        target(*args)
+    assert runtime.parent.exists() is (release_after is None)
+    assert sum(waits) <= 10 and len(calls) == len(waits) + 1
+    assert neighbor.is_dir() and set(calls) == {runtime.parent}
+
+
+def test_runtime_cleanup_gives_up_on_persistent_lock(monkeypatch, artifacts_dir):
+    waits = []
+    def busy(path, **kwargs):
+        raise PermissionError('busy')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.shutil, 'rmtree', busy)
+        patch.setattr(launcher.time, 'sleep', waits.append)
+        assert not launcher._clear_runtime(artifacts_dir / 'locked', (0.25, 0.5))
+    assert waits == [0.25, 0.5]
+
+
+def test_runtime_cleanup_checks_root_when_a_child_disappears(monkeypatch, artifacts_dir):
+    root = artifacts_dir / 'still-present'
+    root.mkdir()
+    def vanished(path, **kwargs):
+        raise FileNotFoundError(path / 'child')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher.shutil, 'rmtree', vanished)
+        assert not launcher._clear_runtime(root, (0,))
 
 
 def test_runtime_cleanup_already_removed(monkeypatch):
@@ -249,3 +387,67 @@ def test_probe_cleans_up_on_timeout(monkeypatch):
     with pytest.raises(RuntimeError, match='WebView2'):
         desktop_probe.measure(['fake'], 0)
     assert stopped == [proc]
+
+
+def test_runtime_cleanup_continues_past_a_locked_file(monkeypatch, artifacts_dir):
+    runtime = artifacts_dir / 'runtime'
+    runtime.mkdir()
+    for name in ('metrics', 'cache', 'history'):
+        (runtime / name).write_bytes(b'test')
+    original = os.unlink
+    attempts = []
+
+    def lock_first(name, *args, **kwargs):
+        attempts.append(Path(name).name)
+        if len(attempts) == 1:
+            raise PermissionError('busy')
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'unlink', lock_first)
+        assert not launcher._clear_runtime(runtime, (0,))
+    assert [p.name for p in runtime.iterdir()] == [attempts[0]]
+    assert launcher._clear_runtime(runtime, (0,))
+    assert not runtime.exists()
+
+
+@pytest.mark.parametrize(('outcome', 'message'), [
+    ('slow', ''), ('still_open', '窗口仍可见'), ('stuck', '进程仍未退出'),
+    ('send_error', '发送关闭请求'), ('changed', '窗口已变化'), ('failed', '退出码 3'),
+])
+def test_probe_distinguishes_window_close_from_cleanup(monkeypatch, outcome, message):
+    calls, waits = [], []
+
+    def visible(title):
+        assert title == 'unique ready'
+        if not waits:
+            return 43 if outcome == 'changed' else 42
+        return 42 if outcome == 'still_open' else None
+
+    def post(hwnd, msg, *args):
+        calls.append((hwnd.value, msg))
+        return outcome != 'send_error'
+
+    def wait(timeout):
+        waits.append(timeout)
+        if outcome == 'failed':
+            return 3
+        if len(waits) == 1 or outcome == 'stuck':
+            raise subprocess.TimeoutExpired('probe', timeout)
+        return 0
+
+    proc = SimpleNamespace(wait=wait)
+    user = SimpleNamespace(PostMessageW=post)
+    monkeypatch.setattr(desktop_probe.ctypes, 'windll', SimpleNamespace(user32=user), raising=False)
+    monkeypatch.setattr(desktop_probe.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(desktop_probe, 'find_visible', visible)
+    if message:
+        with pytest.raises(RuntimeError, match=message):
+            desktop_probe._close(proc, 'unique ready', 42)
+    else:
+        desktop_probe._close(proc, 'unique ready', 42)
+    assert calls == ([] if outcome == 'changed' else [(42, 0x0010)])
+    if outcome in ('slow', 'stuck'):
+        assert len(waits) == 2 and 14 < sum(waits) <= 25
+    elif outcome == 'still_open':
+        assert len(waits) == 1 and waits[0] <= 5

@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import tkinter as tk
+from collections.abc import Callable
 from tkinter import filedialog, ttk
 
 from .. import pdf_opts, theme
-from ..cache import PAGE_WORKERS_MAX, parse_thread_id
-from ..settings import EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings
+from ..cache import PAGE_WORKERS_MAX
+from ..cache import until_thread_text as _until_thread_text  # noqa: F401 兼容原有导入路径
+from ..settings import (
+    DEFAULT_EXPORT_FONT_SIZE, DEFAULT_PAGE_WORKERS, EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, AppSettings, parse_max_pages,
+)
+from .scrolling import bind_scroll_area
 
 _PDF_SCALE_FALLBACK = f"{pdf_opts.SCALE_DEFAULT:g}"
 
 
 def _choice_key(labels: dict, keys: list, label: str) -> str:
-    """把下拉框里选中的中文标签翻回取值键；认不出就取第一项（＝默认）。"""
+    """返回所选标签的配置键，未知标签使用首项。"""
     for key in keys:
         if labels.get(key) == label:
             return key
@@ -21,12 +26,12 @@ def _choice_key(labels: dict, keys: list, label: str) -> str:
 
 
 def _choice_text(labels: dict, key, fallback: str) -> str:
-    """配置里的键翻成下拉框要显示的中文标签（配置被手改坏时退回默认项）。"""
+    """返回配置键对应的标签，未知键使用默认标签。"""
     return labels.get(str(key or "").strip().lower(), fallback)
 
 
 def _scale_text(value) -> str:
-    """缩放显示成 ``1``/``0.8`` 这种短写法（配置里存的是字符串，避免浮点误差）。"""
+    """去掉缩放值末尾多余的零。"""
     try:
         return f"{float(value):g}"
     except (TypeError, ValueError):
@@ -34,10 +39,7 @@ def _scale_text(value) -> str:
 
 
 def _pdf_scale_text(raw: str, fallback: str) -> str:
-    """缩放：认得出来且落在允许区间就存下来，否则保留原值。
-
-    校验借 pdf_opts 的 ``require_valid_pdf_options`` 走一遍，rules 只有一份。
-    """
+    """按 PDF 导出规则校验缩放值，无效时保留原值。"""
     text = (raw or "").strip()
     try:
         options = pdf_opts.require_valid_pdf_options(margin="", scale=text)
@@ -47,7 +49,7 @@ def _pdf_scale_text(raw: str, fallback: str) -> str:
 
 
 def _pdf_margin_mm_text(raw: str, fallback: str) -> str:
-    """自定义页边距：留空＝不设（用左边预设）；越界或填错则保留原值。"""
+    """自定义边距留空时使用预设，无效时保留原值。"""
     text = (raw or "").strip()
     if not text:
         return ""
@@ -59,7 +61,7 @@ def _pdf_margin_mm_text(raw: str, fallback: str) -> str:
 
 
 def _pdf_page_ranges_text(raw: str, fallback: str) -> str:
-    """页码范围：留空＝全部页；写错则保留原值（不让一次误输入清掉好设置）。"""
+    """页码范围留空时导出全部页面，无效时保留原值。"""
     text = (raw or "").strip()
     if not text:
         return ""
@@ -71,375 +73,269 @@ def _pdf_page_ranges_text(raw: str, fallback: str) -> str:
 
 
 def _max_pages_text(raw: str) -> int:
-    """页数上限：留空、非数字、负数一律当"不限"（0）。
-
-    解析只在这一处做：界面、持久化、抓取层拿到的都是同一套规则。用户把上限
-    填错时不该让整趟导出失败，也不该悄悄改成某个数 —— 回落到"不限"最接近
-    "没填"的原意，而且安全阀还在（见 ``xdao/cache.py`` 的 SAFETY_MAX_PAGES）。
-    """
+    """空值和零使用默认页数上限，其他输入必须是正整数。"""
     text = str(raw or "").strip()
     if not text:
         return 0
-    try:
-        value = int(text)
-    except (TypeError, ValueError):
-        return 0
-    return value if value > 0 else 0
-
-
-def _until_thread_text(raw: str) -> str:
-    """串号截止：能解析出串号才留下原文（网址原样存），否则当没填。
-
-    存原文而不是解析后的数字，是为了让"填网址"和"填串号"两种写法在界面上
-    原样回显；解析只有 ``cache.parse_thread_id`` 一套规则。
-    """
-    text = str(raw or "").strip()
-    # 「0」不是串号（parse_thread_id 也把 0 当无效）：按没填处理，
-    # 免得存下一个 "0"，下次读回来时截止逻辑去比一个不存在的串号。
-    if not text or text == "0":
-        return ""
-    return text if parse_thread_id(text) is not None else ""
+    pages = parse_max_pages(text)
+    if pages is not None:
+        return pages
+    raise ValueError("「最多页数」请填写正整数，使用默认上限时留空或填 0。")
 
 
 class SettingsDialog(tk.Toplevel):
     """网络、缓存与导出设置。"""
 
-    def __init__(self, master: tk.Tk, settings: AppSettings) -> None:
+    def __init__(self, master: tk.Tk, settings: AppSettings, *, use_cache: bool | None = None) -> None:
         from .. import gui
 
         super().__init__(master)
         gui._set_dialog_appearance(self)
         self.settings = settings
-        self.saved = False
+        self.saved: bool | None = None  # 取消时不写配置，False 表示用户已确认但写入失败。
+        self.use_cache_var = tk.BooleanVar(master=self, value=settings.use_cache if use_cache is None else use_cache)
         self.title("设置")
-        self.resizable(False, False)
         self.transient(master)
         self.grab_set()
 
+        # 按字号调整宽度，预留标题栏和任务栏空间。各页独立滚动。
+        scale = theme.font_scale()
+        width = min(theme.gap(146 * scale), self.winfo_screenwidth() - theme.gap(16))
+        height = min(theme.gap(120 * min(scale, 1.35)), self.winfo_screenheight() - theme.gap(24))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, theme.gap(104 * scale)), min(height, theme.gap(82)))
+
         outer = ttk.Frame(self, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
-
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
         notebook = ttk.Notebook(outer)
-        notebook.pack(fill="both", expand=True)
+        notebook.grid(row=0, column=0, sticky="nsew")
         notebook.enable_traversal()
+        self._add_page(notebook, "网络", self._build_network)
+        self._add_page(notebook, "缓存", self._build_cache)
+        self._add_page(notebook, "导出", self._build_export)
+        self._add_page(notebook, "PDF 页面", self._build_pdf)
 
-        def page(title: str) -> ttk.Frame:
-            frame = ttk.Frame(notebook, style="Card.TFrame", padding=theme.gap(4))
-            notebook.add(frame, text=title)
-            return frame
+        buttons = ttk.Frame(outer)
+        buttons.grid(row=1, column=0, sticky="ew", pady=(theme.gap(3), 0))
+        ttk.Button(buttons, text="保存设置", command=self._save).pack(side="right")
+        ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy).pack(
+            side="right", padx=(0, theme.gap(2))
+        )
+        extra = settings.extra if isinstance(settings.extra, dict) else {}
+        self.prefer_classic_var = tk.BooleanVar(master=self, value=extra.get("prefer_classic") is True)
+        ttk.Checkbutton(
+            buttons, text="启动时优先打开经典版", variable=self.prefer_classic_var,
+        ).pack(side="left")
+        self.bind("<Control-s>", lambda _event: self._save())
+        self.bind("<Escape>", lambda _event: self.destroy())
+        notebook.focus_set()
 
-        net = page("网络")
-        net.columnconfigure(1, weight=1)
+    @staticmethod
+    def _add_page(notebook: ttk.Notebook, title: str, build: Callable[[ttk.Frame], None]) -> None:
+        from .. import gui
 
-        ttk.Label(net, text="代理地址", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", pady=theme.gap(1)
+        holder = ttk.Frame(notebook, style="Card.TFrame")
+        notebook.add(holder, text=title)
+        canvas = tk.Canvas(
+            holder, bg=gui._PAL.surface, width=1, height=1,
+            highlightthickness=0, borderwidth=0, takefocus=False,
         )
-        self.proxy_var = tk.StringVar(value=settings.proxy)
-        ttk.Entry(net, textvariable=self.proxy_var).grid(
-            row=0, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1)
-        )
-        # 说明文字用「初始 wraplength + 跟着格子宽度换行」两层：
-        # 初始值让卡片知道要多宽（不设的话会按整句宽度把窗口撑开），
-        # wrap_to_width 再按实际格子宽度收窄，免得 320 比格子还宽、右侧被切。
-        proxy_hint = ttk.Label(
-            net,
-            text="例如 http://127.0.0.1:7890；留空则读取系统环境变量，仍为空表示直连。",
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        proxy_hint.grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(0, theme.gap(1))
-        )
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        page = ttk.Frame(canvas, style="Card.TFrame", padding=theme.gap(4))
+        window = canvas.create_window(0, 0, anchor="nw", window=page)
 
-        # 三个数字项排成一行，省一层高度（小屏上更友好）
-        self.timeout_var = tk.StringVar(value=f"{settings.timeout:g}")
-        self.retries_var = tk.StringVar(value=str(settings.retries))
-        self.throttle_var = tk.StringVar(value=f"{settings.throttle:g}")
-        self.page_workers_var = tk.StringVar(value=str(settings.page_workers))
-        numbers = ttk.Frame(net, style="Card.TFrame")
-        numbers.grid(row=2, column=0, columnspan=2, sticky="w", pady=theme.gap(1))
-        for column, (text, variable) in enumerate(
+        def sync(_event: tk.Event) -> None:
+            width, height = canvas.winfo_width(), canvas.winfo_height()
+            if width <= 1 or height <= 1:
+                return
+            canvas.itemconfigure(window, width=width)
+            content = page.winfo_reqheight()
+            canvas.configure(scrollregion=(0, 0, width, max(height, content)))
+            if content > height:
+                if not scrollbar.winfo_manager():
+                    scrollbar.pack(side="right", fill="y", before=canvas)
+            elif scrollbar.winfo_manager():
+                scrollbar.pack_forget()
+
+        build(page)
+        page.bind("<Configure>", sync)
+        canvas.bind("<Configure>", sync)
+        bind_scroll_area(canvas)
+
+    @staticmethod
+    def _hint(parent: ttk.Frame, text: str) -> None:
+        from .. import gui
+
+        label = ttk.Label(
+            parent, text=text, style="CardMuted.TLabel", wraplength=theme.gap(106), justify="left"
+        )
+        label.pack(fill="x", pady=(theme.gap(1), 0))
+        gui.wrap_to_width(label)
+
+    @staticmethod
+    def _field(parent: ttk.Frame, row: int, column: int, text: str) -> ttk.Frame:
+        """成对排列的输入项，标题在上，输入框与相邻行对齐。"""
+        parent.columnconfigure(column, weight=1, uniform="fields")
+        group = ttk.Frame(parent, style="Card.TFrame")
+        group.grid(
+            row=row, column=column, sticky="new",
+            padx=(theme.gap(2) if column else 0, 0 if column else theme.gap(2)),
+            pady=(theme.gap(2) if row else 0, 0),
+        )
+        ttk.Label(group, text=text, style="Card.TLabel").pack(anchor="w", pady=(0, theme.gap(1)))
+        return group
+
+    @staticmethod
+    def _line(
+        parent: ttk.Frame, text: str, variable: tk.StringVar, choose: Callable[[], None] | None = None,
+    ) -> None:
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(theme.gap(2) if parent.pack_slaves() else 0, 0))
+        row.columnconfigure(1, weight=1)
+        ttk.Label(row, text=text, width=-11, style="CardHeading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(row, textvariable=variable, font=theme.font(), width=1).grid(
+            row=0, column=1, sticky="ew", padx=(theme.gap(3), 0)
+        )
+        if choose:
+            ttk.Button(row, text="浏览…", style="Secondary.TButton", command=choose).grid(
+                row=0, column=2, padx=(theme.gap(2), 0)
+            )
+
+    def _build_network(self, page: ttk.Frame) -> None:
+        settings = self.settings
+        self.proxy_var = tk.StringVar(master=self, value=settings.proxy)
+        self._line(page, "代理地址", self.proxy_var)
+        self._hint(page, "例如 http://127.0.0.1:7890。留空时使用环境变量中的代理，未设置则直连。")
+
+        self.timeout_var = tk.StringVar(master=self, value=f"{settings.timeout:g}")
+        self.retries_var = tk.StringVar(master=self, value=str(settings.retries))
+        self.throttle_var = tk.StringVar(master=self, value=f"{settings.throttle:g}")
+        self.page_workers_var = tk.StringVar(master=self, value=str(settings.page_workers))
+        ttk.Separator(page).pack(fill="x", pady=theme.gap(3))
+        numbers = ttk.Frame(page, style="Card.TFrame")
+        numbers.pack(fill="x")
+        for index, (text, variable) in enumerate(
             (
                 ("请求超时（秒）", self.timeout_var),
                 ("失败重试次数", self.retries_var),
                 ("请求间隔（秒）", self.throttle_var),
             )
         ):
-            group = ttk.Frame(numbers, style="Card.TFrame")
-            group.grid(row=0, column=column, sticky="w", padx=(0, theme.gap(3)))
-            ttk.Label(group, text=text, style="Card.TLabel").pack(anchor="w")
-            ttk.Entry(group, textvariable=variable, width=10).pack(
-                anchor="w", pady=(theme.gap(0.5), 0)
+            group = self._field(numbers, index // 2, index % 2, text)
+            ttk.Entry(group, textvariable=variable, font=theme.font(), width=1).pack(fill="x")
+        workers = self._field(numbers, 1, 1, f"同时抓页数（1～{PAGE_WORKERS_MAX}）")
+        ttk.Spinbox(
+            workers, from_=1, to=PAGE_WORKERS_MAX, textvariable=self.page_workers_var,
+            font=theme.font(), width=1,
+        ).pack(fill="x")
+        self._hint(page, "导出长串时，建议将请求间隔设为 0.3～0.5 秒，减少限流。")
+        self._hint(
+            page, f"默认同时抓取 {DEFAULT_PAGE_WORKERS} 页。遇到限流时自动改为每次抓取 1 页并保存设置。"
+        )
+
+    def _build_cache(self, page: ttk.Frame) -> None:
+        ttk.Checkbutton(
+            page, text="启用本地缓存", variable=self.use_cache_var, style="Card.TCheckbutton",
+        ).pack(anchor="w")
+        self._hint(page, "再次导出时会复用已下载的页面和图片，中断后可继续导出。")
+        ttk.Separator(page).pack(fill="x", pady=(theme.gap(3), theme.gap(1)))
+        self.cache_var = tk.StringVar(master=self, value=self.settings.cache_dir)
+        self._line(page, "缓存目录", self.cache_var, self._choose_cache)
+        self._hint(page, "留空时使用导出目录下的 .cache 文件夹，缓存位置会随导出目录改变。")
+
+    def _build_export(self, page: ttk.Frame) -> None:
+        settings = self.settings
+        self.template_var = tk.StringVar(master=self, value=settings.filename_template)
+        self._line(page, "文件名模板", self.template_var)
+        self._hint(
+            page, "{title} 标题、{id} 串号、{date} 日期、{po} PO 饼干、{count} 楼层数。\n"
+            "例如 [{id}] {title}。留空时使用标题，无标题时使用首句。",
+        )
+        self.browser_var = tk.StringVar(master=self, value=settings.pdf_browser)
+        self._line(page, "PDF 浏览器", self.browser_var, self._choose_browser)
+        self._hint(page, "用于导出 PDF 和浏览器登录。留空时自动查找可用的浏览器。")
+        font_row = ttk.Frame(page, style="Card.TFrame")
+        font_row.pack(fill="x", pady=(theme.gap(2), 0))
+        ttk.Label(font_row, text="正文字号", width=-11, style="CardHeading.TLabel").pack(side="left")
+        self.export_font_var = tk.StringVar(master=self, value=str(settings.export_font_size))
+        ttk.Spinbox(
+            font_row, from_=EXPORT_FONT_SIZE_MIN, to=EXPORT_FONT_SIZE_MAX,
+            textvariable=self.export_font_var, width=4, font=theme.font(),
+        ).pack(side="left", padx=(theme.gap(3), theme.gap(1)))
+        ttk.Label(font_row, text="px", style="Card.TLabel").pack(side="left")
+        self._hint(
+            page, f"范围 {EXPORT_FONT_SIZE_MIN}～{EXPORT_FONT_SIZE_MAX} CSS 像素，默认 {DEFAULT_EXPORT_FONT_SIZE}。"
+            "仅影响 HTML、PDF 和 EPUB。",
+        )
+
+        ttk.Separator(page).pack(fill="x", pady=theme.gap(2))
+        ttk.Label(page, text="批量导出", style="CardHeading.TLabel").pack(anchor="w")
+        self.skip_existing_var = tk.BooleanVar(master=self, value=settings.skip_existing)
+        self.merge_export_var = tk.BooleanVar(master=self, value=settings.merge_export)
+        for text, variable in (
+            ("跳过已有的非空文件，继续上次的导出", self.skip_existing_var),
+            ("合并为一个文件（不支持 EPUB）", self.merge_export_var),
+        ):
+            ttk.Checkbutton(page, text=text, variable=variable, style="Card.TCheckbutton").pack(
+                anchor="w", pady=(theme.gap(1), 0)
             )
-        # 并发抓页跟上面三个网络项排同一行：都是「网络」这一卡片的旋钮
-        workers_group = ttk.Frame(numbers, style="Card.TFrame")
-        workers_group.grid(row=0, column=3, sticky="w", padx=(0, theme.gap(3)))
-        ttk.Label(workers_group, text="同时抓页数", style="Card.TLabel").pack(anchor="w")
-        ttk.Spinbox(
-            workers_group,
-            from_=1,
-            to=PAGE_WORKERS_MAX,
-            textvariable=self.page_workers_var,
-            width=4,
-        ).pack(anchor="w", pady=(theme.gap(0.5), 0))
-        throttle_hint = ttk.Label(
-            net,
-            text="请求过密会被限流（429）；抓很长的串时把间隔调到 0.3～0.5 更稳。",
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        throttle_hint.grid(row=3, column=0, columnspan=2, sticky="ew")
-        workers_hint = ttk.Label(
-            net,
-            text="同时抓页数默认 2（两页一起下，长串快将近一倍）；填 1 就是一页一页抓。"
-            "真撞上限流会自动退回一页一页抓，并把这次退回记进配置。",
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        workers_hint.grid(row=4, column=0, columnspan=2, sticky="ew")
 
-        cache = page("缓存")
-        cache.columnconfigure(1, weight=1)
-
-        self.use_cache_var = tk.BooleanVar(value=settings.use_cache)
-        ttk.Checkbutton(
-            cache,
-            text="启用本地缓存（断点续传、跳过重复下载）",
-            variable=self.use_cache_var,
-            style="Card.TCheckbutton",
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
-
-        ttk.Label(cache, text="缓存目录", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=(theme.gap(1.5), 0)
-        )
-        cache_row = ttk.Frame(cache, style="Card.TFrame")
-        cache_row.grid(
-            row=1, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=(theme.gap(1.5), 0)
-        )
-        self.cache_var = tk.StringVar(value=settings.cache_dir)
-        ttk.Entry(cache_row, textvariable=self.cache_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(
-            cache_row, text="…", style="Secondary.TButton", width=3, command=self._choose_cache
-        ).pack(side="left", padx=(theme.gap(1), 0))
-        cache_hint = ttk.Label(
-            cache,
-            text="留空表示放在导出目录下的 .cache，随导出目录一起迁移。",
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        cache_hint.grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(theme.gap(1), 0)
-        )
-
-        export = page("导出")
-        export.columnconfigure(1, weight=1)
-
-        ttk.Label(export, text="文件名模板", style="Card.TLabel").grid(
-            row=0, column=0, sticky="w", pady=theme.gap(1)
-        )
-        self.template_var = tk.StringVar(value=settings.filename_template)
-        ttk.Entry(export, textvariable=self.template_var).grid(
-            row=0, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1)
-        )
-        template_hint = ttk.Label(
-            export,
-            text=(
-                "占位符：{title} 标题、{id} 串号、{date} 导出日期、{po} PO 饼干、{count} 楼层数。\n"
-                "例：[{id}] {title}。留空表示用标题，无标题时取第一句话。"
-            ),
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        template_hint.grid(
-            row=1, column=0, columnspan=2, sticky="ew", pady=(0, theme.gap(1))
-        )
-
-        ttk.Label(export, text="PDF 浏览器", style="Card.TLabel").grid(
-            row=2, column=0, sticky="w", pady=theme.gap(1)
-        )
-        browser_row = ttk.Frame(export, style="Card.TFrame")
-        browser_row.grid(row=2, column=1, sticky="ew", padx=(theme.gap(2), 0), pady=theme.gap(1))
-        self.browser_var = tk.StringVar(value=settings.pdf_browser)
-        ttk.Entry(browser_row, textvariable=self.browser_var).pack(
-            side="left", fill="x", expand=True
-        )
-        ttk.Button(
-            browser_row, text="…", style="Secondary.TButton", width=3, command=self._choose_browser
-        ).pack(side="left", padx=(theme.gap(1), 0))
-        browser_hint = ttk.Label(
-            export,
-            text="导出 PDF 和「用浏览器登录」时调用的浏览器（PDF 用无头模式渲染）。"
-            "留空表示跟随系统默认浏览器，认不出来再找 Chrome 或 Edge。",
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        browser_hint.grid(row=3, column=0, columnspan=2, sticky="ew")
-
-        # 导出成品使用 CSS 像素。界面字号由顶栏控制，纯文本成品没有字号设置。
-        font_row = ttk.Frame(export, style="Card.TFrame")
-        font_row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(theme.gap(2), 0))
-        ttk.Label(font_row, text="正文字号（CSS 像素）", style="Card.TLabel").pack(side="left")
-        self.export_font_var = tk.StringVar(value=str(settings.export_font_size))
-        ttk.Spinbox(
-            font_row,
-            from_=EXPORT_FONT_SIZE_MIN,
-            to=EXPORT_FONT_SIZE_MAX,
-            textvariable=self.export_font_var,
-            width=4,
-        ).pack(side="left", padx=(theme.gap(2), 0))
-        ttk.Label(font_row, text="px", style="Card.TLabel").pack(
-            side="left", padx=(theme.gap(0.5), 0)
-        )
-        font_hint = ttk.Label(
-            export,
-            text=(
-                f"导出成品的正文字号（{EXPORT_FONT_SIZE_MIN}~{EXPORT_FONT_SIZE_MAX}，默认 14）。"
-                "只影响 HTML / PDF / EPUB；TXT 与 Markdown 是纯文本，没有字号。"
-            ),
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        font_hint.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(theme.gap(1), 0))
-
-        # 批量断点续跑：一次贴很多串、跑到一半断了，重跑时别把前面的重做一遍。
-        # 只看「同名成品已存在且非空」；监控那条路不受影响（每轮本来就要重导新回复）。
-        self.skip_existing_var = tk.BooleanVar(value=settings.skip_existing)
-        skip_row = ttk.Frame(export, style="Card.TFrame")
-        skip_row.grid(row=6, column=0, columnspan=2, sticky="w", pady=(theme.gap(1.5), 0))
-        ttk.Checkbutton(
-            skip_row,
-            text="成品已存在就跳过（批量断点续跑）",
-            variable=self.skip_existing_var,
-            style="Card.TCheckbutton",
-        ).pack(side="left")
-
-        # 合并导出：默认关闭 —— 不勾就是一个串一份文件（与旧版一致）。
-        self.merge_export_var = tk.BooleanVar(value=settings.merge_export)
-        merge_row = ttk.Frame(export, style="Card.TFrame")
-        merge_row.grid(row=7, column=0, columnspan=2, sticky="w", pady=(theme.gap(1), 0))
-        ttk.Checkbutton(
-            merge_row,
-            text="把这次导出的串合并成一个文件（HTML / TXT / Markdown / PDF）",
-            variable=self.merge_export_var,
-            style="Card.TCheckbutton",
-        ).pack(side="left")
-
-        # PDF 页面：默认「跟随网页样式」，导出效果与浏览器打印完全一致 ——
-        # 老配置（没有这几个键）升级后行为不变，靠的就是这个默认值。
-        pdf = page("PDF 页面")
-        pdf_row = ttk.Frame(pdf, style="Card.TFrame")
-        pdf_row.pack(fill="x")
+    def _build_pdf(self, page: ttk.Frame) -> None:
+        settings = self.settings
+        fields = ttk.Frame(page, style="Card.TFrame")
+        fields.pack(fill="x")
         self._paper_keys = list(pdf_opts.PAPER_LABELS)
         self._orientation_keys = list(pdf_opts.ORIENTATION_LABELS)
         self._margin_keys = list(pdf_opts.MARGIN_PRESETS)
-
         self.pdf_paper_var = tk.StringVar(
-            value=_choice_text(
-                pdf_opts.PAPER_LABELS, settings.pdf_paper, pdf_opts.PAPER_LABELS["default"]
-            )
+            master=self,
+            value=_choice_text(pdf_opts.PAPER_LABELS, settings.pdf_paper, pdf_opts.PAPER_LABELS["default"])
         )
         self.pdf_orientation_var = tk.StringVar(
+            master=self,
             value=_choice_text(
-                pdf_opts.ORIENTATION_LABELS,
-                settings.pdf_orientation,
-                pdf_opts.ORIENTATION_LABELS["portrait"],
+                pdf_opts.ORIENTATION_LABELS, settings.pdf_orientation, pdf_opts.ORIENTATION_LABELS["portrait"]
             )
         )
         self.pdf_margin_var = tk.StringVar(
-            value=_choice_text(
-                pdf_opts.MARGIN_PRESETS, settings.pdf_margin, pdf_opts.MARGIN_PRESETS["default"]
-            )
+            master=self,
+            value=_choice_text(pdf_opts.MARGIN_PRESETS, settings.pdf_margin, pdf_opts.MARGIN_PRESETS["default"])
         )
-        for column, (text, variable, keys, labels, width) in enumerate(
+        for index, (text, variable, labels) in enumerate(
             (
-                ("纸张", self.pdf_paper_var, self._paper_keys, pdf_opts.PAPER_LABELS, 22),
-                (
-                    "方向",
-                    self.pdf_orientation_var,
-                    self._orientation_keys,
-                    pdf_opts.ORIENTATION_LABELS,
-                    8,
-                ),
-                ("页边距", self.pdf_margin_var, self._margin_keys, pdf_opts.MARGIN_PRESETS, 22),
+                ("纸张", self.pdf_paper_var, pdf_opts.PAPER_LABELS),
+                ("方向", self.pdf_orientation_var, pdf_opts.ORIENTATION_LABELS),
+                ("页边距", self.pdf_margin_var, pdf_opts.MARGIN_PRESETS),
             )
         ):
-            group = ttk.Frame(pdf_row, style="Card.TFrame")
-            group.grid(
-                row=column // 2, column=column % 2, sticky="w",
-                padx=(0, theme.gap(3)), pady=(theme.gap(1), 0),
-            )
-            ttk.Label(group, text=text, style="Card.TLabel").pack(anchor="w")
+            group = self._field(fields, index // 2, index % 2, text)
             ttk.Combobox(
-                group,
-                textvariable=variable,
-                values=[labels[key] for key in keys],
-                state="readonly",
-                width=width,
-            ).pack(anchor="w", pady=(theme.gap(0.5), 0))
+                group, textvariable=variable, values=list(labels.values()), state="readonly",
+                width=1, font=theme.font(),
+            ).pack(fill="x")
 
-        self.pdf_margin_mm_var = tk.StringVar(value=str(settings.pdf_margin_mm or ""))
-        mm_group = ttk.Frame(pdf_row, style="Card.TFrame")
-        mm_group.grid(row=1, column=1, sticky="w", pady=(theme.gap(1), 0))
-        ttk.Label(mm_group, text="自定义边距（毫米）", style="Card.TLabel").pack(anchor="w")
-        ttk.Entry(mm_group, textvariable=self.pdf_margin_mm_var, width=10).pack(
-            anchor="w", pady=(theme.gap(0.5), 0)
-        )
-
-        page_row = ttk.Frame(pdf, style="Card.TFrame")
-        page_row.pack(fill="x", pady=(theme.gap(1.5), 0))
-        scale_group = ttk.Frame(page_row, style="Card.TFrame")
-        scale_group.grid(row=0, column=0, sticky="w", padx=(0, theme.gap(3)))
-        ttk.Label(
-            scale_group,
-            text=f"缩放（{pdf_opts.SCALE_MIN:g}～{pdf_opts.SCALE_MAX:g}）",
-            style="Card.TLabel",
-        ).pack(anchor="w")
-        self.pdf_scale_var = tk.StringVar(value=_scale_text(settings.pdf_scale))
-        ttk.Entry(scale_group, textvariable=self.pdf_scale_var, width=10).pack(
-            anchor="w", pady=(theme.gap(0.5), 0)
-        )
-
-        pages_group = ttk.Frame(page_row, style="Card.TFrame")
-        pages_group.grid(row=0, column=1, sticky="w")
-        ttk.Label(pages_group, text="页码范围", style="Card.TLabel").pack(anchor="w")
-        self.pdf_pages_var = tk.StringVar(value=str(settings.pdf_page_ranges or ""))
-        ttk.Entry(pages_group, textvariable=self.pdf_pages_var, width=18).pack(
-            anchor="w", pady=(theme.gap(0.5), 0)
-        )
-
-        self.pdf_background_var = tk.BooleanVar(value=bool(settings.pdf_background))
+        self.pdf_margin_mm_var = tk.StringVar(master=self, value=str(settings.pdf_margin_mm or ""))
+        self.pdf_scale_var = tk.StringVar(master=self, value=_scale_text(settings.pdf_scale))
+        self.pdf_pages_var = tk.StringVar(master=self, value=str(settings.pdf_page_ranges or ""))
+        for index, (text, variable) in enumerate(
+            (
+                ("自定义边距（毫米）", self.pdf_margin_mm_var),
+                (f"缩放（{pdf_opts.SCALE_MIN:g}～{pdf_opts.SCALE_MAX:g}）", self.pdf_scale_var),
+                ("页码范围", self.pdf_pages_var),
+            ), start=3,
+        ):
+            group = self._field(fields, index // 2, index % 2, text)
+            ttk.Entry(group, textvariable=variable, width=1, font=theme.font()).pack(fill="x")
+        self._hint(page, "自定义边距优先于预设。缩放填 1 表示原始大小。页码可填 1-3,5，留空导出全部页面。")
+        ttk.Separator(page).pack(fill="x", pady=theme.gap(2))
+        self.pdf_background_var = tk.BooleanVar(master=self, value=bool(settings.pdf_background))
         ttk.Checkbutton(
-            pdf,
-            text="打印背景（网页底色与图片背景会印出来）",
-            variable=self.pdf_background_var,
-            style="Card.TCheckbutton",
-        ).pack(anchor="w", pady=(theme.gap(1.5), 0))
-        pdf_hint = ttk.Label(
-            pdf,
-            text=(
-                "「跟随网页样式」＝与浏览器打印效果一致；自定义边距留空时用左边的预设，"
-                "填了以它为准；页码范围留空表示全部页。这些设置只在导出 PDF 时生效。"
-            ),
-            style="CardMuted.TLabel",
-            wraplength=theme.gap(106),
-            justify="left",
-        )
-        pdf_hint.pack(fill="x", pady=(theme.gap(1), 0))
-
-        buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(theme.gap(3), 0))
-        ttk.Button(buttons, text="取消", style="Secondary.TButton", command=self.destroy).pack(
-            side="right", padx=(theme.gap(1), 0)
-        )
-        ttk.Button(buttons, text="保存设置", command=self._save).pack(side="right")
-        self.bind("<Escape>", lambda _event: self.destroy())
+            page, text="打印网页底色和背景图片", variable=self.pdf_background_var, style="Card.TCheckbutton",
+        ).pack(anchor="w")
 
     def _choose_cache(self) -> None:
         chosen = filedialog.askdirectory(title="选择缓存目录", parent=self)
@@ -460,11 +356,14 @@ class SettingsDialog(tk.Toplevel):
 
         settings = self.settings
         settings.proxy = self.proxy_var.get().strip()
+        if not isinstance(settings.extra, dict):
+            settings.extra = {}
+        settings.extra["prefer_classic"] = self.prefer_classic_var.get()
         settings.use_cache = bool(self.use_cache_var.get())
         settings.cache_dir = self.cache_var.get().strip()
         settings.filename_template = self.template_var.get().strip()
         settings.pdf_browser = self.browser_var.get().strip()
-        # 导出的正文字号：坏值（非数字、越界）保留原值，不把好设置抹掉。
+        # 正文字号无效或超出范围时保留原值。
         try:
             wanted = int(float(self.export_font_var.get()))
         except (TypeError, ValueError):
@@ -473,7 +372,7 @@ class SettingsDialog(tk.Toplevel):
             settings.export_font_size = wanted
         settings.skip_existing = bool(self.skip_existing_var.get())
         settings.merge_export = bool(self.merge_export_var.get())
-        # PDF 页面：写回的都是 pdf_opts 认得的取值键；坏值保留原值（不把好设置抹掉）。
+        # 下拉选项保存配置键，自定义输入无效时保留原值。
         settings.pdf_paper = _choice_key(
             pdf_opts.PAPER_LABELS, self._paper_keys, self.pdf_paper_var.get()
         )
@@ -505,9 +404,7 @@ class SettingsDialog(tk.Toplevel):
             settings.retries = max(0, min(10, int(float(self.retries_var.get()))))
         except (TypeError, ValueError):
             settings.retries = DEFAULT_RETRIES
-        # 并发抓页：填坏了就沿用原值，不要静默变成 1（用户会以为设置没保存）。
-        # 这里不吃 "2.5" 这类写法：Spinbox 里给的就是整数，带小数说明填错了，
-        # 静默截成 2 反而让人以为存进去的是 2.5。
+        # 并发页数只接受整数，超出范围时取边界值，其他输入保留原值。
         try:
             settings.page_workers = max(
                 1, min(PAGE_WORKERS_MAX, int(str(self.page_workers_var.get()).strip()))
@@ -515,6 +412,6 @@ class SettingsDialog(tk.Toplevel):
         except (TypeError, ValueError):
             pass
 
-        # v0.13.53：把写盘结果记下来 —— 写不进去时外面那句「设置已保存」就是假话。
+        # 调用方根据实际写入结果提示保存状态。
         self.saved = bool(settings.save())
         self.destroy()

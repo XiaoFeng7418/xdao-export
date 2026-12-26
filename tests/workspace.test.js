@@ -1,0 +1,199 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+const source = readFileSync(join(__dirname, "../xdao/web/workspace.js"), "utf8");
+const click = button => button.onclick({preventDefault() {}});
+
+async function workspace() {
+  const controls = {}, calls = [], notices = [];
+  function $(selector) {
+    if (selector === "#advanced input:invalid") return null;
+    return controls[selector] ??= {
+      elements: [], dataset: {}, close() {}, replaceChildren() {},
+      reportValidity: () => true, removeAttribute(name) { delete this[name]; }
+    };
+  }
+  $("#thread").value = "1001";
+  $("#status").hidden = true;
+  const cutoff = { name: "until_thread_id", value: "" };
+  $("#export").elements.push(cutoff);
+  $("#export").elements.until_thread_id = cutoff;
+  const api = {desktop: action => {
+    calls.push(action);
+    if (action === "init") return {result:{settings:{}, targets:[]}};
+    if (action === "poll") return {result:{events:[], running:false, done:500, total:500,
+      message:"上次结果", warning:true, suggest_login:true}};
+    return {result:{started:true}};
+  }};
+  const context = { $, window:{pywebview:{api}}, reading:null,
+    notify(text) { notices.push(text); $("#toast").hidden = false; },
+    dismissNotice() { $("#toast").hidden = true; },
+    icon() {}, formatChanged() {}, showActiveOptions() {}, tab() {}, showPreview() {} };
+  await vm.runInNewContext(source + "\nconnect()", context);
+  return {$, api, calls, notices};
+}
+
+for (const id of ["start", "preview"]) {
+  test(id + " 等待启动确认时清空进度，拒绝后恢复上次结果", async () => {
+    const {$, api, calls, notices} = await workspace();
+    await click($("#start"));
+    assert.equal($("progress").value, 500);
+    assert.equal($("#relogin").hidden, false);
+    let finish;
+    api.desktop = action => {
+      calls.push(action);
+      if (!finish) return new Promise(resolve => { finish = resolve; });
+      return {error:"重复请求"};
+    };
+    const task = click($("#" + id));
+    assert.equal($("#status").hidden, false);
+    assert.equal($("progress").hidden, false);
+    assert.equal($("progress").value, undefined);
+    assert.equal($("output").textContent, "正在准备…");
+    assert.equal($("output").dataset.level, undefined);
+    assert.ok($("#relogin").hidden && $("#cancel").hidden && $("#cancel").disabled);
+    assert.ok($("#start").disabled && $("#preview").disabled);
+    await click($("#start"));
+    await click($("#cancel"));
+    assert.deepEqual(calls, ["init", "export", "poll", id === "start" ? "export" : "preview"]);
+    if (id === "preview") {
+      $("#thread").value = "1002";
+      $("#thread").oninput();
+      assert.equal($("output").textContent, "正在准备…");
+    }
+    finish({error:"无法启动"});
+    await task;
+    assert.deepEqual(notices, ["无法启动"]);
+    assert.equal($("output").textContent, id === "preview" ? "上次导出 · 上次结果" : "上次结果");
+    assert.equal($("output").dataset.level, "warn");
+    assert.equal($("#relogin").hidden, id === "preview");
+    assert.ok($("progress").hidden && $("#cancel").hidden);
+    assert.ok(!$("#start").disabled && !$("#preview").disabled && !$("#relogin").disabled);
+  });
+}
+
+test("首次请求未获启动确认时不轮询，恢复初始状态", async () => {
+  const {$, api, calls, notices} = await workspace();
+  api.desktop = action => {
+    calls.push(action);
+    return {result:{started:false}};
+  };
+  await click($("#preview"));
+  assert.deepEqual(calls, ["init", "preview"]);
+  assert.equal(notices.length, 1);
+  assert.ok($("#status").hidden && $("#cancel").hidden && !$("#start").disabled);
+});
+
+test("拒绝后立即重试只清除旧提示，新错误仍可见", async () => {
+  const {$, api, notices} = await workspace();
+  api.desktop = () => ({error:"首次失败"});
+  await click($("#start"));
+  assert.equal($("#toast").hidden, false);
+  let finish;
+  api.desktop = () => new Promise(resolve => { finish = resolve; });
+  const task = click($("#preview"));
+  assert.equal($("#toast").hidden, true);
+  finish({error:"预览失败"});
+  await task;
+  assert.equal($("#toast").hidden, false);
+  assert.deepEqual(notices, ["首次失败", "预览失败"]);
+});
+
+test("同步确认后可取消一次，任务结束后停止接受取消", async () => {
+  const {$, api, calls} = await workspace();
+  let finish;
+  api.desktop = action => {
+    calls.push(action);
+    if (action === "poll") return new Promise(resolve => { finish = resolve; });
+    return {result:{started:true}};
+  };
+  const task = click($("#start"));
+  await new Promise(setImmediate);
+  assert.ok(!$("#cancel").hidden && !$("#cancel").disabled);
+  await click($("#cancel"));
+  await click($("#cancel"));
+  finish({result:{events:[], running:false, cancelled:true, message:"已取消"}});
+  await task;
+  await click($("#cancel"));
+  assert.deepEqual(calls, ["init", "export", "poll", "cancel"]);
+  assert.equal($("output").textContent, "已取消");
+  assert.ok($("#cancel").hidden && !$("#start").disabled);
+});
+
+for (const error of [null, "取消请求失败"]) {
+  test("任务先结束时，迟到的取消请求不会影响下一次预览（" + (error || "成功") + "）", async () => {
+    const {$, api, calls, notices} = await workspace();
+    let finishPoll, finishCancel, active = null, cancelTarget;
+    api.desktop = action => {
+      calls.push(action);
+      if (action === "poll") return new Promise(resolve => {
+        finishPoll = () => {
+          active = null;
+          resolve({result:{events:[], running:false, message:"已完成"}});
+        };
+      });
+      if (action === "cancel") return new Promise(resolve => {
+        finishCancel = () => {
+          cancelTarget = active;
+          resolve(error ? {error} : {result:null});
+        };
+      });
+      active = action;
+      return {result:{started:true}};
+    };
+    const first = click($("#start"));
+    await new Promise(setImmediate);
+    const cancel = click($("#cancel"));
+    finishPoll();
+    await new Promise(setImmediate);
+    assert.equal($("output").textContent, "已完成");
+    assert.ok($("#cancel").hidden && $("progress").hidden);
+    assert.ok($("#start").disabled && $("#preview").disabled && $("#watch").disabled);
+    const early = click($("#preview"));
+    await new Promise(setImmediate);
+    finishCancel();
+    await Promise.all([first, cancel]);
+    assert.equal(cancelTarget, null);
+    await early;
+    assert.deepEqual(calls, ["init", "export", "poll", "cancel"]);
+    assert.deepEqual(notices, []);
+    assert.ok(!$("#start").disabled && !$("#preview").disabled && $("#cancel").disabled);
+    const second = click($("#preview"));
+    await new Promise(setImmediate);
+    assert.ok(!$("#cancel").hidden && !$("#cancel").disabled);
+    finishPoll();
+    await second;
+    assert.deepEqual(calls, ["init", "export", "poll", "cancel", "preview", "poll"]);
+  });
+}
+
+test("任务运行中取消请求失败，可再次取消并启动下一任务", async () => {
+  const {$, api, calls, notices} = await workspace();
+  let finishPoll, attempts = 0;
+  api.desktop = action => {
+    calls.push(action);
+    if (action === "poll") return new Promise(resolve => { finishPoll = resolve; });
+    if (action === "cancel" && ++attempts === 1) return Promise.reject(new Error("取消请求失败"));
+    return {result:{started:true}};
+  };
+  const task = click($("#start"));
+  await new Promise(setImmediate);
+  await click($("#cancel"));
+  assert.deepEqual(notices, ["取消请求失败"]);
+  assert.ok(!$("#cancel").disabled && $("#start").disabled);
+  await click($("#cancel"));
+  assert.ok($("#cancel").disabled);
+  finishPoll({result:{events:[], running:false, cancelled:true, message:"已取消"}});
+  await task;
+  assert.deepEqual(calls, ["init", "export", "poll", "cancel", "cancel"]);
+  assert.ok(!$("#start").disabled && !$("#preview").disabled);
+  const next = click($("#start"));
+  await new Promise(setImmediate);
+  finishPoll({result:{events:[], running:false, message:"导出完成"}});
+  await next;
+  assert.equal($("output").textContent, "导出完成");
+  assert.equal($("#toast").hidden, true);
+});

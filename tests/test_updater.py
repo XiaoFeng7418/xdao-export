@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -503,22 +505,117 @@ def test_apply_update_says_so_when_the_new_version_will_not_start(
 # ---------------------------------------------------------------- 收尾
 
 
-def test_cleanup_backups_removes_only_old_leftovers(tmp_path: Path) -> None:
-    live = make_live_dir(tmp_path)
-    fresh = tmp_path / f"{live.name}{updater.BACKUP_SUFFIX}20261001-090000"
-    stale = tmp_path / f"{live.name}{updater.BACKUP_SUFFIX}20260901-090000"
-    unrelated = tmp_path / "别动我"
-    for path in (fresh, stale, unrelated):
-        path.mkdir()
-        (path / "x").write_text("x", encoding="utf-8")
+def _old_backup(live: Path, stamp: str = "20000101-090000") -> Path:
+    backup = make_live_dir(live.parent, name=f"{live.name}{updater.BACKUP_SUFFIX}{stamp}")
     old = time.time() - updater.BACKUP_KEEP_SECONDS - 60
-    os.utime(stale, (old, old))
+    os.utime(backup, (old, old))
+    return backup
+
+
+def test_cleanup_backups_removes_only_old_leftovers(tmp_path: Path) -> None:
+    live = make_live_dir(tmp_path, name="我的 X 岛导出")
+    stale = _old_backup(live)
+    fresh = _old_backup(live, "20000102-090000")
+    os.utime(fresh, None)
+    unrelated = _old_backup(tmp_path / "其他程序")
 
     removed = updater.cleanup_backups(live)
 
     assert removed == [stale]
-    assert fresh.exists(), "刚换下来的备份要留着，用户还能回退"
-    assert unrelated.exists()
+    assert not stale.exists()
+    assert (fresh / updater.LAUNCHER_NAME).is_file()
+    assert (unrelated / updater.LAUNCHER_NAME).is_file()
+
+
+def test_cleanup_backups_requires_exact_install_name_and_timestamp(artifacts_dir: Path) -> None:
+    live = make_live_dir(artifacts_dir)
+    others = [
+        _old_backup(live.with_name(live.name + "-copy")),
+        _old_backup(live.with_name("other-" + live.name)),
+        _old_backup(live, "20000101-090000.notes"),
+        _old_backup(live, "20000230-090000"),
+        _old_backup(live, "20000101-255959"),
+        _old_backup(live, "200011-090000"),
+        _old_backup(live, "20000101-０９００００"),
+    ]
+
+    assert updater.cleanup_backups(live) == []
+    assert all((path / updater.LAUNCHER_NAME).exists() for path in others)
+
+
+def test_cleanup_backups_requires_a_packaged_app(artifacts_dir: Path) -> None:
+    live = make_live_dir(artifacts_dir)
+    no_exe = _old_backup(live)
+    (no_exe / updater.LAUNCHER_NAME).unlink()
+    no_runtime = _old_backup(live, "20000102-090000")
+    (no_runtime / "_internal").rename(no_runtime / "other")
+    wrong_types = _old_backup(live, "20000103-090000")
+    (wrong_types / updater.LAUNCHER_NAME).rename(wrong_types / "file")
+    (wrong_types / updater.LAUNCHER_NAME).mkdir()
+
+    assert updater.cleanup_backups(live, keep_seconds=0) == []
+    assert all(path.is_dir() for path in (no_exe, no_runtime, wrong_types))
+
+
+def test_cleanup_backups_requires_an_installed_app(artifacts_dir: Path) -> None:
+    live = artifacts_dir / "源码目录"
+    live.mkdir()
+    backup = _old_backup(live)
+
+    assert updater.cleanup_backups(live) == []
+    assert (backup / updater.LAUNCHER_NAME).exists()
+
+
+def test_cleanup_backups_keeps_a_new_backup_of_an_old_install(artifacts_dir: Path) -> None:
+    live = make_live_dir(artifacts_dir)
+    plan = updater.plan_upgrade(target=live, frozen=True, writable=lambda _: True)
+    backup = updater.swap_in(make_payload_dir(artifacts_dir), plan)
+    # 目录改名后可能保留安装时的修改时间。
+    old = time.time() - updater.BACKUP_KEEP_SECONDS - 60
+    os.utime(backup, (old, old))
+
+    assert updater.cleanup_backups(live) == []
+    assert (backup / updater.LAUNCHER_NAME).read_text(encoding="utf-8") == "old exe"
+
+
+@pytest.mark.parametrize(
+    ("part", "junction"),
+    [("", False), ("", True), (updater.LAUNCHER_NAME, False), ("_internal", True)],
+)
+def test_cleanup_backups_skips_links(artifacts_dir: Path, monkeypatch, part: str, junction: bool) -> None:
+    live = make_live_dir(artifacts_dir)
+    backup = _old_backup(live)
+    linked = backup / part
+    lstat = Path.lstat
+
+    def linked_stat(path: Path):
+        if path == linked:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR if junction else stat.S_IFLNK,
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT if junction else 0,
+                st_mtime=0,
+            )
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", linked_stat)
+    assert updater.cleanup_backups(live) == []
+    assert backup.is_dir()
+
+
+def test_cleanup_backups_skips_unreadable_metadata(artifacts_dir: Path, monkeypatch) -> None:
+    live = make_live_dir(artifacts_dir)
+    locked = _old_backup(live)
+    stale = _old_backup(live, "20000102-090000")
+    lstat = Path.lstat
+
+    def denied(path: Path):
+        if path == locked / updater.LAUNCHER_NAME:
+            raise PermissionError(path)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    assert updater.cleanup_backups(live) == [stale]
+    assert locked.exists()
 
 
 def test_cleanup_backups_survives_a_missing_parent(tmp_path: Path) -> None:
@@ -681,7 +778,7 @@ def test_is_frozen_is_false_when_running_from_source() -> None:
 def test_can_write_dir_returns_true_and_leaves_no_probe(tmp_path: Path) -> None:
     """能写就返回真，并且把探针文件删掉（别在用户目录里留垃圾）。"""
     assert updater.can_write_dir(tmp_path) is True
-    assert list(tmp_path.glob(".xdao-write-probe-*")) == []
+    assert not list(tmp_path.iterdir())
 
 
 def test_can_write_dir_returns_false_when_the_probe_cannot_be_written(
@@ -692,7 +789,7 @@ def test_can_write_dir_returns_false_when_the_probe_cannot_be_written(
     def refuse(self, *args, **kwargs):  # noqa: ANN001
         raise PermissionError(13, "拒绝访问")
 
-    monkeypatch.setattr(Path, "write_text", refuse)
+    monkeypatch.setattr(Path, "open", refuse)
 
     assert updater.can_write_dir(tmp_path) is False
 
@@ -772,19 +869,18 @@ def test_extract_payload_wraps_an_oserror_from_the_zip_reader(tmp_path: Path, mo
 def test_cleanup_backups_keeps_going_when_a_directory_cannot_be_removed(
     tmp_path: Path, monkeypatch
 ) -> None:
-    install = tmp_path / "xdao-export-v1.0.0"
-    install.mkdir()
-    old = tmp_path / f"{install.name}{updater.BACKUP_SUFFIX}20200101-000000"
-    old.mkdir()
-    stamp = time.time() - updater.BACKUP_KEEP_SECONDS - 60
-    os.utime(old, (stamp, stamp))
+    install = make_live_dir(tmp_path)
+    old = _old_backup(install)
+    attempts = []
 
-    def refuse(_path) -> None:
+    def refuse(path) -> None:
+        attempts.append(path)
         raise OSError("被占用")
 
     monkeypatch.setattr(updater.shutil, "rmtree", refuse)
 
     assert updater.cleanup_backups(install, keep_seconds=updater.BACKUP_KEEP_SECONDS) == []
+    assert attempts == [old]
     assert old.exists()
 
 

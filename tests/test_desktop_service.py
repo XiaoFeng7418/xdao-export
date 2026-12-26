@@ -9,10 +9,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from xdao import cancel
 from xdao.cache import CachedThread, ThreadMeta
 from xdao.client import Post
 from xdao.desktop import options, tasks
 from xdao.desktop.service import Service, Task
+from xdao.exporters import PdfBuilder, PdfError
 from xdao.settings import AppSettings
 from xdao.sites import ThreadPage
 from xdao.watcher import WatchResult
@@ -60,6 +62,80 @@ def test_init_and_logs_only_expose_public_fields(desktop):
     assert len(events) == 1 and 'private' not in events[0][3] and len(events[0][3]) == 1024
 
 
+@pytest.mark.parametrize('remember', [False, True])
+def test_login_reuses_native_client_without_exposing_or_implicitly_saving_it(desktop, monkeypatch, remember):
+    desktop.settings.userhash = 'previous-private'
+    desktop.settings.proxy = 'local-proxy'
+    desktop.settings.save()
+    clients, calls = [], []
+
+    def login(client, settings):
+        assert settings.userhash is None and settings.proxy == 'local-proxy'
+        clients.append(client)
+        return 'current-private', remember
+
+    def preview(settings, entry, *, client):
+        calls.append(('preview', settings.userhash, client))
+        return dict(id=entry)
+
+    def run(settings, entries, directory, pinned, task):
+        calls.append((task.kind, settings.userhash, task.client))
+        task.log('current-private local-proxy')
+        task.update(workers=1)
+
+    desktop.login = login
+    monkeypatch.setattr(tasks, 'preview', preview)
+    monkeypatch.setattr(tasks, 'export', run)
+    monkeypatch.setattr(tasks, 'monitor', run)
+    status = result(desktop, 'login')
+    assert status == dict(signed_in=True, temporary_login=not remember)
+    assert not desktop.switch_to_classic and not desktop.closing
+    result(desktop, 'preferences', options={'timeout': 31}, mode='light')
+    result(desktop, 'add', text='1000', options={})
+    for action in ['preview', 'export', 'once', 'watch']:
+        result(desktop, action, text='1000', options={})
+        state = join(desktop)
+        assert not state.get('failed') and calls[-1] == (action, 'current-private', clients[0])
+        public = json.dumps([state, result(desktop, 'init')])
+        assert 'private' not in public and 'local-proxy' not in public
+    data = json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))
+    assert data['userhash'] == ('current-private' if remember else 'previous-private')
+    assert data['page_workers'] == 1 and data['timeout'] == 31
+
+
+def test_reopening_native_login_cancel_and_failure_keep_active_client(desktop, monkeypatch):
+    desktop.login = lambda *args: ('temporary-private', False)
+    status = result(desktop, 'login')
+    client = desktop._client
+    assert not desktop.settings.config_path.exists()
+
+    def fail(candidate, settings):
+        assert candidate is not client
+        raise OSError('private dialog details')
+
+    desktop.login = lambda *args: None
+    assert result(desktop, 'login') is None
+    desktop.login = fail
+    assert 'private' not in desktop.command('login', {})['error']
+    desktop.login = lambda *args: ('', True)
+    assert 'error' in desktop.command('login', {})
+    desktop.login = lambda *args: ('another-private', True)
+    monkeypatch.setattr(AppSettings, 'save', lambda settings: False)
+    assert '设置写入失败' in desktop.command('login', {})['error']
+    assert desktop._client is client and desktop._login_status() == status
+    assert not desktop.settings.config_path.exists()
+
+
+def test_login_refuses_web_input_and_shutdown(desktop):
+    assert 'error' in desktop.command('login', {})
+    calls = []
+    desktop.login = lambda *args: calls.append(True)
+    assert 'error' in desktop.command('login', {'value': 'ignored'})
+    result(desktop, 'classic')
+    assert '等待' in desktop.command('login', {})['error']
+    assert not calls
+
+
 def test_appearance_and_preferences_preserve_unknown_fields(desktop):
     desktop.settings.extra = {'existing': 41}
     desktop.settings.userhash = 'local-only'
@@ -103,6 +179,31 @@ def test_preview_one_page_respects_scope_and_does_not_write(desktop, monkeypatch
     assert len(state['preview']['posts']) == 1
     assert state['preview']['posts'][0]['text'] == '正文\n正文'
     assert not list(desktop.directory.iterdir())
+
+
+def test_cancelled_preview_discards_late_results_and_allows_retry(desktop, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def delayed(settings, entry):
+        started.set()
+        assert release.wait(5)
+        return dict(id=entry)
+
+    monkeypatch.setattr(tasks, 'preview', delayed)
+    result(desktop, 'preview', text='1000', options={})
+    try:
+        assert started.wait(5)
+        result(desktop, 'cancel')
+    finally:
+        release.set()
+    state = join(desktop)
+    assert state['cancelled'] and not state.get('failed') and 'preview' not in state
+    assert state['message'] == '已取消' and state['events'][-1][2:] == ('warn', '已取消')
+
+    result(desktop, 'preview', text='1001', options={})
+    retry = join(desktop)
+    assert retry['preview']['id'] == '1001' and not retry.get('cancelled')
+    assert retry['message'] == '预览已就绪' and not retry['events']
 
 
 @pytest.mark.parametrize('cutoff,expected', [('1001', '1001'), ('https://www.nmbxd.com/t/1000', '1000')])
@@ -163,6 +264,7 @@ def test_real_offline_export_and_inclusive_cutoff(desktop, monkeypatch, fmt, ext
 def test_merged_export_report_and_worker_fallback(desktop, monkeypatch):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
+        item.truncated = True
         item.retry_note = '达到页数上限'
         fetcher.page_workers = 1
         assert kwargs['max_pages'] == 2
@@ -180,6 +282,7 @@ def test_merged_export_report_and_worker_fallback(desktop, monkeypatch):
 def test_merged_images_are_not_counted_as_an_extra_thread(desktop, monkeypatch):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
+        item.truncated = True
         item.retry_note = '达到页数上限'
         return item
 
@@ -204,6 +307,7 @@ def test_merged_images_are_not_counted_as_an_extra_thread(desktop, monkeypatch):
 def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypatch, merge):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
+        item.truncated = True
         item.retry_note = '达到页数上限'
         return item
 
@@ -215,8 +319,44 @@ def test_desktop_skip_keeps_old_file_out_of_incomplete_report(desktop, monkeypat
     monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', partial)
     result(desktop, 'export', text='1000\n1001', options=opts)
     state = join(desktop)
-    assert '不完整' not in state['message'] and '跳过' in state['message']
+    assert not state['failed'] and not state['incomplete'] and not state.get('suggest_login')
+    assert '全部跳过' in state['message'] and '2 个串' in state['message'] and '未更新' in state['message']
+    assert '不完整' not in state['message'] and '取消「跳过已有」' in state['message']
+    assert state['events'][-1][2:] == ('info', state['message'])
     assert not list(desktop.directory.glob('导出报告-*.txt'))
+
+
+@pytest.mark.parametrize('skip', [True, False])
+def test_merge_omits_failed_threads_without_overwriting_the_survivor(desktop, monkeypatch, skip):
+    def fail_first(fetcher, entry, **kwargs):
+        if entry != '1001':
+            raise OSError('unavailable')
+        return fetched(fetcher, entry)
+
+    original = desktop.directory / '标题1001.html'
+    original.write_bytes(b'complete')
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fail_first)
+    result(desktop, 'export', text='1000\n1001\nhttps://bog.ac/t/1000', options={
+        'format_key': 'html', 'merge_export': True, 'skip_existing': skip,
+    })
+    state = join(desktop)
+    assert original.read_bytes() == b'complete' and not state['failed']
+    assert state['warning']
+    assert state['done'] == state['total'] == 3 and '失败 2 个' in state['message']
+    assert state['incomplete'] is not skip
+    logs = '\n'.join(event[3] for event in state['events'])
+    assert '合并完成' not in logs and 'B岛 No.1000' in logs
+    if skip:
+        assert '跳过' in state['message'] and '不完整' not in state['message'] and '全部跳过' not in state['message']
+        assert not list(desktop.directory.glob('导出报告-*.txt'))
+        return
+    assert '合并文件不完整' in state['message'] and '缺图' not in logs
+    copy = desktop.directory / '标题1001（未完整）.html'
+    assert copy.is_file() and copy.name in logs
+    report, = desktop.directory.glob('导出报告-*.txt')
+    text = report.read_text(encoding='utf-8')
+    assert copy.name in text and 'No.1000、B岛 No.1000' in text
+    assert '缺页：' not in text and '合并文件有缺图' not in text
 
 
 def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
@@ -229,7 +369,133 @@ def test_failure_on_one_thread_does_not_abort_batch(desktop, monkeypatch):
     result(desktop, 'export', text='1000\n1001', options={'format_key': 'txt'})
     state = join(desktop)
     assert '成功 1 个串，失败 1 个' in state['message']
+    assert state['warning'] and not state['failed'] and not state['incomplete']
     assert any(level == 'error' for _, _, level, _ in state['events'])
+
+
+@pytest.mark.parametrize('merge', [False, True])
+@pytest.mark.parametrize('skip', [False, True])
+def test_pdf_fallback_warns_even_when_reusing_an_existing_html(desktop, monkeypatch, merge, skip):
+    def unavailable(*args, **kwargs):
+        raise PdfError('offline')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    monkeypatch.setattr(PdfBuilder, 'render_pdf', unavailable)
+    options = {'format_key': 'pdf', 'merge_export': merge, 'skip_existing': skip, 'image_mode': 'drop'}
+    if skip:
+        result(desktop, 'export', text='1000\n1001', options={**options, 'format_key': 'html'})
+        assert not join(desktop).get('warning')
+    result(desktop, 'export', text='1000\n1001', options=options)
+    state = join(desktop)
+    assert not state['failed'] and not state['incomplete'] and state['warning']
+    assert state['done'] == state['total'] == 2
+    files = 1 if merge else 2
+    assert len(list(desktop.directory.glob('*.html'))) == files
+    assert not list(desktop.directory.glob('*.pdf'))
+    assert 'PDF 渲染失败' in state['message']
+    if skip:
+        assert '成功 0 个串' in state['message'] and '跳过已有成品 2 个串' in state['message']
+        assert f'跳过已有 HTML {files} 份' in state['message'] and '改存' not in state['message']
+    else:
+        assert '成功 2 个串' in state['message'] and f'改存 HTML {files} 份' in state['message']
+    assert not any(level == 'ok' for _, _, level, _ in state['events'])
+    assert state['events'][-1][2:] == ('warn', state['message'])
+
+
+def test_cancel_keeps_the_warning_when_html_was_already_saved(desktop, monkeypatch):
+    def fetch(fetcher, entry, **kwargs):
+        if entry == '1001':
+            raise cancel.ExportCancelled
+        return fetched(fetcher, entry)
+
+    def unavailable(*args, **kwargs):
+        raise PdfError('offline')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(PdfBuilder, 'render_pdf', unavailable)
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'pdf', 'image_mode': 'drop'})
+    state = join(desktop)
+    assert state['cancelled'] and not state.get('failed') and not state.get('incomplete')
+    assert state['warning'] and '已取消' in state['message'] and '改存 HTML 1 份' in state['message']
+    assert state['events'][-1][2:] == ('warn', state['message'])
+
+
+@pytest.mark.parametrize('stop_at', [
+    'next_fetch', 'no_report', 'after_report', 'encoding_error', 'report_error', 'error_during_cancel',
+])
+def test_interruption_preserves_warning_for_written_copy(desktop, monkeypatch, stop_at):
+    original = desktop.directory / '1000.html'
+    original.write_bytes(b'keep')
+    write_report = tasks.write_report
+
+    def fetch(fetcher, entry, **kwargs):
+        if entry == '1001':
+            for _ in range(510):
+                desktop.task.log('下一项')
+            raise cancel.ExportCancelled
+        item = fetched(fetcher, entry)
+        item.meta.pages = 100
+        item.truncated = True
+        item.failed_pages = [101]
+        return item
+
+    def report(output, entries):
+        if stop_at == 'no_report':
+            raise OSError('写入受限')
+        if stop_at == 'encoding_error':
+            entries[0].title = '\ud800'
+        path = write_report(output, entries)
+        if stop_at in ('after_report', 'error_during_cancel'):
+            result(desktop, 'cancel')
+        if stop_at in ('report_error', 'error_during_cancel'):
+            raise RuntimeError('报告处理异常')
+        return path
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(tasks, 'write_report', report)
+    batch = stop_at in ('next_fetch', 'no_report')
+    text = '1000\n1001' if batch else '1000'
+    result(desktop, 'export', text=text, options={'format_key': 'html', 'filename_template': '{id}'})
+    state = join(desktop)
+    assert original.read_bytes() == b'keep'
+    assert (desktop.directory / '1000（未完整）.html').is_file()
+    if stop_at in ('no_report', 'encoding_error'):
+        assert not list(desktop.directory.glob('导出报告-*.txt'))
+    else:
+        report_path, = desktop.directory.glob('导出报告-*.txt')
+        assert '1000（未完整）.html' in report_path.read_text(encoding='utf-8')
+    assert not state.get('failed') and state['warning'], state
+    assert state['incomplete'] and '不完整' in state['message']
+    assert '不完整' in state['events'][-1][3]
+    if not batch:
+        assert '第 101 页' in state['message']
+    if stop_at in ('report_error', 'encoding_error'):
+        assert not state.get('cancelled') and state['done'] == state['total'] == 1
+    else:
+        assert state['cancelled'] and '已取消' in state['message']
+    if stop_at in ('no_report', 'encoding_error', 'report_error', 'error_during_cancel'):
+        warning, = (event for event in state['events'] if '报告写入失败' in event[3])
+        assert warning[2] == 'warn' and '1000（未完整）.html' in warning[3]
+
+
+@pytest.mark.parametrize('error', [cancel.ExportCancelled, OSError])
+def test_interrupted_merge_does_not_claim_that_a_pending_file_was_saved(desktop, monkeypatch, error):
+    def fetch(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.truncated = True
+        item.failed_pages = [2]
+        return item
+
+    def fail(*args, **kwargs):
+        raise error('没有写入')
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(tasks, 'create_exporter', lambda *a, **k: SimpleNamespace(supports_merge=True, save_many=fail))
+    result(desktop, 'export', text='1000\n1001', options={'format_key': 'html', 'merge_export': True})
+    state = join(desktop)
+    assert state.get('cancelled') or state.get('failed')
+    assert not state.get('incomplete') and '已保存' not in state['message']
+    assert not list(desktop.directory.glob('导出报告-*.txt'))
 
 
 def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
@@ -244,12 +510,29 @@ def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
     assert started.wait(3)
     try:
         result(desktop, 'cancel')
-        for action in ('watch', 'export', 'folder', 'add', 'classic'):
+        for action in ('watch', 'export', 'folder', 'add', 'classic', 'login'):
             assert '等待' in desktop.command(action, {})['error']
     finally:
         release.set()
     assert join(desktop)['cancelled']
     assert not desktop.busy
+
+
+def test_unreadable_config_allows_temporary_export_folder(desktop, monkeypatch):
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
+    desktop.settings.load_failed = True
+    original, path = desktop.directory, desktop.settings.config_path
+    path.write_bytes(b'{')
+    folder = original / 'chosen'
+    folder.mkdir()
+    desktop.choose = lambda action: folder
+    assert result(desktop, 'folder') == str(folder) and desktop.pinned
+    assert desktop.settings.output_dir == str(folder) and desktop.settings.load_failed
+    result(desktop, 'export', text='1000', options={'format_key': 'html', 'image_mode': 'drop'})
+    state = join(desktop)
+    assert state['done'] == 1 and len(list(folder.glob('*.html'))) == 1
+    assert not list(original.glob('*.html')) and path.read_bytes() == b'{'
+    assert '读取失败' in str(state['events'])
 
 
 def test_pickers_use_native_choices_and_preserve_folder(desktop):
@@ -265,6 +548,27 @@ def test_pickers_use_native_choices_and_preserve_folder(desktop):
     assert opened == [str(path.parent.resolve())]
 
 
+@pytest.mark.parametrize('kind', ['once', 'watch'])
+def test_watch_applies_and_persists_cache_choice_without_export(desktop, monkeypatch, kind):
+    cache = desktop.directory / 'cache'
+    desktop.settings.cache_dir = str(cache)
+    result(desktop, 'add', text='7001', options={})
+    calls = []
+
+    def check(client, target, output, *args, **kwargs):
+        calls.append((kwargs.get('use_cache'), kwargs['cache_dir'], client.image_cache_dir))
+        return WatchResult(target)
+
+    monkeypatch.setattr(tasks.watcher, 'check_once' if kind == 'once' else 'watch_forever', check)
+    for enabled in (False, True):
+        result(desktop, kind, options={'use_cache': enabled, 'notify': False})
+        assert not join(desktop).get('failed')
+        assert calls == [(enabled, cache, cache / 'images' if enabled else None)]
+        calls.clear()
+        assert result(desktop, 'init')['settings']['use_cache'] is enabled
+        assert json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))['use_cache'] is enabled
+
+
 def test_watch_two_manual_checks_do_not_rewrite_the_same_file(desktop, monkeypatch):
     from tests.test_cache import build_three_page_api
 
@@ -277,6 +581,48 @@ def test_watch_two_manual_checks_do_not_rewrite_the_same_file(desktop, monkeypat
         state = join(desktop)
         assert state['done'] == 1 and expected in str(state['events']), state
     assert len(api.requests) == 4 and api.requests[-1] == (7001, 1)
+
+
+def test_watch_list_cutoff_filters_only_new_entries(desktop):
+    result(desktop, 'add', text='1009', options={})
+    state = result(desktop, 'add', text='1002\n1001\n1000\nhttps://bog.ac/t/1001\nhttps://bog.ac/t/1002',
+                   options={'until_thread_id': 'https://www.nmbxd.com/t/1001'})
+    assert '新增 3 条监控' in state['note'] and '按截止串号跳过 2 个串' in state['note']
+    assert len(state['targets']) == 4
+    saved = json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))
+    assert [t['url_or_id'] for t in saved['watch_targets']] == ['1009', '1001', '1000', 'https://bog.ac/t/1001']
+
+
+@pytest.mark.parametrize('raw', ['1001.5', '1001页', 'https://bog.ac/t/1001.5', '-1', '1' * 4097])
+def test_invalid_cutoff_does_not_change_watch_list(desktop, raw):
+    reply = desktop.command('add', dict(text='1001\n1002', options={'until_thread_id': raw}))
+    assert '截止串号' in reply.get('error', '')
+    assert reply.get('field') == 'until_thread_id'
+    assert not desktop.settings.watch_targets and not desktop.settings.config_path.exists()
+
+
+def test_zero_cutoff_keeps_all_entries(desktop):
+    state = result(desktop, 'add', text='1001\n1002', options={'until_thread_id': '0'})
+    assert len(state['targets']) == 2
+
+
+def test_watch_list_empty_range_does_not_save(desktop):
+    reply = desktop.command('add', dict(text='1002\n1003', options={'until_thread_id': '1001'}))
+    assert '截止范围内没有可添加的串' in reply['error']
+    assert 'field' not in reply
+    assert not desktop.settings.watch_targets
+    assert not desktop.settings.config_path.exists()
+
+
+def test_watch_list_separates_and_labels_page_limits(desktop):
+    result(desktop, 'add', text='7001', options={'max_pages': 0})
+    for value in ('7001', 'https://www.nmbxd1.com/t/7001'):
+        state = result(desktop, 'add', text=value, options={'max_pages': 1})
+        assert len(state['targets']) == 2
+        full, short = state['targets']
+        assert '最多' not in full and '最多 1 页' in short
+    assert result(desktop, 'init')['targets'] == [full, short]
+    assert result(desktop, 'remove', index=1)['targets'] == [full]
 
 
 def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
@@ -301,9 +647,146 @@ def test_watch_list_round_trip_and_one_check(desktop, monkeypatch):
     assert sorted(calls) == [('bog', 'txt', True), ('xdao', 'txt', True)]
 
 
-def test_cancel_single_watch_check_reaches_active_target(desktop, monkeypatch):
-    from xdao import cancel
+def test_watch_list_keeps_original_indices_and_exports_only_valid_rules(desktop):
+    from tests.test_settings import load_config
 
+    legacy = {'url_or_id': '1000', 'image_mode': 'dir', 'max_pages': 'old'}
+    bad = {'url_or_id': '1001', 'site': 'private-site'}
+    other = {'url_or_id': '1002', 'hashes': ['private-author']}
+    desktop.settings.watch_targets = [legacy, bad, other, None]
+    assert desktop.settings.save()
+    desktop.settings = load_config(desktop.settings.config_path)
+    initial = result(desktop, 'init')
+    first, invalid, third, last = initial['targets']
+    assert '1000' in first and '1002' in third and '筛选作者' in third
+    assert '无效' in invalid and '无效' in last and 'private' not in str(initial)
+
+    added = result(desktop, 'add', text='1000\n1003\n1004', options={'image_mode': 'folder', 'until_thread_id': '1003'})
+    assert '新增 1 条监控' in added['note'] and '按截止串号跳过 1 个串' in added['note']
+    assert '跳过 2 条无效' in added['note'] and 'private' not in str(added)
+    path = desktop.directory / 'watch.json'
+    desktop.choose = lambda action: path
+    path.write_text(json.dumps({'targets': [other, {'url_or_id': '1005'}, {'site': 'private-bad'}]}), encoding='utf-8')
+    imported = result(desktop, 'loadWatch')
+    assert '新增 1 条' in imported['note'] and '原本就有 1 条' in imported['note']
+    assert '跳过 2 条无效' in imported['note'] and '原记录已保留' in imported['note'] and 'private' not in str(imported)
+    saved = result(desktop, 'saveWatch')
+    assert '跳过 2 条无效' in saved['note'] and 'private' not in str(saved)
+    exported = json.loads(path.read_text(encoding='utf-8'))['targets']
+    assert [t['thread_id'] for t in exported] == [1000, 1002, 1003, 1005]
+    assert exported[0]['image_mode'] == 'folder' and exported[0]['max_pages'] == 0
+
+    assert result(desktop, 'remove', index=2)['targets'][:3] == [first, invalid, last]
+    assert desktop.settings.watch_targets[:3] == [legacy, bad, None]
+    result(desktop, 'remove', index=1)
+    desktop.settings = load_config(desktop.settings.config_path)
+    assert desktop.settings.watch_targets[:2] == [legacy, None]
+    assert len(result(desktop, 'remove', index=1)['targets']) == 3
+
+
+@pytest.mark.parametrize('kind', ['once', 'watch'])
+def test_watch_skips_invalid_rules_and_keeps_warning(desktop, monkeypatch, kind):
+    desktop.settings.watch_targets = [None, {'url_or_id': '1000', 'image_mode': 'dir'}, {'scope': 'private'}]
+    calls = []
+
+    def monitor(settings, targets, output, pinned, task):
+        calls.extend((t.thread_id, t.image_mode) for t in targets)
+        task.update(message='已检查 1 个串', warning=False)
+        if kind == 'watch':
+            task.stop.set()
+
+    monkeypatch.setattr(tasks, 'monitor', monitor)
+    result(desktop, kind, options={})
+    state = join(desktop)
+    assert calls == [(1000, 'folder')] and 'private' not in str(state)
+    assert state['warning'] and '跳过 2 条无效' in state['message']
+    assert ('已检查 1 个串' if kind == 'once' else '已停止监控') in state['message']
+    assert any(level == 'warn' and '跳过 2 条无效' in text for _, _, level, text in state['events'])
+
+
+def test_invalid_watch_list_never_overwrites_a_backup_or_starts_a_worker(desktop):
+    backup = desktop.directory / 'backup.json'
+    backup.write_bytes(b'original')
+    chosen = []
+    desktop.choose = lambda action: chosen.append(action) or backup
+    desktop.settings.watch_targets = [None, {'url_or_id': 'private-link'}]
+    for action in ('saveWatch', 'watch', 'once'):
+        error = desktop.command(action, {'options': {}})['error']
+        assert '2 条' in error and '无效' in error and 'private' not in error
+    assert not chosen and backup.read_bytes() == b'original' and desktop.task is None
+    assert len(result(desktop, 'add', text='1000', options={})['targets']) == 3
+
+
+def test_watch_export_refuses_to_overwrite_settings(desktop):
+    desktop.settings.watch_targets = [{'url_or_id': '1000'}]
+    assert desktop.settings.save()
+    path = desktop.settings.config_path
+    before = path.read_bytes()
+    desktop.choose = lambda action: path
+    response = desktop.command('saveWatch', {})
+    assert path.read_bytes() == before
+    assert '配置文件' in response['error']
+
+
+@pytest.mark.parametrize('action', ['add', 'loadWatch'])
+def test_duplicate_rule_does_not_require_a_settings_write(desktop, action):
+    desktop.settings.watch_targets = [{'url_or_id': '1000'}]
+    path = desktop.directory / 'list.json'
+    path.write_text(json.dumps({'targets': desktop.settings.watch_targets}), encoding='utf-8')
+    desktop.choose = lambda action: path
+    response = result(desktop, action, options={}, text='1000')
+    assert '新增 0 条' in response['note']
+    assert not desktop.settings.config_path.exists()
+
+
+def test_watch_list_errors_do_not_expose_schema_paths_or_worker_errors(desktop, monkeypatch):
+    desktop.settings.watch_targets = [{'url_or_id': '1000'}]
+    path = desktop.directory / 'private-path.json'
+    desktop.choose = lambda action: path
+    path.write_text(json.dumps({'schema': 'private-schema', 'targets': []}), encoding='utf-8')
+    error = desktop.command('loadWatch', {})['error']
+    assert '导入' in error and 'private' not in error
+
+    def fail(*args, **kwargs):
+        raise OSError('private-error')
+
+    monkeypatch.setattr('xdao.watch_list.export_targets', fail)
+    error = desktop.command('saveWatch', {})['error']
+    assert '导出' in error and 'private' not in error
+    monkeypatch.setattr(tasks, 'monitor', fail)
+    result(desktop, 'once', options={})
+    state = join(desktop)
+    assert state['failed'] and 'private' not in str(state)
+
+
+def test_unreadable_settings_protect_watch_backup_and_explain_save_failures(artifacts_dir, monkeypatch):
+    from tests.test_settings import load_config
+
+    path = artifacts_dir / 'config.json'
+    path.write_bytes(b'{"private":')
+    backup = artifacts_dir / 'backup.json'
+    backup.write_bytes(b'original')
+    chosen = []
+    desktop = Service(load_config(path), lambda action: chosen.append(action) or backup)
+    desktop.directory = artifacts_dir
+    initial = result(desktop, 'init')
+    assert '配置文件读取失败' in initial['note'] and 'private' not in str(initial)
+    desktop.login = lambda *args: ('private-login', True)
+    for action in ('saveWatch', 'loadWatch', 'add', 'remove', 'once', 'watch', 'theme', 'preferences', 'login'):
+        error = desktop.command(action, dict(text='1000', options={}, mode='dark') if action != 'login' else {})['error']
+        assert '配置文件读取失败' in error and 'private' not in error
+    assert not chosen and desktop.task is None
+    desktop.login = lambda *args: ('private-login', False)
+    assert result(desktop, 'login')['temporary_login']
+    monkeypatch.setattr(tasks, 'export', lambda *args: args[-1].update(workers=1))
+    result(desktop, 'export', text='1000', options={})
+    state = join(desktop)
+    assert not state.get('failed') and 'private' not in str(state)
+    assert any(level == 'warn' and '配置文件读取失败' in text for _, _, level, text in state['events'])
+    assert backup.read_bytes() == b'original' and path.read_bytes() == b'{"private":'
+
+
+def test_cancel_single_watch_check_reaches_active_target(desktop, monkeypatch):
     started = threading.Event()
     calls = []
 
@@ -373,10 +856,80 @@ def test_batch_collision_keeps_both_documents(desktop, monkeypatch, fmt, extensi
     assert {p.stem for p in docs} == {'同名', 'No.1001 同名'}
 
 
+@pytest.mark.parametrize(('skip', 'first_error', 'retry_error'), [(True, '1000', None), (False, '1001', '1000')])
+def test_retry_keeps_same_title_files_with_their_original_threads(desktop, monkeypatch, skip, first_error, retry_error):
+    def fetch(_self, entry, **kwargs):
+        if entry == unavailable:
+            raise OSError('unavailable')
+        items = posts()
+        items[0].content = '正文编号' + entry
+        return CachedThread(ThreadMeta(int(entry), '同名', 'Alpha', 1), items)
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(tasks, 'preview', lambda settings, entry: {'id': entry})
+    data = dict(text='1000\n1001', options={'format_key': 'txt', 'skip_existing': skip, 'use_cache': False})
+    unavailable = first_error
+    result(desktop, 'export', **data)
+    assert '失败 1 个' in join(desktop)['message']
+    original, = desktop.directory.glob('*.txt')
+    saved = original.read_bytes()
+
+    result(desktop, 'preview', **data)
+    assert join(desktop)['preview']['id'] == '1000'
+    unavailable = retry_error
+    result(desktop, 'export', **data)
+    state = join(desktop)
+    assert state['warning'] is bool(retry_error), state
+    assert ('跳过已有成品 1 个串' if skip else '失败 1 个') in state['message']
+    assert original.read_bytes() == saved
+    other, = (path for path in desktop.directory.glob('*.txt') if path != original)
+    assert '正文编号' + first_error in other.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('skip', [False, True])
+def test_reexport_protects_report_and_names_across_cutoff_changes(desktop, monkeypatch, skip):
+    def fetch(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.meta.title = report.stem if entry == '1002' else '同名'
+        item.posts[0].content = '正文' + entry
+        item.truncated = entry == '1000' and not report
+        return item
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    text = '1002\n1001\n1000'
+    opts = {'format_key': 'txt', 'skip_existing': skip, 'use_cache': False}
+    report = None
+    result(desktop, 'export', text=text, options={**opts, 'until_thread_id': '1000'})
+    state = join(desktop)
+    assert state['total'] == 1 and state['incomplete'], state
+    report, = desktop.directory.glob('导出报告-*.txt')
+    before = report.read_bytes()
+
+    with monkeypatch.context() as patch:
+        def unavailable(_worker):
+            raise RuntimeError('无法启动')
+
+        patch.setattr(threading.Thread, 'start', unavailable)
+        assert 'error' in desktop.command('export', dict(text='2000', options=opts))
+    result(desktop, 'export', text='2001\n2002', options={**opts, 'until_thread_id': '1000'})
+    assert join(desktop)['failed']
+    result(desktop, 'export', text=text, options={**opts, 'until_thread_id': ''})
+    state = join(desktop)
+    assert state['done'] == 3 and '成功 3 个串' in state['message'], state
+    assert report.read_bytes() == before
+    for name, entry in [('同名.txt', '1000'), ('No.1001 同名.txt', '1001'), ('No.1002 ' + report.name, '1002')]:
+        assert '正文' + entry in (desktop.directory / name).read_text(encoding='utf-8')
+
+    result(desktop, 'export', text='2000', options={**opts, 'skip_existing': False})
+    assert not join(desktop)['failed']
+    assert '正文2000' in (desktop.directory / '同名.txt').read_text(encoding='utf-8')
+
+
 def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):
     def partial(fetcher, entry, **kwargs):
         item = fetched(fetcher, entry)
         if entry == '1001':
+            item.truncated = True
             item.retry_note = '达到页数上限'
         return item
 
@@ -385,5 +938,17 @@ def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):
     state = join(desktop)
     assert '不完整' in state['message'], state
     report, = desktop.directory.glob('导出报告-*.txt')
-    assert 'No.1001 同名.html' in report.read_text(encoding='utf-8')
-    assert any('No.1001 同名.html' in event[3] for event in state['events'])
+    partial_name = 'No.1001 同名（未完整）.html'
+    assert {path.name for path in desktop.directory.glob('*.html')} == {'同名.html', partial_name}
+    assert partial_name in report.read_text(encoding='utf-8')
+    assert any(partial_name in event[3] for event in state['events'])
+
+
+def test_preview_preserves_body_block_boundaries(desktop, monkeypatch):
+    sample = posts()
+    sample[0].content = '<p>第一段</p><p>第二段</p><ul><li>甲</li><li>乙</li></ul>'
+    page = ThreadPage(1000, '标题', 'Alpha', 1, 1, sample)
+    adapter = SimpleNamespace(fetch_page=lambda *a: page.to_payload(), raise_for_error=lambda *a: None)
+    monkeypatch.setattr(tasks, 'get_site_adapter', lambda site: adapter)
+    result(desktop, 'preview', text='1000', options={})
+    assert join(desktop)['preview']['posts'][0]['text'] == '第一段\n\n第二段\n\n• 甲\n• 乙'

@@ -1,22 +1,9 @@
-# -*- coding: utf-8 -*-
-"""把「浏览器实际行不行」这个探测钉住（``--check-browser`` 那条路）。
+"""使用模拟浏览器验证启动测试及报告格式。
 
-这些用例使用浏览器替身：真 Edge 走的是它自己的单实例逻辑 —— 实测把
-``cmd.exe`` 冒充浏览器传进去，它也会把完整的 Chromium 资料目录和活端口交出来，
-「失败」这一半根本造不出来。所以假浏览器自己写端口文件，按剧本决定要不要
-「答话」（起一个只认 ``/json/version`` 的本地 HTTP 服务）。
-
-假货就是一个「可执行脚本 + ``python -c``」：Windows 上写成 ``.cmd``，其它平台上写成
-**带 shebang 的 Python 脚本**（不写 ``.sh`` 是不想再引一层 shell 的引号规则 —— 一个
-可执行脚本正是 ``Popen`` 在 POSIX 上会直接执行的东西）。不碰真浏览器、不碰网络
-（那个假调试服务只绑 127.0.0.1 的临时端口）。**两个平台都要真跑**：conftest 的跳过守卫
-不允许白名单外的跳过，第一版拿 ``skipif`` 把 Linux 作业打发掉，CI 两个 ubuntu 作业
-直接红在「有测试被意外跳过」上。
-
-Windows 那个 ``.cmd`` **必须用 ``write_bytes`` 写**：``Path.write_text`` 会把 ``\\n``
-翻成 ``\\r\\n``，而 cmd 脚本的行尾要自己写 ``\\r\\n``，否则文件里出现 ``\\r\\r\\n``，
-cmd 直接报错退出（第一次写这套用例就踩了：假浏览器「退出码 1」，查了一轮才发现）。
+Windows 使用 CMD 脚本，POSIX 使用可执行的 Python 脚本。两者都写入测试目录的
+端口文件，模拟成功、提前退出和无响应。版本服务只监听本机环回地址。
 """
+
 from __future__ import annotations
 
 import json
@@ -63,11 +50,7 @@ class _VersionHandler(BaseHTTPRequestHandler):
 
 
 def _fake_browser(work: Path, mode: str, port: str = "1") -> BrowserInfo:
-    """造一个能执行、会写端口文件的假浏览器（两个平台各一种壳）。
-
-    POSIX 上把剧本参数放进**文件名**（``fake_browser-live-9222`` → 从 ``sys.argv[0]``
-    里拆出来），Windows 上靠 ``%*`` 追加到命令行末尾 —— 不管哪种，都不用管 shell 引号。
-    """
+    """生成带有指定端口和行为的脚本。POSIX 使用文件名传参，Windows 使用命令行传参。"""
     work.mkdir(parents=True, exist_ok=True)  # 调用方常给一个还没建的子目录
     if os.name == "nt":
         # 行尾自己写 \r\n：write_text 会把 \n 翻成 \r\n，cmd 只认前者。
@@ -90,17 +73,13 @@ def _fake_browser(work: Path, mode: str, port: str = "1") -> BrowserInfo:
         + "\n",
         encoding="utf-8",
     )
-    # **写死 0o755**，别用 `st_mode | S_IXUSR`：Windows 上 `stat.S_IXUSR` 是 0，
-    # 那种写法在静态检查无法检测「执行位实际有没有给」（实测在 mock 成 posix 的本地探针里
-    # 权限仍是 0o666），到了 ubuntu 作业上就直接 `PermissionError`。
-    # 也别在这儿断言执行位：Windows 的 stat 恒返回 0o666，断言只会把本机弄红
-    # （执行位只有 ubuntu 的作业才验得了）。
+    # POSIX 上直接执行脚本需要执行位。
     wrapper.chmod(0o755)
     return BrowserInfo(name="假浏览器", path=str(wrapper))
 
 
 def test_a_browser_that_writes_the_port_then_answers_is_a_pass(artifacts_dir: Path) -> None:
-    """端口文件写出来 + ``/json/version`` 答得上话 = 可以。"""
+    """读取到端口后需收到有效的版本信息。"""
     server = HTTPServer(("127.0.0.1", 0), _VersionHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -119,33 +98,24 @@ def test_a_browser_that_writes_the_port_then_answers_is_a_pass(artifacts_dir: Pa
 def test_a_browser_that_dies_after_writing_the_port_is_not_a_pass(
     artifacts_dir: Path,
 ) -> None:
-    """进程退得比主线程第一次 ``poll()`` 还快时，只看 ``poll()`` 会误判成「可以」。
-
-    这是测试中出现的形态（拿 ``cmd.exe`` 冒充浏览器时它比第一次 ``poll()`` 退得还快），
-    所以判定必须落在「调试端口答不答话」上，这条用例钉住这一点。
-    """
+    """写入端口后立即退出的浏览器应判定为失败。"""
     info = _fake_browser(artifacts_dir, "dies")
     result = browser_check.check_one(info, timeout=6.0, root=artifacts_dir)
     assert result.ok is False
-    assert result.exit_code == 21 or "连不上" in result.detail
+    assert result.exit_code == 21 or "未返回有效的浏览器版本信息" in result.detail
 
 
 def test_a_port_nobody_answers_on_is_not_a_pass(artifacts_dir: Path) -> None:
-    """进程还在、端口文件也在，但那个口上没人答话 —— 不能算通过。"""
+    """进程存活但调试端口无响应时判定为失败。"""
     info = _fake_browser(artifacts_dir, "deaf")
     result = browser_check.check_one(info, timeout=6.0, root=artifacts_dir)
     assert result.ok is False
-    assert "连不上" in result.detail
+    assert "未返回有效的浏览器版本信息" in result.detail
     assert result.port == 1
 
 
 def test_the_probe_stays_on_the_one_browser_it_was_given(artifacts_dir: Path) -> None:
-    """探测要如实回答「这一个浏览器行不行」，不能换目录、更不能换浏览器。
-
-    曾遇到的坑：早期版本会退到用户真正的 ``browser-profile``，那里上一次留下的端口文件
-    让**另一个**浏览器答了话，于是把一个起不来的假货判成「可以」。
-    登录那条路该换（用户要登进去），探测这条路不该换（用户要知道真相）。
-    """
+    """禁止切换浏览器或资料目录，避免其他进程的调试端口干扰结果。"""
     profile = artifacts_dir / "only-this-one"
     browser = LoginBrowser(
         BrowserInfo(name="假浏览器", path=str(artifacts_dir / "不存在.exe")), profile, ""
@@ -162,7 +132,7 @@ def test_the_probe_stays_on_the_one_browser_it_was_given(artifacts_dir: Path) ->
 def test_the_login_path_still_falls_back_when_the_probe_does_not(
     artifacts_dir: Path,
 ) -> None:
-    """反过来钉住：登录那条路的兜底不能被这次改动关掉。"""
+    """登录流程默认允许使用备用资料目录。"""
     plain = LoginBrowser(
         BrowserInfo(name="假浏览器", path=str(artifacts_dir / "不存在.exe")),
         artifacts_dir / "profile",
@@ -171,17 +141,10 @@ def test_the_login_path_still_falls_back_when_the_probe_does_not(
     assert plain.fallback_profiles is True
 
 
-# ------------------------------------------------- 「挨个试完」那条路（--selftest --check-browser）
-
-
 def test_check_all_keeps_going_past_the_first_failure(
     artifacts_dir: Path, monkeypatch
 ) -> None:
-    """第一个起不来**不能**就此收手：用户碰到的正是「默认那个不行、另一个能用」。
-
-    这条用**真的** ``check_one``（不替身）跑两个假浏览器：第一个是「写了端口没人答话」
-    的聋子，第二个接在假调试服务上，所以第二个必须被真的试到、并且真的通过。
-    """
+    """首次测试无响应时应继续测试下一个候选浏览器。"""
     server = HTTPServer(("127.0.0.1", 0), _VersionHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -196,15 +159,15 @@ def test_check_all_keeps_going_past_the_first_failure(
         server.shutdown()
         server.server_close()
     assert [check.name for check in report.checks] == ["假浏览器", "假浏览器"]
-    assert report.checks[0].ok is False, "第一个（聋子）必须被判成起不来"
-    assert report.checks[1].port == port, "第二个必须真的被试到"
+    assert report.checks[0].ok is False
+    assert report.checks[1].port == port
     assert report.ok is True
     assert report.first_ok() is not None
     assert "FakeBrowser/1.0" in report.first_ok().detail
 
 
 def test_check_all_stops_as_soon_as_one_works(monkeypatch) -> None:
-    """能起来就不必把机器上每个浏览器都启动一遍（它们是真的会被拉起来的）。"""
+    """首次通过后停止测试，避免启动其他浏览器。"""
     first = BrowserInfo(name="第一个", path="C:/假/one.exe")
     second = BrowserInfo(name="第二个", path="C:/假/two.exe")
     seen: list[str] = []
@@ -226,3 +189,40 @@ def test_check_all_reports_when_there_is_no_browser_at_all(monkeypatch) -> None:
     report = browser_check.check_all()
     assert report.ok is False
     assert report.checks[0].found is False
+    text = report.render()
+    assert text.startswith("[失败] 浏览器：未找到")
+    assert "安装 Edge" in text and "PDF 浏览器" in text
+    assert "调试端口" not in text
+
+
+def test_browser_report_explains_fallback_and_preserves_json() -> None:
+    first = BrowserCheck("甲", "test/a.exe", False, "启动后退出（退出码 21）。", exit_code=21)
+    second = BrowserCheck("乙", "test/b.exe", True, "Fake/1.0", port=9222, seconds=0.65)
+    report = browser_check.BrowserReport([first, second])
+    text = report.render()
+    assert "[失败] 甲：启动后退出（退出码 21）" in text
+    assert "[通过] 乙：启动成功（Fake/1.0），调试端口 9222 响应正常" in text
+    assert "未验证登录状态" in text
+    assert "[注意] 甲" in text and "指定 乙 的路径" in text
+    payload = json.loads(report.to_json())
+    assert payload == {
+        "ok": True,
+        "usable": "乙",
+        "checks": [
+            {"name": "甲", "path": "test/a.exe", "ok": False, "detail": first.detail, "port": 0,
+             "seconds": 0.0, "exit_code": 21, "found": True},
+            {"name": "乙", "path": "test/b.exe", "ok": True, "detail": "Fake/1.0", "port": 9222,
+             "seconds": 0.65, "exit_code": None, "found": True},
+        ],
+    }
+
+
+def test_browser_report_does_not_guess_the_cause_of_a_startup_failure() -> None:
+    check = BrowserCheck("测试浏览器", "test/browser.exe", False, "进程退出（退出码 21）。", exit_code=21)
+    report = browser_check.BrowserReport([check])
+    text = report.render()
+    assert "[失败] 测试浏览器" in text and "退出码 21" in text
+    assert "本地调试端口" in text and "直接粘贴饼干登录" in text
+    assert "关闭防护" not in text and "安全软件" not in text
+    payload = json.loads(report.to_json())
+    assert payload["ok"] is False and payload["usable"] == ""

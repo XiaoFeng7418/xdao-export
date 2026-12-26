@@ -98,6 +98,10 @@ def test_text_has_enough_contrast_on_surfaces() -> None:
             assert contrast(foreground, pal.surface_sunken) >= 4.5
             assert contrast(foreground, getattr(pal, f"{tone}_soft")) >= 4.5
         assert contrast(pal.on_accent, pal.accent) >= 4.5
+        for background in (pal.accent_hover, pal.accent_active):
+            assert contrast(pal.on_accent, background) >= 4.5
+        assert contrast(pal.border_strong, pal.surface_sunken) >= 3
+        assert contrast(pal.muted, pal.surface_hover) >= 4.5
 
 
 def test_palette_lookup_by_name() -> None:
@@ -263,6 +267,71 @@ def test_style_colors_only_returns_configured_keys(interp: tk.Tcl) -> None:
     colors = theme.style_colors(style, "TEntry")
     assert colors  # 至少配了底与描边
     assert all(value for value in colors.values())
+
+
+@pytest.mark.parametrize("pal", [theme.LIGHT, theme.DARK], ids=lambda pal: pal.name)
+def test_field_states_put_focus_ahead_of_hover(interp: tk.Tk, pal: theme.Palette) -> None:
+    original = theme.PALETTE
+    try:
+        style = theme.apply_theme(interp, pal)
+        for name in ("TSpinbox", "TEntry", "TCombobox"):
+            assert style.lookup(name, "fieldbackground") == pal.surface_sunken
+            assert style.lookup(name, "foreground") == pal.text
+            assert style.lookup(name, "bordercolor", ("active", "focus")) == pal.accent
+            assert style.lookup(name, "fieldbackground", ("active", "focus")) == pal.surface
+            assert style.lookup(name, "fieldbackground", ("disabled", "focus")) == pal.disabled_surface
+        for name in ("TSpinbox", "TCombobox"):
+            assert style.lookup(name, "arrowcolor") == pal.muted
+            assert style.lookup(name, "arrowcolor", ("disabled", "active")) == pal.disabled_text
+    finally:
+        theme.apply_theme(interp, original)
+
+
+def test_segment_selection_and_button_focus_survive_theme_changes(interp: tk.Tk) -> None:
+    original = theme.PALETTE
+    try:
+        style = theme.apply_theme(interp, theme.LIGHT)
+        segment = "Segment.TRadiobutton"
+        assert style.lookup(segment, "background", ("selected", "disabled")) == theme.LIGHT.disabled_surface
+        assert style.lookup(segment, "background", ("selected", "active")) != theme.LIGHT.accent_soft
+        # 选中项还需有形状标记，焦点框与选中标记都保留。换肤后复用原有 Tcl 图像。
+        images = interp._xdao_button_images
+        selected = images[segment, ("selected", "focus")]
+        locked = images[segment, ("disabled", "selected")]
+        primary = images["TButton", ()]
+        focus = images["TButton", ("focus",)]
+        names = set(interp.tk.call("image", "names"))
+        for pal in (theme.LIGHT, theme.DARK):
+            theme.apply_theme(interp, pal)
+            assert set(interp.tk.call("image", "names")) == names
+            assert style.layout(segment)[0][0] in style.element_names()
+            assert images[segment, ("selected", "focus")] is selected
+            x, y = selected.width() // 2, selected.height() // 2
+            accent = tuple(bytes.fromhex(pal.accent[1:]))
+            assert selected.get(x, y) == tuple(bytes.fromhex(pal.accent_soft[1:]))
+            assert selected.get(x, 0) == accent
+            assert selected.get(x, selected.height() - 1) == accent
+            assert locked.get(x, locked.height() - 1) == tuple(bytes.fromhex(pal.disabled_text[1:]))
+            assert primary.get(x, y) == accent
+            assert primary.get(0, 0) != accent
+            assert focus.get(x, 0) == accent
+            assert focus.get(x, 1) == tuple(bytes.fromhex(pal.on_accent[1:]))
+    finally:
+        theme.apply_theme(interp, original)
+
+
+def test_button_tiles_fill_large_areas_without_widening_small_controls(interp: tk.Tk) -> None:
+    """堵住 Windows 每像素一次 GDI 平铺的退化，同时让短按钮仍按文字请求宽度。"""
+    theme.apply_theme(interp)
+    image = interp._xdao_button_images["Ghost.TButton", ()]
+    edges = 2 * theme.gap(1.5)
+    assert image.width() - edges >= 32
+    assert image.height() - edges >= 16
+    button = ttk.Button(interp, style="Ghost.TButton", text="…")
+    try:
+        assert button.winfo_reqwidth() < image.width()
+    finally:
+        button.destroy()
 
 
 def test_apply_theme_can_take_another_palette(interp: tk.Tcl) -> None:

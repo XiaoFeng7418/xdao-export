@@ -77,12 +77,20 @@ class BogSiteAdapter(NormalizedAdapter):
         return self.normalize_page(client, payload, page)
 
     def raise_for_error(self, payload, thread_id: int) -> None:
-        if isinstance(payload, dict) and payload.get("_normalized_page") == 1:
-            return
-        if isinstance(payload, dict) and str(payload.get("type") or "").lower() != "ok":
-            detail = payload.get("info") or payload.get("type") or "未知错误"
-            raise XdaoError(f"B 岛接口 error（{payload.get('code', '')}）：{detail}")
+        if isinstance(payload, dict) and payload.get("_normalized_page") != 1:
+            if str(payload.get("type") or "").lower() != "ok":
+                detail = payload.get("info") or payload.get("type") or "未知错误"
+                raise XdaoError(f"B 岛接口 error（{payload.get('code', '')}）：{detail}")
+            payload = self.parse_page(payload).to_payload()
         super().raise_for_error(payload, thread_id)
+        if positive_int(payload.get("id")) != thread_id:
+            raise XdaoError(f"B 岛返回的串号与请求的串号 {thread_id} 不一致")
+        # 旧缓存的串号和主帖编号分别保存，两个字段都要核对。
+        posts = payload.get("posts")
+        main = posts[0] if isinstance(posts, list) and posts else None
+        main_id = main.get("id") if isinstance(main, dict) else getattr(main, "id", None)
+        if positive_int(main_id) != thread_id:
+            raise XdaoError(f"B 岛主帖编号与请求的串号 {thread_id} 不一致")
 
     def normalize_page(self, client, payload: dict, page: int = 1) -> dict:
         if isinstance(payload, dict) and payload.get("_normalized_page") == 1:

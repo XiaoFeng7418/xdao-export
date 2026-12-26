@@ -1,14 +1,7 @@
-"""桌面通知：监控到串有更新时提醒一下。
+"""监控更新时发送桌面通知。
 
-刻意**不引入第三方依赖**（项目一直只依赖标准库）：
-
-- Windows：调 PowerShell 的 WinRT ``Windows.UI.Notifications`` 弹一条 Toast，
-  不需要安装任何模块；老系统（没有 WinRT）退回一声提示音。
-- macOS：``osascript -e 'display notification ...'``。
-- Linux：``notify-send``（没装就退回终端提示音）。
-
-所有外部命令都带超时，并且**任何失败都只返回 False**——通知发不出去绝不该影响导出。
-测试通过注入 ``runner`` / ``platform`` / ``beep`` 来避免真的弹窗或真的响。
+Windows 通过 PowerShell 调用 WinRT。命令不可用或返回失败时改用提示音。
+macOS 使用 osascript，Linux 使用 notify-send。外部命令均设有超时。
 """
 
 from __future__ import annotations
@@ -23,11 +16,9 @@ from pathlib import Path
 
 from .appinfo import PRODUCT_NAME
 
-#: 通知里显示的程序名（跟窗口标题一致）。真源在 xdao/appinfo.py，打包脚本写进
-# PE 版本信息的是同一个字符串。
 APP_TITLE = PRODUCT_NAME
 
-# PowerShell 里拼 XML 再交给 WinRT；用 -EncodedCommand 是为了避开引号转义问题。
+# 使用 -EncodedCommand 避免命令行解析时再次处理 XML 中的引号。
 _PS_TEMPLATE = """[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null;
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;
@@ -36,9 +27,7 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml;
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier({app_id}).Show($toast);
 """
 
-# Windows 只给「注册过 AppUserModelID」的程序显示通知。这个哨兵 ID 是系统自带的
-# PowerShell 注册项，用它不需要给 exe 建开始菜单快捷方式。**实测（2026-09-30）**：
-# 用应用名当 app_id 时通知中心什么都没收到，用这个哨兵 ID 才真的弹出来。
+# 使用系统已注册的 PowerShell AppUserModelID，无需为应用单独创建开始菜单快捷方式。
 SENTINEL_AUMID = (
     r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
 )
@@ -46,26 +35,20 @@ SENTINEL_AUMID = (
 
 @dataclass
 class Notifier:
-    """带节流的通知发送器。
-
-    ``min_interval`` 秒内同一个 key 只提醒一次：监控是循环跑的，
-    同一个串每轮都有更新时不能把用户烦死。
-    """
+    """同一通知键的两次发送尝试至少间隔 min_interval 秒。"""
 
     enabled: bool = True
     app_id: str = SENTINEL_AUMID
     app_title: str = APP_TITLE
     min_interval: float = 900.0
-    runner: object | None = None  # 给测试注入
+    runner: object | None = None
     platform: str | None = None
     beep: object | None = None
     _last: dict[str, float] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    # ---------- 节流 ----------
-
     def should_notify(self, key: str) -> bool:
-        """这个 key 现在允许提醒吗（同时更新内部计时）。"""
+        """检查指定键的发送间隔，允许发送时立即记录时间。"""
         now = time.time()
         with self._lock:
             previous = self._last.get(key)
@@ -78,14 +61,12 @@ class Notifier:
         with self._lock:
             self._last.clear()
 
-    # ---------- 发送 ----------
-
     @property
     def _platform(self) -> str:
         return self.platform or sys.platform
 
     def available(self) -> bool:
-        """当前环境能不能发出通知（不影响 should_notify 的节流判断）。"""
+        """检查是否启用通知且平台命令可用，不更新节流计时。"""
         if not self.enabled:
             return False
         plat = self._platform
@@ -96,7 +77,7 @@ class Notifier:
         return shutil.which("notify-send") is not None
 
     def notify(self, title: str, message: str, *, key: str | None = None) -> bool:
-        """发一条通知；被节流或发送失败时返回 False。"""
+        """尝试发送通知。通知关闭、触发节流或发送失败时返回 False。"""
         if not self.enabled:
             return False
         if key is not None and not self.should_notify(key):
@@ -106,8 +87,7 @@ class Notifier:
         try:
             if plat.startswith("win"):
                 if self._notify_windows(title, message):
-                    # Windows 的 Toast 默认是静音的，配一声提示音才不会被漏掉。
-                    # 响不出来也不影响"已通知"这个结论。
+                    # 弹窗已发出，附加提示音失败不影响发送结果。
                     try:
                         self._play_beep()
                     except Exception:  # noqa: BLE001
@@ -117,10 +97,8 @@ class Notifier:
             if plat == "darwin":
                 return self._notify_macos(title, message)
             return self._notify_linux(title, message)
-        except Exception:  # noqa: BLE001 —— 通知失败绝不能影响导出
+        except Exception:  # noqa: BLE001 —— 通知异常不影响导出。
             return False
-
-    # ---------- 各平台实现 ----------
 
     def _call(self, argv: list[str], timeout: float = 20.0) -> bool:
         runner = self.runner
@@ -181,7 +159,7 @@ class Notifier:
 
 
 def toast_xml(title: str, message: str) -> str:
-    """拼出 Toast 的 XML（文本必须转义，否则一个 & 就让整条通知发不出去）。"""
+    """转义标题和正文，生成 Toast 的 XML。"""
     return (
         "<toast><visual><binding template=\"ToastGeneric\">"
         f"<text>{_xml_escape(title)}</text>"
@@ -202,7 +180,7 @@ def _xml_escape(text: str) -> str:
 
 
 def _ps_quote(text: str) -> str:
-    """PowerShell 单引号字符串：里面的单引号写成两个。"""
+    """生成 PowerShell 单引号字符串，内部单引号重复一次。"""
     return "'" + str(text).replace("'", "''") + "'"
 
 
@@ -217,11 +195,13 @@ def _encode_command(script: str) -> str:
 
 
 def message_for(thread_label: str, new_posts: int, total: int, exported: Path | None) -> str:
-    """给监控结果生成一句人能读的通知正文。"""
+    """生成监控通知，兼容只传入串号的调用方。"""
+    if not thread_label.startswith(("No.", "B岛 ")):
+        thread_label = f"No.{thread_label}"
     if new_posts > 0:
-        head = f"No.{thread_label} 新增 {new_posts} 楼（共 {total} 楼）"
+        head = f"{thread_label} 新增 {new_posts} 楼（共 {total} 楼）"
     else:
-        head = f"No.{thread_label} 有更新（共 {total} 楼）"
+        head = f"{thread_label} 有更新（共 {total} 楼）"
     if exported is not None:
         return f"{head}\n已保存：{Path(exported).name}"
     return head

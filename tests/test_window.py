@@ -1,9 +1,4 @@
-"""主窗口布局的回归测试（真窗口，无显示环境时自动跳过）。
-
-这些用例的价值在于：左栏宽度、左右栏比例、底部按钮区不被窗口下沿吃掉，
-都是靠直接截图才发现过的真问题（曾经右栏被挤成 39px、进度条被压掉一截），
-只靠"能 import"是看不出来的。
-"""
+"""经典主窗口的布局、交互和后台任务回归测试。"""
 
 from __future__ import annotations
 
@@ -14,12 +9,14 @@ import sys
 import threading
 import time
 import tkinter as tk
+import uuid
 from pathlib import Path
 from tkinter import ttk
 
 import pytest
 
 from xdao import gui, theme
+from xdao.cache import ThreadCache
 from xdao.settings import AppSettings
 
 from tests import make_post
@@ -27,15 +24,16 @@ from tests import make_post
 from .conftest import ARTIFACTS_ROOT, make_root
 
 
+_WINDOW_LAYOUT = ARTIFACTS_ROOT / f"window-layout-{uuid.uuid4().hex}"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def isolated_settings():
-    """把 ``AppSettings.load()`` 换成读隔离配置，绝不碰用户真实的 ``%APPDATA%``。"""
+    """让 AppSettings.load 使用测试专属的配置、导出和缓存目录。"""
     probe = make_root()
     probe.destroy()
 
-    base = ARTIFACTS_ROOT / "window-layout"
-    if base.exists():
-        shutil.rmtree(base, ignore_errors=True)
+    base = _WINDOW_LAYOUT
     out_dir = base / "out"
     cache_dir = base / "cache"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -51,26 +49,18 @@ def isolated_settings():
         settings.userhash = None
         return settings
 
-    original_load = AppSettings.load
-    AppSettings.load = classmethod(fake_load)
-    # 配置落点是临时目录（上面传了 _path），`persist_prefs()` 里的 `save()` 写的是
-    # 自己家，不必再换成空壳；`tests/conftest.py` 的守卫只拦「落点是用户真实配置」
-    # 的写入，正好不会误伤这条路径。
     try:
-        yield
+        # 上下文退出时恢复原 classmethod，以便后续测试的配置子类指定路径。
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(AppSettings, "load", classmethod(fake_load))
+            yield
     finally:
-        AppSettings.load = original_load
         shutil.rmtree(base, ignore_errors=True)
 
 
 @pytest.fixture(scope="module")
 def root_window():
-    """整组用例共用一个根窗口。
-
-    复用根窗口的依据是：已验证"连开/关十几个 Tk 根窗口"时，
-    Windows 偶发创建失败（表现为整组用例被 skip），而窗口重建本身很贵。
-    这里改成只建一次、用例之间清空子控件 —— 用例只看布局，不需要干净的事件循环。
-    """
+    """整组用例复用根窗口，减少 Windows 上反复初始化 Tk 的开销和失败风险。"""
     root = make_root()
     yield root
     root.destroy()
@@ -78,16 +68,11 @@ def root_window():
 
 @pytest.fixture
 def app(root_window: tk.Tk) -> gui.App:
-    """每个用例在同一个根窗口上重建一次界面。
-
-    必须真的显示（不能 withdraw）：窗口隐藏时 Tk 不算几何，左右栏宽度、
-    ``winfo_ismapped()`` 全是 0，测出来没意义。所以窗口挪到屏幕外，
-    并且不进事件循环，只在用例里 ``update()``。
-    """
+    """每个用例重建子控件。窗口移到屏幕外并保持映射，便于测量实际布局。"""
     for child in root_window.winfo_children():
         child.destroy()
     root_window.geometry("1060x760+3000+3000")
-    # 根窗口跨用例复用，旧实例的更新和清理定时器不能在后面的窗口里运行。
+    # 禁用后台维护，避免旧实例的定时器在后续用例中触发。
     instance = gui.App(root_window, maintenance=False)
     for _ in range(3):
         root_window.update_idletasks()
@@ -108,12 +93,7 @@ def columns(app: gui.App) -> tuple[tk.Misc, tk.Misc]:
 
 
 def wait_visible(widget: tk.Misc, width: int = 1, timeout: float = 3.0) -> bool:
-    """等控件真的被映射出来（宽度够）。
-
-    窗口是挪到屏幕外的，Windows 偶尔要过一拍才把它映射上，``winfo_width()``
-    会先报 0。硬断言宽度的用例在那种时候会莫名其妙地挂，所以这里给它一点
-    时间（并同时 ``update()`` 推进事件），超时再交给断言去失败。
-    """
+    """处理 Tk 事件，等待控件完成映射并达到指定宽度。"""
     deadline = time.monotonic() + timeout
     while True:
         widget.update_idletasks()
@@ -125,13 +105,12 @@ def wait_visible(widget: tk.Misc, width: int = 1, timeout: float = 3.0) -> bool:
         time.sleep(0.05)
 
 
-# ---------------------------------------------------------------- 窗口基本形态
+# 窗口标题和状态
 
 
 def test_window_title_and_geometry(app: gui.App) -> None:
     assert app.root.title() == "X岛串导出"
-    # 实际尺寸是"请求值被系统夹到屏幕内"的结果（CI 的 Windows runner 只有
-    # 1024x768，1060 会被夹成 1028），所以这里只断言不小于最小尺寸。
+    # 1024×768 桌面可能限制默认窗口尺寸，因此只校验 940×680 下限。
     default = [int(part) for part in app.root.geometry().split("+")[0].split("x")]
     assert default[0] >= 940 and default[1] >= 680
     assert app.root.minsize() == (940, 680)
@@ -142,12 +121,7 @@ def test_window_uses_the_theme_background(app: gui.App) -> None:
 
 
 def test_login_pill_follows_the_saved_cookie(app: gui.App) -> None:
-    """登录之后左上角那个标要跟着变（v0.13.24）。
-
-    它是 ``StatusPill``：建出来的时候就把文字**抄**走了，只改 ``status_var`` 它不会动。
-    实际运行中就是「运行日志说登录成功、左上角还写未登录」（复现现象 因此以为没登录上，
-    又去试别的路）。
-    """
+    """登录标记单独保存文本，需与状态变量同步，换肤后也应保留。"""
     app.settings.userhash = None
     app.show_login_state()
     assert app.status_var.get() == "未登录"
@@ -155,21 +129,19 @@ def test_login_pill_follows_the_saved_cookie(app: gui.App) -> None:
 
     app.settings.userhash = "TESTHASH"
     app.show_login_state()
-    assert app.status_var.get() == "已登录"
-    assert app.status_pill._text == "已登录"
+    assert app.status_var.get() == "已配置登录"
+    assert app.status_pill._text == "已配置登录"
+    app.switch_theme("dark", persist=False)
+    assert app.status_pill._text == "已配置登录"
 
 
-# ---------------------------------------------------------------- 左右两栏
+# 左右栏布局
 
 
 def test_left_column_keeps_its_fixed_width(columns) -> None:  # noqa: ANN001
     left, right = columns
-    # 左栏是"固定宽度"的：宽度由 grid 的 minsize / frame width 决定，
-    # 不能用 winfo_reqwidth 判断（关掉 pack_propagate 后它报的是画布默认宽度）。
-    #
-    # 容差要盖住滚动条：屏幕比默认窗口小的时候（CI 的 Windows runner 只有
-    # 1024x768，1060x760 会被夹到 1028x728），左栏内容装不下就会多出一条竖向
-    # 滚动条（17px 上下），左栏跟着宽一点点 —— 这是对的行为，不是回归。
+    # 关闭尺寸传播后，请求宽度可能仍是画布默认值，因此测量布局后的实际宽度。
+    # 上限额外预留 24 像素，容纳小屏幕上可能出现的竖向滚动条。
     expected = theme.settings_column_width()
     assert expected <= left.winfo_width() <= expected + 24, (
         f"左栏宽度 {left.winfo_width()} 不在 {expected}~{expected + 24} 之间"
@@ -181,7 +153,7 @@ def test_right_column_gets_all_the_spare_width(columns) -> None:  # noqa: ANN001
     left, right = columns
     width = left.winfo_toplevel().winfo_width()
     assert right.winfo_width() > left.winfo_width()
-    # 右栏应该吃掉左栏以外的全部宽度（只留两栏之间的间隙与边框）。
+    # 右栏占用剩余宽度，扣除边框和栏间距。
     assert right.winfo_width() >= width - left.winfo_width() - 40, (
         f"右栏只有 {right.winfo_width()}，窗口宽 {width}、左栏 {left.winfo_width()}"
     )
@@ -193,7 +165,7 @@ def test_columns_do_not_overlap(columns) -> None:  # noqa: ANN001
 
 
 def scroll_canvas(app: gui.App) -> tk.Canvas:
-    """左栏滚动区那块 ``tk.Canvas``（底部按钮区是它的兄弟）。"""
+    """返回左栏的滚动画布，固定操作栏位于滚动区之外。"""
     columns = _grid_child(app.root.winfo_children()[0], 1, 0)
     holder = _grid_child(columns, 0, 0)
     for child in holder.winfo_children():
@@ -203,12 +175,7 @@ def scroll_canvas(app: gui.App) -> tk.Canvas:
 
 
 def test_scroll_area_does_not_show_a_scrollbar_when_it_fits(app: gui.App) -> None:
-    """窗口够高时不加滚动条。
-
-    先把窗口设成默认的 1060x760：屏幕更小的机器（CI 的 1024x768）会被系统夹到
-    1028x728，那个高度仍然装得下左栏内容（约 713px），所以这条断言在两种环境下
-    都成立；而 ``test_layout_fits_at_the_minimum_window_size`` 管的是 940x680。
-    """
+    """默认布局无需滚动。1024×768 桌面上，系统可能将 1060×760 限制为 1028×728。"""
     app.root.geometry("1060x760")
     for _ in range(3):
         app.root.update_idletasks()
@@ -216,12 +183,441 @@ def test_scroll_area_does_not_show_a_scrollbar_when_it_fits(app: gui.App) -> Non
     assert app._scroll_needed is False  # noqa: SLF001
 
 
-def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
-    """最小尺寸（1366x768 笔记本也要能用）下按钮区仍然完整可见。
+@pytest.fixture
+def compact_app(app: gui.App):
+    """模拟 1024×768 桌面上 984×688 的窗口，使用最大字号并展开高级选项。"""
+    scale = theme.font_scale()
+    try:
+        app.switch_font_scale(1.5, persist=False)
+        app.root.minsize(984, 688)
+        app.root.geometry("984x688")
+        app.toggle_advanced_options()
+        app.root.update()
+        yield app
+    finally:
+        theme.set_font_scale(scale)
 
-    低频筛选默认收起后，主流程应在最小尺寸下完整呈现；展开高级选项时则能滚动到
-    全部内容。固定操作栏始终留在视口下方，不遮挡左栏内容。
-    """
+
+def test_large_font_keeps_room_for_the_log_and_export_options(compact_app: gui.App) -> None:
+    app = compact_app
+    right = _grid_child(app.root.winfo_children()[0], 1, 1)
+    assert right.winfo_width() >= 400
+    for widget in (app.format_box, app.image_mode_box, app._font_scale_box, app._output_entry):
+        assert _widget_font(widget)[1] >= theme.scaled(theme.SIZE_SMALL)
+        assert widget.winfo_ismapped()
+        assert widget.winfo_width() >= widget.winfo_reqwidth()
+
+
+def test_watch_summary_fits_whole_entries_and_restores_details(compact_app: gui.App) -> None:
+    app = compact_app
+    app.watch_targets = [gui.WatchTarget("7001234"), gui.WatchTarget("7001235", format_key="markdown", max_pages=80)]
+    app.root.minsize(940, 680)
+    app.refresh_watch_status()
+    for width in (940, 1340, 940):
+        app.root.geometry(f"{width}x680")
+        _settle(app)
+        text = app.watch_status_var.get()
+        full = gui.describe_targets(app.watch_targets)
+        assert text in {full, "监控 2 个串：No.7001234.html、…", "监控 2 个串"}
+        row = app._login_hint.master
+        for label in row.winfo_children():
+            if isinstance(label, ttk.Label):
+                assert label.winfo_width() >= label.winfo_reqwidth()
+        needed = int(app.root.tk.call("font", "measure", gui.SMALL_FONT, full))
+        if row.winfo_width() >= app._login_hint.winfo_reqwidth() + needed + theme.gap(3):
+            assert text == full
+
+
+def test_watch_summary_handles_large_lists_and_state_changes(compact_app: gui.App) -> None:
+    app = compact_app
+    app.watch_targets = [gui.WatchTarget(str(i)) for i in range(7001, 8001)]
+    app.refresh_watch_status()
+    app.switch_theme("dark", persist=False)
+    _settle(app)
+    text = app.watch_status_var.get()
+    assert text.startswith("监控 1000 个串") and len(text) < 80
+    app._watching = True
+    app.refresh_watch_status()
+    assert app.watch_status_var.get() == "监控中（1000 个串）"
+    app._watching = False
+    app._watch_stopping = True
+    app.refresh_watch_status()
+    assert app.watch_status_var.get() == "正在停止监控…"
+    app._watch_stopping = False
+    app.watch_targets.clear()
+    app.refresh_watch_status()
+    assert app.watch_status_var.get() == ""
+
+
+def test_stacked_form_labels_align_with_the_first_control(compact_app: gui.App) -> None:
+    app = compact_app
+    app.root.minsize(940, 680)
+    app.root.geometry("940x680")
+    # 增大两行的首个控件，确保使用较窄的系统字体时也能触发换行。
+    app.format_box.configure(width=25)
+    app.max_pages_entry.configure(width=25)
+    _settle(app)
+    assert app.image_mode_box.winfo_rooty() > app.format_box.winfo_rooty()
+    assert app.until_thread_entry.winfo_rooty() > app.max_pages_entry.winfo_rooty()
+    for text, control in (("导出格式", app.format_box), ("最多页数", app.max_pages_entry)):
+        label = next(w for w in _widgets(scroll_canvas(app)) if isinstance(w, ttk.Label) and w.cget("text") == text)
+        label_y = label.winfo_rooty() + label.winfo_height() / 2
+        control_y = control.winfo_rooty() + control.winfo_height() / 2
+        assert abs(label_y - control_y) <= 2, text
+
+
+def test_large_dpi_keeps_collapsed_form_inside_viewport(app: gui.App) -> None:
+    root = app.root
+    scaling = root.tk.call("tk", "scaling")
+    dpi, font = theme.dpi_scale(), theme.font_scale()
+    try:
+        root.tk.call("tk", "scaling", 2.0)
+        theme.set_dpi_scale(1.5)
+        app.watch_targets = [gui.WatchTarget("7001234")]
+        app.settings.userhash = "DEMO"
+        app.switch_font_scale(1.5, persist=False)
+        root.minsize(940, 680)
+        root.geometry("940x680")
+        app.urls_text.insert("1.0", "7001\n7002\n7003")
+        app.cache_info_var.set("缓存估算：3 个串 · 28 页 · 42 张图片 · 8.6 MB · 演示目录")
+        for filters in (("", "", ""), ("DEMO", "120", "7500"), ("DEMO", "120", "-4"), ("", "-5", "-4")):
+            app.hashes_var.set(filters[0])
+            app.max_pages_var.set(filters[1])
+            app.until_thread_var.set(filters[2])
+            _settle(app)
+            canvas = scroll_canvas(app)
+            assert canvas.winfo_children()[0].winfo_width() == canvas.winfo_width()
+            for control in (app.load_list_button, app.image_mode_box, app._advanced_toggle):
+                assert control.winfo_rootx() + control.winfo_width() <= canvas.winfo_rootx() + canvas.winfo_width()
+                assert control.winfo_width() >= control.winfo_reqwidth()
+            if filters[0]:
+                assert "最多 120 页" in app._advanced_toggle_var.get()
+                if filters[2] == "-4":
+                    assert "无效" in app._advanced_toggle_var.get()
+                for control in (app._selected_authors, app.clear_authors_button):
+                    assert control.winfo_ismapped() and control.winfo_width() >= control.winfo_reqwidth()
+                    assert control.winfo_rootx() + control.winfo_width() <= canvas.winfo_rootx() + canvas.winfo_width()
+                canvas.yview_moveto(1)
+                root.update()
+                app.clear_authors_button.event_generate("<FocusIn>")
+                root.update()
+                offset = app.clear_authors_button.winfo_rooty() - canvas.winfo_rooty()
+                assert 0 <= offset <= canvas.winfo_height() - app.clear_authors_button.winfo_height()
+            assert app.cache_label.winfo_width() >= canvas.winfo_width() / 2
+            assert "3 行" in app._input_hint.get()
+            assert app.load_list_button.master.winfo_height() <= app.load_list_button.winfo_height() + theme.gap(1)
+            for label in app._login_hint.master.winfo_children():
+                if isinstance(label, ttk.Label):
+                    assert label.winfo_width() >= label.winfo_reqwidth()
+            assert "监控 1 个串" in app.watch_status_var.get()
+        assert "无效" in app._advanced_toggle_var.get()
+        assert app.status_pill.winfo_width() >= app.status_pill.winfo_reqwidth()
+    finally:
+        root.tk.call("tk", "scaling", scaling)
+        theme.set_dpi_scale(dpi)
+        theme.set_font_scale(font)
+
+
+@pytest.mark.parametrize("scope", ["all", "po"])
+def test_selected_authors_replace_scope_until_cleared(compact_app: gui.App, scope: str) -> None:
+    app = compact_app
+    app.scope_var.set(scope)
+    app.max_pages_var.set("0100")
+    app.until_thread_var.set("7001")
+    raw = "  DemoA, 0 DemoA,  "
+    app.hashes_var.set(raw)
+    _settle(app)
+    assert app.parse_hashes() == ["DemoA", "0"]
+    assert app._selected_authors.cget("text") == "已选 2 位作者"
+    assert app.clear_authors_button.winfo_ismapped()
+    assert app.hashes_var.get() == raw
+    app.toggle_advanced_options()
+    app.switch_theme("dark", persist=False)
+    app.switch_font_scale(1.3, persist=False)
+    _settle(app)
+    canvas = scroll_canvas(app)
+    radios = {str(w.cget("value")): w for w in _widgets(canvas) if isinstance(w, ttk.Radiobutton)}
+    assert set(radios) == {"all", "po"} and not any(w.winfo_ismapped() for w in radios.values())
+    assert app.scope_var.get() == scope and app.hashes_var.get() == raw
+    assert app._selected_authors.winfo_ismapped() and app.clear_authors_button.winfo_ismapped()
+    assert app.urls_text.tk_focusNext() is app.clear_authors_button
+    summary = app._advanced_toggle_var.get()
+    assert "DemoA" not in summary and "最多 100 页" in summary
+    app.clear_authors_button.invoke()
+    _settle(app)
+    assert not app.hashes_var.get() and not app._advanced_options_open
+    assert not app._selected_authors.winfo_ismapped() and not app.clear_authors_button.winfo_ismapped()
+    assert all(w.winfo_ismapped() for w in radios.values()) and radios[scope].instate(["selected"])
+    assert app.root.focus_lastfor() is radios[scope]
+    assert app.max_pages_var.get() == "0100" and app.until_thread_var.get() == "7001"
+    assert "最多 100 页" in app._advanced_toggle_var.get()
+
+
+def test_selected_authors_reflow_when_count_changes(app: gui.App) -> None:
+    app.hashes_var.set("0")
+    _settle(app)
+    first, second = app._selected_authors, app.clear_authors_button
+    # 只留够一位数的空间，人数变化时容器宽度保持不变。
+    width = first.winfo_reqwidth() + second.winfo_reqwidth() + theme.gap(1) + 1
+    first.master.grid_configure(sticky="w")
+    first.master.grid_propagate(False)
+    first.master.configure(width=width, height=second.winfo_reqheight() * 3)
+    _settle(app)
+    assert second.grid_info()["row"] == 0
+    app.hashes_var.set(",".join(str(i) for i in range(1024)))
+    _settle(app)
+    assert first.cget("text") == "已选 1024 位作者" and second.grid_info()["row"] == 1
+    assert all(w.winfo_width() >= w.winfo_reqwidth() for w in (first, second))
+    app.hashes_var.set("0")
+    _settle(app)
+    assert second.grid_info()["row"] == 0
+
+
+def test_author_scope_uses_parsed_values_without_rewriting_input(app: gui.App) -> None:
+    app.scope_var.set("po")
+    for raw, count in [("0", 1), ("  0, 0  ", 1), (", ,  ", 0), ("  DemoA DemoB,DemoA  ", 2), ("", 0)]:
+        app.hashes_var.set(raw)
+        _settle(app)
+        assert app.hashes_var.get() == raw and app.scope_var.get() == "po"
+        summary = app._advanced_toggle_var.get()
+        assert bool(app.clear_authors_button.winfo_ismapped()) == bool(count)
+        if count:
+            assert app._selected_authors.cget("text") == f"已选 {count} 位作者"
+            assert f"{count} 位作者" in summary and "Demo" not in summary
+        else:
+            assert "已选" not in summary and "已启用" not in summary
+
+
+def test_collapsed_range_summary_shows_page_limit_and_errors(app: gui.App) -> None:
+    app.max_pages_var.set("100")
+    app.until_thread_var.set("7001")
+    _settle(app)
+    summary = app._advanced_toggle_var.get()
+    assert "截止串号 7001" in summary and "最多 100 页" in summary
+    assert "已启用 页数" not in summary
+    app.until_thread_var.set("bad")
+    assert "截止串号无效" in app._advanced_toggle_var.get() and "最多 100 页" in app._advanced_toggle_var.get()
+    app.max_pages_var.set("bad")
+    assert "无效" in app._advanced_toggle_var.get() and "最多 100 页" not in app._advanced_toggle_var.get()
+    app.until_thread_var.set("")
+    app.max_pages_var.set("0")
+    assert "最多 0 页" not in app._advanced_toggle_var.get() and "已启用" not in app._advanced_toggle_var.get()
+
+
+def test_settings_focus_follows_keyboard_traversal(compact_app: gui.App) -> None:
+    app = compact_app
+    canvas = scroll_canvas(app)
+    assert not app.root.tk.getboolean(canvas.master.cget("takefocus"))
+    for target in (app._output_entry, app.urls_text):
+        target.event_generate("<FocusIn>")
+        # 焦点事件触发滚动，等待 Tk 处理完再测量控件位置。
+        app.root.update()
+        offset = target.winfo_rooty() - canvas.winfo_rooty()
+        assert 0 <= offset <= canvas.winfo_height() - target.winfo_height()
+
+
+@pytest.mark.parametrize("system_scale", (1.25, 1.5))
+def test_form_reflows_at_large_system_and_app_scale(app: gui.App, system_scale: float) -> None:
+    """低分屏同时放大系统和字号后，顶栏、格式、图片和范围控件仍有足够宽度。"""
+    root = app.root
+    scaling = root.tk.call("tk", "scaling")
+    dpi, font = theme.dpi_scale(), theme.font_scale()
+    try:
+        root.tk.call("tk", "scaling", system_scale * 96 / 72)
+        theme.set_dpi_scale(system_scale)
+        app.settings.userhash = "TESTHASH"
+        app.switch_font_scale(1.5, persist=False)
+        root.minsize(984, 688)
+        root.geometry("984x688")
+        app.toggle_advanced_options()
+        _settle(app)
+        for widget in (app.status_pill, app.format_box, app.image_mode_box, app._font_scale_box):
+            assert widget.winfo_ismapped(), widget
+            assert widget.winfo_width() >= widget.winfo_reqwidth(), widget
+        assert app.image_mode_box.winfo_rooty() > app.format_box.winfo_rooty()
+        for label in _widgets(scroll_canvas(app)):
+            if label in (app._selected_authors, app.clear_authors_button):
+                assert not label.winfo_ismapped()
+                continue
+            if isinstance(label, (ttk.Label, ttk.Checkbutton, ttk.Radiobutton, ttk.Button)):
+                assert label.winfo_ismapped() and label.winfo_width() >= label.winfo_reqwidth(), label
+        app.format_box.current(app._format_keys.index("txt"))
+        app._sync_image_mode()
+        _settle(app)
+        assert not app.image_mode_box.winfo_ismapped()
+        app.format_box.current(app._format_keys.index("html"))
+        app._sync_image_mode()
+        _settle(app)
+        assert app.image_mode_box.winfo_width() >= app.image_mode_box.winfo_reqwidth()
+    finally:
+        # 共享根窗口的 Tk 缩放与主题的两项缩放需分别恢复。
+        root.tk.call("tk", "scaling", scaling)
+        theme.set_dpi_scale(dpi)
+        theme.set_font_scale(font)
+
+
+def test_thread_input_shortcut_only_starts_nonempty_idle_jobs(app: gui.App, monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(app, "start", lambda: calls.append("start"))
+    for sequence in ("<Tab>", "<Shift-Tab>", "<Control-Return>"):
+        assert app.urls_text.bind(sequence)
+    app._start_from_input()
+    app.urls_text.insert("1.0", "12345")
+    app._exporting = True
+    app._start_from_input()
+    assert not calls
+    app._exporting = False
+    app._start_from_input()
+    assert calls == ["start"]
+
+
+def test_settings_scroll_does_not_change_format_or_steal_text_scroll(compact_app: gui.App) -> None:
+    app = compact_app
+    canvas = scroll_canvas(app)
+    original = app.current_format()
+    app.format_box.event_generate("<MouseWheel>", delta=-120)
+    app.root.update()
+    assert app.current_format() == original
+    assert canvas.yview()[0] > 0
+
+    canvas.yview_moveto(0)
+    app.urls_text.insert("1.0", "12345\n" * 32)
+    app.urls_text.yview_moveto(0)
+    app.root.update()
+    app.urls_text.event_generate("<MouseWheel>", delta=-120)
+    app.root.update()
+    assert app.urls_text.yview()[0] > 0
+    assert canvas.yview()[0] == 0
+
+
+def test_form_counts_nonblank_lines_and_keeps_them_after_a_theme_change(app: gui.App) -> None:
+    app.urls_text.insert("1.0", "12345\n  \n67890\n")
+    app.root.update()
+    assert "2 行" in app._input_hint.get()
+    app.switch_theme("dark", persist=False)
+    app.root.update()
+    assert "2 行" in app._input_hint.get()
+    app.urls_text.delete("1.0", "end")
+    app.root.update()
+    assert "每行" in app._input_hint.get()
+
+
+def test_thread_input_uses_spare_height_without_scrolling_the_form(app: gui.App) -> None:
+    app.root.geometry("1060x760")
+    _settle(app)
+    app.urls_text.insert("1.0", "12345\n" * 4 + "67890")
+    _settle(app)
+    assert app.urls_text.yview() == (0.0, 1.0)
+    assert not app._scroll_needed
+
+
+@pytest.mark.parametrize("font_scale", [1.0, 1.3])
+def test_thread_input_fits_remaining_space_without_moving_the_filter_toggle(app: gui.App, font_scale: float) -> None:
+    scale = theme.font_scale()
+    try:
+        app.switch_font_scale(font_scale, persist=False)
+        app.cache_info_var.set("缓存：3 个串 · 42 张图片 · 8.6 MB\n演示目录")
+        app.root.minsize(940, 680)
+        for size in ("940x680", "1320x900", "940x680"):
+            app.root.geometry(size)
+            _settle(app)
+            canvas = scroll_canvas(app)
+            field = app.urls_text.master.master
+            lines = int(app.urls_text.cget("height"))
+            assert 4 <= lines <= 12
+            spare = canvas.winfo_height() - canvas.winfo_children()[0].winfo_reqheight()
+            if lines > 4:
+                assert not app._scroll_needed
+            if lines < 12:
+                assert spare < field.winfo_reqheight() / lines + theme.gap(2)
+            toggle_y = app._advanced_toggle.winfo_rooty()
+            for _ in range(2):
+                app.toggle_advanced_options()
+                _settle(app)
+                assert app._advanced_toggle.winfo_rooty() == toggle_y
+                assert int(app.urls_text.cget("height")) == lines
+    finally:
+        theme.set_font_scale(scale)
+
+
+def test_opening_filters_does_not_shrink_input_when_scrollbar_wraps_fields(app: gui.App) -> None:
+    scale = theme.font_scale()
+    try:
+        app.switch_font_scale(1.5, persist=False)
+        app.cache_info_var.set("缓存：3 个串 · 42 张图片 · 8.6 MB\n演示目录")
+        app.root.minsize(940, 680)
+        app.root.geometry("965x830")
+        _settle(app)
+        before = app.urls_text.winfo_height()
+        app.toggle_advanced_options()
+        _settle(app)
+        assert app.urls_text.winfo_height() == before
+    finally:
+        theme.set_font_scale(scale)
+
+
+def test_input_height_settles_after_switching_font_with_open_filters(compact_app, monkeypatch):
+    from xdao.widgets import FlatText
+
+    app = compact_app
+    app.root.geometry("984x841")
+    app.cache_info_var.set("缓存 3 个串，共 4 MB\n" + "C:\\Xdao\\演示目录\\" * 3)
+    _settle(app)
+    heights = []
+    original = FlatText.fit_height
+
+    def fit(field, height, *, max_lines):
+        # 布局循环时停止继续调整，让 Tk 退出事件处理并报告失败。
+        if len(heights) < 32:
+            before = field.text.cget("height")
+            original(field, height, max_lines=max_lines)
+            if field.text.cget("height") != before:
+                heights.append(height)
+
+    monkeypatch.setattr(FlatText, "fit_height", fit)
+    app.switch_font_scale(1.3, persist=False)
+    _settle(app)
+    assert len(heights) < 32, f"输入区高度反复变化：{heights}"
+
+
+@pytest.mark.parametrize(
+    ("sequence", "event_kwargs", "direction"),
+    [
+        ("<MouseWheel>", {"delta": -120}, 1),
+        ("<Button-4>", {}, -1),
+        ("<Button-5>", {}, 1),
+    ],
+)
+def test_scroll_area_mouse_wheel_works_over_its_content(
+    compact_app: gui.App, sequence: str, event_kwargs: dict, direction: int
+) -> None:
+    """指针悬停在左栏子控件上时，滚轮仍可滚动左栏。"""
+    app = compact_app
+
+    canvas = scroll_canvas(app)
+    assert app._scroll_needed is True  # noqa: SLF001
+    if direction < 0:
+        canvas.yview_moveto(1)
+        app.root.update_idletasks()
+        app.root.update()
+    before = canvas.yview()
+
+    app._advanced_toggle.event_generate(sequence, **event_kwargs)
+    app.root.update_idletasks()
+    app.root.update()
+
+    moved = canvas.yview()
+    assert moved[0] < before[0] if direction < 0 else moved[0] > before[0]
+
+    # 相邻区域的滚轮事件应留在各自的控件内。
+    app.log_text.event_generate("<MouseWheel>", delta=-120)
+    app.root.update_idletasks()
+    app.root.update()
+    assert canvas.yview() == moved
+
+
+def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
+    """940×680 下默认内容无需滚动，展开高级选项后能滚到缓存行，进度条始终可见。"""
     app.root.geometry("940x680")
     for _ in range(3):
         app.root.update_idletasks()
@@ -250,17 +646,12 @@ def test_layout_fits_at_the_minimum_window_size(app: gui.App) -> None:
     assert app.cache_label.winfo_rooty() + app.cache_label.winfo_height() <= canvas_bottom
     app.toggle_advanced_options()
     app.root.update_idletasks()
-    assert "已启用 页数" in app._advanced_toggle_var.get()
+    assert "最多 5 页" in app._advanced_toggle_var.get()
     assert not app._scroll_needed
 
 
 def test_footer_does_not_cover_the_scroll_area(app: gui.App) -> None:
-    """底部按钮区必须在滚动区下面，不能压住它。
-
-    v0.22.1 之前左栏的滚动区用 ``pack``、底部按钮区用 ``grid``，同一个容器里两种
-    布局管理器各画各的：运行环境 940x680 时「开始导出」压在导出目录卡片上，缓存那一行
-    永远看不见，滚动也滚不到。
-    """
+    """940×680 下固定操作栏位于滚动区下方，允许边界有 1 像素误差。"""
     app.root.geometry("940x680")
     for _ in range(3):
         app.root.update_idletasks()
@@ -274,11 +665,11 @@ def test_footer_does_not_cover_the_scroll_area(app: gui.App) -> None:
     )
 
 
-# ---------------------------------------------------------------- 底部按钮区
+# 底部操作栏
 
 
 def test_start_button_and_progress_are_inside_the_window(app: gui.App) -> None:
-    """底部整块（按钮 + 进度）必须完整落在客户区里，不能被窗口下沿切掉。"""
+    """操作按钮和进度条的底边应位于窗口客户区内。"""
     outer = app.root.winfo_children()[0]
     footer = outer.grid_slaves(row=1, column=0)[0].winfo_children()[-1]
     bottom = footer.winfo_rooty() - app.root.winfo_rooty() + footer.winfo_height()
@@ -298,25 +689,18 @@ def test_start_button_spans_the_column(app: gui.App) -> None:
     assert app.start_button.winfo_width() >= 250
 
 
-# ---------------------------------------------------------------- 日志区
+# 日志区和字体
 
 
 def _widget_font(widget: tk.Misc) -> tuple[str, int]:
-    """读控件的真实字体族名与字号。
-
-    ``cget("font")`` 给回来的是 Tcl 列表字符串：族名带空格时会加花括号，
-    例如 ``'{Cascadia Mono} 9'``。直接 ``split()`` 会把族名截成 ``'{Cascadia'``,
-    必须按 Tcl 列表解析。
-    """
+    """按 Tcl 列表解析字体族名和字号，保留族名中的空格。"""
     parts = widget.tk.splitlist(str(widget.cget("font")))
     return str(parts[0]), int(parts[1])
 
 
 def test_log_text_is_read_only_and_monospace(app: gui.App) -> None:
     assert str(app.log_text.cget("state")) == "disabled"
-    # 族名不钉死某一个（本机是 Consolas、CI 上可能是别的），但必须跟主题
-    # 此刻认定的等宽字体一致：曾经导入期与有窗口期各探一次，绑出两个族名，
-    # 在 windows-latest 上表现成 assert 'Consolas' == 'Cascadia Mono'。
+    # 可用字体随系统变化，以窗口初始化后主题选定的字体为准。
     family, size = _widget_font(app.log_text)
     assert family == theme.FONT_MONO, (
         f"日志字体 {family!r} 与主题认定的 {theme.FONT_MONO!r} 不一致"
@@ -328,27 +712,17 @@ def test_log_text_is_read_only_and_monospace(app: gui.App) -> None:
     assert app.log_text.winfo_width() > 400
 
 
-#: 子进程里 Tk 起不来时报的话。CI 的 windows 作业实测抖过一次：
-#: `_tkinter.TclError: Can't find a usable init.tcl in the following directories:
-#: C:/hostedtoolcache/windows/Python/3.12.10/x64/tcl/tcl8.6/init.tcl` —— 同 sha 的另一次
-#: 运行是全绿的，属于环境抖动，不该把整个作业判红。
+# 子进程中可重试的 Tk 初始化错误。
 _TK_UNAVAILABLE_MARKERS = ("Can't find a usable", "no display name", "no $DISPLAY")
 
 
 def _tk_broke_in_child(stderr: str) -> bool:
-    """子进程失败是否「Tk 起不来」（而不是项目真测出了回归）。"""
+    """检查子进程的错误输出是否符合已知的 Tk 初始化错误。"""
     return any(marker in stderr for marker in _TK_UNAVAILABLE_MARKERS)
 
 
 def _run_in_fresh_process(script: str) -> subprocess.CompletedProcess[str]:
-    """在**全新解释器**里跑一段脚本，跑之前先确认这个解释器里 Tk 能用。
-
-    这样做的原因是要先确认：这段脚本的失败会以「子进程退出码非 0」的形式报出来，而
-    「Tk 起不来」和「项目真发现了回归」看起来一模一样。所以先探一次（跟
-    :func:`make_root` 一样重试几秒），探不成才认输 —— 那种情况下这条用例**没法得到
-    答案**，如实跳过胜过把环境抖动报成回归。真出现了回归（Tk 好、断言没过）时
-    子进程会正常退出，随后的断言照样会红。
-    """
+    """先在子进程中探测 Tk，再用新解释器执行脚本。只有已知的 Tk 初始化错误才重试或跳过。"""
     probe = (
         "import tkinter as tk;"
         "root = tk.Tk();root.withdraw();root.destroy();print('tk ok')"
@@ -385,14 +759,7 @@ def _run_in_fresh_process(script: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_widget_fonts_match_the_theme_after_startup() -> None:
-    """界面控件的字体族必须与 ``theme`` 报的一致 —— 在**全新进程**里验证。
-
-    原因另起进程：``xdao.gui`` 导入期就算好了模块级字体别名，而那时还没有
-    根窗口，``theme.resolve_fonts`` 只能给出候选里的第一个、且（这一版起）
-    不落缓存。CI 上曾因此出现"控件用 Consolas、主题报 Cascadia Mono"。
-    在同进程里测是不可靠的：别的用例可能早就替项目把字体探测做了。子进程
-    则是干净的导入顺序 —— 跟 `python main.py` 一模一样。
-    """
+    """在新进程中按启动顺序导入界面再创建窗口，避免其他用例的字体缓存影响结果。"""
     script = (
         "import tkinter as tk;"
         "from xdao import gui, theme;"
@@ -414,20 +781,16 @@ def test_widget_fonts_match_the_theme_after_startup() -> None:
     assert module_mono == theme_mono, (
         f"模块级 MONO_FONT={module_mono!r} 与 theme.FONT_MONO={theme_mono!r} 分叉"
     )
-    # 字体串在**子进程**里解析（那边的 root 是真的 Tk）。别在父进程里用
-    # ``tk.Tcl()`` —— 那是纯 Tcl 解释器，CI 的 windows runner 上连 init.tcl 都找不到
-    # （run 36885850517 就是这样把整个作业判红的），而 ``widget.tk.splitlist(...)``
-    # 才是可靠读法（见 :func:`_widget_font`）。
+    # 字体列表由创建控件的子进程解析，父进程无需另建 Tcl 解释器。
     assert log_family == theme_mono, (
         f"日志控件字体 {log_font!r} 与主题 {theme_mono!r} 不一致"
     )
-    # 导入期没有窗口，给的是候选里的第一个 —— 允许与运行期不同，
-    # 但不许被"粘住"（上面两条断言就是在查这件事）。
+    # 导入时尚未枚举系统字体，候选值可与窗口初始化后的结果不同。
     assert at_import in set(theme.MONO_FONT_CANDIDATES)
 
 
 def test_module_font_aliases_follow_the_theme(app: gui.App) -> None:
-    """``setup_style`` 之后，``gui`` 的模块级字体别名必须已经重算过。"""
+    """初始化样式后，gui 的字体别名应与主题一致。"""
     assert gui.MONO_FONT[0] == theme.FONT_MONO
     assert gui.BODY_FONT[0] == theme.FONT_UI
     assert gui.SMALL_FONT[0] == theme.FONT_UI
@@ -466,10 +829,7 @@ def test_log_widget_is_wired_to_the_log_method(app: gui.App) -> None:
     assert app.log_text.get("sel.first", "sel.last").endswith("导出失败：示例")
 
 
-# ---------------------------------------------------------------- 图片行
-# v0.16.0 之前「图片」下拉只对 EPUB 显示（别的格式永远 base64 内嵌）。
-# 现在几种模式对 HTML / PDF 也生效、v0.20.0 起 Markdown 也能存同名目录，
-# 这一行就得跟着格式出现；只有 TXT 这种根本存不了图的格式不显示。
+# 图片选项随导出格式切换，纯文本隐藏整行。
 
 
 def test_image_row_follows_the_format(app: gui.App) -> None:
@@ -487,11 +847,11 @@ def test_image_row_follows_the_format(app: gui.App) -> None:
         assert not app.image_mode_frame.winfo_ismapped(), key
 
 
-# ------------------------------------------------- 导出目录写不进去时的自动换地方
+# 导出目录选择与回退
 
 
 def _stub_export_thread(monkeypatch) -> None:
-    """别让 start() 真的开线程跑导出：只验它进门前那几步。"""
+    """替换导出线程和队列轮询，单独测试启动前的准备工作。"""
     monkeypatch.setattr(
         gui.threading, "Thread", lambda *a, **k: type("T", (), {"start": lambda self: None})()
     )
@@ -501,10 +861,7 @@ def _stub_export_thread(monkeypatch) -> None:
 def test_start_wires_the_resolved_directory_into_the_progress(
     app: gui.App, monkeypatch, tmp_path: Path
 ) -> None:
-    """``start()`` 拿 ``prepare_export_dir()`` 的结果开工，并把目录写进日志。
-
-    这里只验"进门那几步"，不验导出本身：线程被换成空壳，``_poll_export`` 也被挡掉。
-    """
+    """开始导出时在日志中记录实际使用的目录。"""
     chosen = tmp_path / "导出"
     chosen.mkdir()
     app.output_var.set(str(chosen))
@@ -529,22 +886,18 @@ def _keep(path: str):
 
 
 def test_start_moves_to_a_writable_directory(app: gui.App, monkeypatch, tmp_path: Path) -> None:
-    """导出目录写不进去时，界面要自动换到能写的位置并说清楚。
-
-    实际遇到的场景：目录设在桌面下的新文件夹（受控文件夹访问的保护范围），
-    抓取全部成功、写文件时 ``[Errno 13]``，整趟白跑。
-    """
+    """默认目录不可写时切换到可写目录，并更新输入框、提示和日志。"""
     from xdao.exporters._shared import DirChoice
 
     fallback_dir = tmp_path / "兜底" / "导出"
     blocked = tmp_path / "桌面" / "被拦的新文件夹"
     blocked.mkdir(parents=True)
     app.output_var.set(str(blocked))
-    app.settings.userhash = "TESTHASH"  # 跳过"请先登录"的检查
+    app.settings.userhash = "TESTHASH"
     note = f"导出目录 {blocked} 写不进去，已自动改用 {fallback_dir}。"
 
     def fake_choose(requested, *, kind="导出", allow_fallback=True, probe=None):
-        assert allow_fallback is True  # 没在「更改…」里选过，允许换地方
+        assert allow_fallback is True  # 未手动指定目录时允许自动回退。
         return DirChoice(fallback_dir, [note], True)
 
     shown: list[tuple[str, str]] = []
@@ -558,13 +911,13 @@ def test_start_moves_to_a_writable_directory(app: gui.App, monkeypatch, tmp_path
     assert resolved == str(fallback_dir)
     assert app.output_var.get() == str(fallback_dir)
     assert fallback_dir.is_dir(), "兜底目录要当场建出来，否则第一次导出就写不进去"
-    assert shown and shown[0][0] == "导出目录已自动改到能写的位置"
+    assert shown and shown[0][0] == "已自动切换导出目录"
     assert str(fallback_dir) in shown[0][1]
     assert str(fallback_dir) in app.log_text.get("1.0", "end")
 
 
 def test_start_keeps_a_user_chosen_directory(app: gui.App, monkeypatch, tmp_path: Path) -> None:
-    """在「更改…」里选过的目录不换：只报错，不动他的选择。"""
+    """用户手动指定的目录不可写时保留原路径并记录错误。"""
     from xdao.exporters._shared import DirChoice
 
     blocked = tmp_path / "用户选的目录"
@@ -593,7 +946,7 @@ def test_start_keeps_a_user_chosen_directory(app: gui.App, monkeypatch, tmp_path
 def test_prepare_export_dir_stops_when_the_directory_cannot_be_created(
     app: gui.App, monkeypatch
 ) -> None:
-    """连目录都建不出来时返回 None（``start()`` 靠它决定不往下走）。"""
+    """创建目录失败时返回 None，阻止导出启动。"""
     from xdao.exporters._shared import OutputDirNotWritable
 
     warnings: list[tuple[str, str]] = []
@@ -608,18 +961,13 @@ def test_prepare_export_dir_stops_when_the_directory_cannot_be_created(
     assert warnings and warnings[0][0] == "导出目录不可用"
 
 
-# --------------------------------------------------------------- 收尾不能崩
+# 导出完成后的目录提示
 
 
 def test_finish_reports_the_directory_without_a_local_output_dir(
     app: gui.App, monkeypatch
 ) -> None:
-    """``_finish()`` 不许引用 ``start()`` 的局部变量 ``output_dir``。
-
-    2026-09-30 实测：一趟导出结束后弹「NameError: name 'output_dir' is not
-    defined」—— ``_finish`` 是 ``_poll_export`` 从队列回调里调的，那里根本
-    看不到 ``start()`` 的局部变量，只能读实例上的值。
-    """
+    """导出完成回调从实例读取实际目录，此时 start 的局部变量已离开作用域。"""
     dialogs: list[tuple[str, str]] = []
     monkeypatch.setattr(
         gui.messagebox, "showwarning", lambda title, msg: dialogs.append((title, msg))
@@ -631,8 +979,8 @@ def test_finish_reports_the_directory_without_a_local_output_dir(
 
     app._finish(0, 1, ["https://www.nmbxd1.com/t/12345678"], 18.4, [])  # noqa: SLF001
 
-    assert dialogs, "部分失败时必须弹提示"
-    assert dialogs[0][0] == "部分失败"
+    assert dialogs, "导出失败时必须弹提示"
+    assert dialogs[0][0] == "导出失败"
     assert r"<盘符>\X岛备份" in dialogs[0][1]
     assert app._exporting is False  # noqa: SLF001
     assert app._last_failed == ["https://www.nmbxd1.com/t/12345678"]  # noqa: SLF001
@@ -641,20 +989,20 @@ def test_finish_reports_the_directory_without_a_local_output_dir(
 def test_finish_falls_back_to_the_output_box_when_the_instance_value_is_missing(
     app: gui.App, monkeypatch
 ) -> None:
-    """实例值万一没落下，收尾也要给出一个目录，而不是抛异常。"""
+    """实例未记录导出目录时，使用输入框中的路径。"""
     app.output_var.set(r"<盘符>\某人选的目录")
     app._output_dir = ""  # noqa: SLF001
 
     assert app._resolved_output_dir() == r"<盘符>\某人选的目录"  # noqa: SLF001
 
 
-# ------------------------------------------------------------------ 暗色模式
+# 主题切换
 
 
 def test_theme_switch_repaints_and_keeps_what_the_user_typed(
     app: gui.App, monkeypatch
 ) -> None:
-    """切主题：配色真的换掉、界面重画、日志与串网址都还在。"""
+    """切换主题时更新控件和日志标签配色，保留输入内容、日志及标签范围。"""
     requests: list[tuple[str, str, object]] = []
     monkeypatch.setattr(
         gui.messagebox, "showinfo", lambda title, msg: requests.append((title, msg, None))
@@ -686,15 +1034,60 @@ def test_theme_switch_repaints_and_keeps_what_the_user_typed(
     assert app._theme_var.get() == "dark"  # noqa: SLF001
     assert "深色" in app.log_text.get("1.0", "end")
 
-    # 切回浅色，别把深色主题漏给后面的用例（根窗口是本模块共用的）
+    # 根窗口在用例间共享，切回浅色以免影响后续断言。
     assert app.switch_theme("light") is True
     app.root.update_idletasks()
     assert gui.CARD == theme.LIGHT.surface
-    assert not requests, "没在忙，不该弹「正在忙」"
+    assert not requests, "没在忙，不该弹「任务进行中」"
+
+
+def test_appearance_keeps_an_empty_folder_and_its_cache_location(app: gui.App) -> None:
+    _wait_cache_cleanup(app)
+    app.settings.cache_dir = ""
+    app.output_var.set("")
+    location = app._cache_location()
+    app.cache_info_var.set(str(location[1]))
+    app.switch_theme("dark")
+    _settle(app)
+    assert app.output_var.get() == ""
+    assert app._cache_location() == location
+    assert app.cache_info_var.get() == str(location[1])
+
+
+@pytest.mark.parametrize("change", ["theme", "font"])
+def test_appearance_keeps_reading_position_and_selection(compact_app: gui.App, change: str) -> None:
+    app = compact_app
+    app.urls_text.insert("1.0", "\n".join(str(i) for i in range(7001, 7101)))
+    for i in range(100):
+        app.log(f"导出失败：第 {i} 项")
+    app.progress_var.set("导出完成，有缺页")
+    _settle(app)
+    app.urls_text.mark_set("insert", "32.2")
+    app.urls_text.tag_add("sel", "31.0", "31.4")
+    app.urls_text.yview("30.0")
+    app.log_text.yview("59.0")
+    scroll_canvas(app).yview_moveto(1)
+    _settle(app)
+    first_url = app.urls_text.index("@0,0")
+    first_log = app.log_text.index("@0,0")
+    assert first_url == "30.0" and first_log == "59.0"
+    assert scroll_canvas(app).yview()[0] > 0
+
+    if change == "theme":
+        app.switch_theme("dark")
+    else:
+        app.switch_font_scale(1.3)
+    _settle(app)
+    assert app.urls_text.index("insert") == "32.2"
+    assert tuple(map(str, app.urls_text.tag_ranges("sel"))) == ("31.0", "31.4")
+    assert app.urls_text.index("@0,0") == first_url
+    assert app.log_text.index("@0,0") == first_log
+    assert scroll_canvas(app).yview()[1] == 1
+    assert app.progress_var.get() == "导出完成，有缺页"
 
 
 def test_theme_switch_is_skipped_for_the_same_palette(app: gui.App) -> None:
-    """已经是这个配色就不用重画（返回 False）。"""
+    """重复应用同一配色时返回 False。"""
     app.switch_theme("light")
 
     assert app.switch_theme("light") is False
@@ -702,7 +1095,7 @@ def test_theme_switch_is_skipped_for_the_same_palette(app: gui.App) -> None:
 
 
 def test_theme_selector_refuses_to_switch_while_exporting(app: gui.App, monkeypatch) -> None:
-    """导出/监控跑着的时候不换配色：提示一句，下拉框回退，界面不动。"""
+    """导出期间切换主题时提示任务进行中，将下拉框恢复到原配色。"""
     notices: list[tuple[str, str]] = []
     monkeypatch.setattr(
         gui.messagebox, "showinfo", lambda title, msg: notices.append((title, msg))
@@ -713,7 +1106,7 @@ def test_theme_selector_refuses_to_switch_while_exporting(app: gui.App, monkeypa
 
     app._on_theme_selected()  # noqa: SLF001
 
-    assert notices and notices[0][0] == "正在忙"
+    assert notices and notices[0][0] == "任务进行中"
     assert app._theme_name == "light"  # noqa: SLF001
     assert app._theme_var.get() == "light"  # noqa: SLF001
     assert gui.CARD == before
@@ -721,7 +1114,7 @@ def test_theme_selector_refuses_to_switch_while_exporting(app: gui.App, monkeypa
 
 
 def test_open_dialogs_follow_the_theme(app: gui.App, monkeypatch) -> None:
-    """已经打开的对话框也要跟着换色（它们不在界面重建范围内）。"""
+    """已打开的对话框不随主界面重建，原生控件仍需同步配色。"""
     dialog = tk.Toplevel(app.root)
     frame = tk.Frame(dialog, bg=theme.LIGHT.surface)
     frame.pack()
@@ -736,12 +1129,7 @@ def test_open_dialogs_follow_the_theme(app: gui.App, monkeypatch) -> None:
         app.switch_theme("light")
 
 
-# ---------- 说明文字与按钮排：窗口小的时候也不能缺字 ----------
-#
-# 现象就是「窗口拉窄一点，介绍文字的右边会被切掉」（自检窗口最明显）。查下去才发现
-# 同一类毛病有好几处：介绍标签没有 wraplength（整句 1188px 摊开等着被裁）、
-# 缓存那行的两个按钮被挤到卡片外面、日志卡片里最后一枚按钮只剩半个。
-# 下面这些用例盯的就是「控件拿到的位置装不装得下它要显示的字」。
+# 窄窗口下的文字换行与按钮布局
 
 
 def _widgets(widget: tk.Misc):
@@ -752,18 +1140,14 @@ def _widgets(widget: tk.Misc):
 
 
 def _settle(app: gui.App, rounds: int = 4) -> None:
-    """让 Configure 事件走完（换行宽度靠它算）。"""
+    """等待 Configure 事件更新布局和换行宽度。"""
     for _ in range(rounds):
         app.root.update_idletasks()
         app.root.update()
 
 
 def _holder(app: gui.App, width: int, height: int = 200) -> tk.Frame:
-    """一个定宽容器，用来逼出窄布局。
-
-    ``pack_propagate(False)`` 是关键：否则容器会被子控件的自然宽度撑开，
-    永远测不到「装不下」的情形。
-    """
+    """关闭尺寸传播，防止子控件撑宽用于测试窄布局的容器。"""
     holder = tk.Frame(app.root, width=width, height=height)
     holder.pack_propagate(False)
     holder.pack()
@@ -772,7 +1156,7 @@ def _holder(app: gui.App, width: int, height: int = 200) -> tk.Frame:
 
 
 def test_wrap_to_width_follows_the_label(app: gui.App) -> None:
-    """换行宽度跟着控件实际宽度走。"""
+    """标签的换行宽度随实际宽度更新。"""
     holder = _holder(app, 300)
     try:
         label = ttk.Label(holder, text="一" * 60)
@@ -789,7 +1173,7 @@ def test_wrap_to_width_follows_the_label(app: gui.App) -> None:
 
 
 def test_wrap_to_width_keeps_a_floor_for_collapsed_windows(app: gui.App) -> None:
-    """窗口被拖到只剩几十像素时也要留个下限，别算成 0（那就又变回不换行了）。"""
+    """为窄窗口保留最小换行宽度，Tk 会将 wraplength=0 解释为禁用换行。"""
     holder = _holder(app, 30)
     try:
         label = ttk.Label(holder, text="一" * 60)
@@ -802,11 +1186,11 @@ def test_wrap_to_width_keeps_a_floor_for_collapsed_windows(app: gui.App) -> None
 
 
 def test_fold_buttons_when_narrow_keeps_the_primary_row_on_top(app: gui.App) -> None:
-    """窄了只把次要按钮挪到第二行，主按钮留在第一行（第一行不能空着）。"""
+    """宽度不足时将次要按钮移到第二行，主按钮保留在首行。"""
     holder = _holder(app, 700)
     row = ttk.Frame(holder)
     row.pack(fill="x")
-    primary = [ttk.Button(row, text=text) for text in ("重新自检", "检查联网", "试浏览器")]
+    primary = [ttk.Button(row, text=text) for text in ("重新自检", "检查联网", "测试浏览器")]
     secondary = [ttk.Button(row, text=text) for text in ("复制结果", "关闭")]
     try:
         gui.fold_buttons_when_narrow(row, primary, secondary)
@@ -827,11 +1211,7 @@ def test_fold_buttons_when_narrow_keeps_the_primary_row_on_top(app: gui.App) -> 
 
 
 def test_buttons_stay_inside_their_parent_in_the_main_window(app: gui.App) -> None:
-    """主窗口拉到最小尺寸时，按钮也不能被挤到父容器外面。
-
-    缓存那行原来就是「标签先 pack、按钮后 pack」，940 宽时两个按钮被推到
-    卡片外面 —— 看不见也点不到。
-    """
+    """窗口缩至最小宽度时，可见按钮均应位于父容器内。"""
     app.root.geometry("940x682")
     _settle(app)
 
@@ -851,7 +1231,7 @@ def test_buttons_stay_inside_their_parent_in_the_main_window(app: gui.App) -> No
 
 
 def test_selftest_intro_wraps_at_the_minimum_size(app: gui.App) -> None:
-    """自检窗口缩到最小尺寸时，介绍文字整句都看得见（这一类毛病的一处）。"""
+    """自检窗口缩至 520×460 时，说明文字自动换行，按钮保持完整可见。"""
     app.open_selftest()
     dialog = app._selftest_dialog  # noqa: SLF001
     assert dialog is not None
@@ -860,8 +1240,12 @@ def test_selftest_intro_wraps_at_the_minimum_size(app: gui.App) -> None:
         _settle(app)
 
         intro = dialog.intro  # noqa: SLF001
+        description = str(intro.cget("text"))
+        assert "不联网、不修改设置" in description
+        assert "「检查联网」会访问 X 岛" in description
+        assert "临时资料目录" in description and "不影响原有登录状态" in description
         assert int(str(intro.cget("wraplength"))) <= intro.winfo_width() + 1
-        assert intro.winfo_height() > 30, "整句 1188px 塞进 456px，该换成好几行"
+        assert intro.winfo_height() > 30, "说明文字应自动换行"
         for widget in _widgets(dialog):
             if widget.winfo_class() != "TButton" or not widget.winfo_ismapped():
                 continue
@@ -875,30 +1259,24 @@ def test_selftest_intro_wraps_at_the_minimum_size(app: gui.App) -> None:
 
 
 def test_selftest_minimum_size_fits_the_folded_buttons(app: gui.App) -> None:
-    """520 宽时按钮排折成两行，最小高度（460）要装得下整块。"""
+    """自检窗口最小尺寸为 520×460，给换行后的按钮留出高度。"""
     app.open_selftest()
     dialog = app._selftest_dialog  # noqa: SLF001
     assert dialog is not None
     try:
         assert dialog.minsize() == (520, 460)
-        dialog.geometry("520x300")  # 比最小高度还矮
+        dialog.geometry("520x300")  # 请求低于最小高度的窗口。
         _settle(app)
         assert dialog.winfo_height() >= 460
     finally:
         dialog.destroy()
 
 
-# ---------------------------------------------------------------------------
-# 「直接粘贴饼干登录」窗口
-#
-# 「用浏览器登录」弹出来的那个浏览器窗口，原因是空的 —— 原来只有 simpledialog
-# 的一行字，讲不清「独立资料目录的用途」「去哪儿抄 userhash」。
-# 这一版换成自家窗口，下面几条守住它。
-# ---------------------------------------------------------------------------
+# 粘贴饼干对话框
 
 
 def test_paste_dialog_picks_the_value_out_of_a_whole_cookie_string(app: gui.App) -> None:
-    """用户复制到的是整段 cookie，不该逼他自己找 userhash= 在哪。"""
+    """粘贴完整 Cookie 字符串时提取 userhash。"""
     dialog = gui.PasteCookieDialog(app.root)
     try:
         dialog.text.insert("1.0", "other=1; userhash=ABCD1234; sid=xyz; theme=dark")
@@ -913,7 +1291,7 @@ def test_paste_dialog_picks_the_value_out_of_a_whole_cookie_string(app: gui.App)
 def test_paste_dialog_keeps_the_window_open_when_there_is_no_userhash(
     app: gui.App, monkeypatch
 ) -> None:
-    """粘错了不能抛异常、不能把垃圾值当饼干，也不能把窗口关掉让他重粘。"""
+    """输入缺少 userhash 时提示错误，保留窗口供用户修改。"""
     warnings: list[tuple] = []
     monkeypatch.setattr(gui.messagebox, "showwarning", lambda *a, **k: warnings.append(a))
 
@@ -931,7 +1309,7 @@ def test_paste_dialog_keeps_the_window_open_when_there_is_no_userhash(
 
 
 def test_paste_dialog_explains_itself_at_the_minimum_size(app: gui.App) -> None:
-    """最小尺寸下两段说明都要完整可读（这是这一版真正交付的东西）。"""
+    """最小尺寸下两段说明都应完整可读。"""
     dialog = gui.PasteCookieDialog(app.root)
     try:
         dialog.geometry("560x430")
@@ -943,7 +1321,7 @@ def test_paste_dialog_explains_itself_at_the_minimum_size(app: gui.App) -> None:
             if widget.winfo_class() == "Label" and str(widget.cget("text")).strip()
         ]
         texts = "\n".join(str(label.cget("text")) for label in labels)
-        assert "不会去翻你自己浏览器的数据" in texts
+        assert "不会读取日常浏览器" in texts and "请勿分享" in texts
         assert "F12" in texts and "应用程序 / Application" in texts
         for label in labels:
             assert int(str(label.cget("wraplength"))) <= label.winfo_width() + 1, str(
@@ -955,7 +1333,7 @@ def test_paste_dialog_explains_itself_at_the_minimum_size(app: gui.App) -> None:
 
 
 def test_ask_pasted_cookie_returns_what_the_window_collected(app: gui.App, monkeypatch) -> None:
-    """wait_window 那条路：窗口自己关掉之后，函数要把摘好的值交出来。"""
+    """wait_window 结束后返回对话框收集的值。"""
     made: list[gui.PasteCookieDialog] = []
 
     class Spy(gui.PasteCookieDialog):
@@ -977,7 +1355,7 @@ def test_ask_pasted_cookie_returns_what_the_window_collected(app: gui.App, monke
 def test_ask_pasted_cookie_returns_none_when_the_window_is_closed(
     app: gui.App, monkeypatch
 ) -> None:
-    """用户直接关窗：不能抛异常，也不能把 None 当成饼干。"""
+    """未提交就关闭对话框时返回 None。"""
 
     class Spy(gui.PasteCookieDialog):
         def __init__(self, master) -> None:
@@ -989,16 +1367,11 @@ def test_ask_pasted_cookie_returns_none_when_the_window_is_closed(
     assert gui.ask_pasted_cookie(app.root) is None
 
 
-# ---------- 「打开目录」：三道尝试 + 失败说清原因（v0.13.27）----------
+# 打开导出目录
 
 
 def test_open_folder_falls_back_to_explorer(app: gui.App, monkeypatch, tmp_path: Path) -> None:
-    """``os.startfile`` 被系统拒了就直接叫 explorer，并把这步写进日志。
-
-    2026-10-02 运行环境：相关运行环境上 ``os.startfile`` 抛异常，界面上只弹了一个写着
-    路径的提示框，用户以为按钮坏了 —— 真正的原因（系统不让程序拉起资源管理器）
-    被吞掉了。
-    """
+    """os.startfile 失败时改用资源管理器打开目录，成功后记录日志。"""
     folder = tmp_path / "X岛备份"
     app.output_var.set(str(folder))
     attempts: list[list[str]] = []
@@ -1023,7 +1396,7 @@ def test_open_folder_falls_back_to_explorer(app: gui.App, monkeypatch, tmp_path:
 def test_open_folder_says_why_when_every_way_fails(
     app: gui.App, monkeypatch, tmp_path: Path
 ) -> None:
-    """三条路都不行时，每一步的原因都要写进日志与提示框（不再只弹一个路径）。"""
+    """三种打开方式均失败时，日志和提示框分别列出各次失败的原因。"""
     folder = tmp_path / "X岛备份"
     app.output_var.set(str(folder))
     shown: list[tuple[str, str]] = []
@@ -1037,7 +1410,7 @@ def test_open_folder_says_why_when_every_way_fails(
 
     app.open_folder()
 
-    assert shown and shown[0][0] == "目录"
+    assert shown and shown[0][0] == "无法打开目录"
     assert str(folder) in shown[0][1]
     assert "拒绝访问" in shown[0][1]
     log = app.log_text.get("1.0", "end")
@@ -1049,7 +1422,7 @@ def test_open_folder_says_why_when_every_way_fails(
 def test_open_folder_reports_a_directory_it_cannot_create(
     app: gui.App, monkeypatch, tmp_path: Path
 ) -> None:
-    """目录建不出来时当场说清（这个 mkdir 以前在 try 外面，会炸成 Tk 回调异常）。"""
+    """创建目录失败时显示原因，避免异常中断 Tk 回调。"""
     folder = tmp_path / "打不开的目录" / "X岛备份"
     app.output_var.set(str(folder))
     errors: list[tuple[str, str]] = []
@@ -1068,13 +1441,13 @@ def test_open_folder_reports_a_directory_it_cannot_create(
     app.open_folder()
 
     assert spawned == [], "目录都建不出来就不该再去拉资源管理器"
-    assert errors and errors[0][0] == "打不开这个目录"
+    assert errors and errors[0][0] == "无法打开目录"
     assert "Permission denied" in errors[0][1]
-    assert "目录建不出来" in app.log_text.get("1.0", "end")
+    assert "无法创建目录" in app.log_text.get("1.0", "end")
 
 
 def test_open_folder_asks_for_a_directory_first(app: gui.App, monkeypatch) -> None:
-    """没填目录时先提示，不去碰系统。"""
+    """未填目录时提示用户选择路径。"""
     app.output_var.set("")
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -1085,9 +1458,7 @@ def test_open_folder_asks_for_a_directory_first(app: gui.App, monkeypatch) -> No
 
     assert warnings and warnings[0][0] == "提示"
 
-# ---------------------------------------------------------------------------
-# 队列轮询：导出进度/日志、挑饼干的两条出口（v0.21.2 补）
-# ---------------------------------------------------------------------------
+# 导出和饼干选择的队列轮询
 
 
 def test_poll_export_yields_to_tk_and_preserves_log_order(app: gui.App, monkeypatch) -> None:
@@ -1114,11 +1485,7 @@ def test_poll_export_yields_to_tk_and_preserves_log_order(app: gui.App, monkeypa
 
 
 def test_poll_export_shows_progress_and_writes_logs(app: gui.App) -> None:
-    """导出线程只往队列里塞消息，界面靠这条循环把它们落到进度条与日志上。
-
-    钉它是因为：日志丢一条，用户就看不到「哪一步卡住了」，而这条链路
-    中间隔着队列，平时跑界面很难察觉少了一行。
-    """
+    """轮询导出队列，将后台消息同步到进度条和日志。"""
     app._exporting = True  # noqa: SLF001
     app._export_queue.put(("progress", (3, 10, "正在抓第 4 页")))  # noqa: SLF001
     app._export_queue.put(("log", "这一行应该出现在日志里"))  # noqa: SLF001
@@ -1151,18 +1518,16 @@ def test_poll_cookies_says_when_the_first_page_has_nothing_to_pick(
 
     app._poll_cookies()  # noqa: SLF001
 
-    assert shown == [("提示", "第一页里没有可选的饼干。")]
+    assert shown == [("提示", "首页没有可选的饼干。")]
     assert str(app.pick_cookie_button.cget("state")) == "normal"
 
 
 
-# ---------------------------------------------------------------------------
-# 登录对话框的两条轮询：验证码加载（_poll_form）与账号密码登录（_poll_login）
-# ---------------------------------------------------------------------------
+# 登录对话框的验证码与登录结果轮询
 
 
 class _FakeForm:
-    """`client.fetch_login_form()` 的返回值里，对话框只用到这两样。"""
+    """模拟登录表单中对话框需要的字段。"""
 
     def __init__(self, captcha_bytes: bytes = b"", hash_value: str = "abc123") -> None:
         self.captcha_bytes = captcha_bytes
@@ -1177,7 +1542,7 @@ _GIF_1X1 = (
 
 
 def _login_dialog(root_window: tk.Tk) -> gui.LoginDialog:
-    """开一个登录对话框：client 用空壳（这些用例只手动喂队列，不真的联网）。"""
+    """用模拟客户端构造登录对话框，由用例直接向队列写入消息。"""
     return gui.LoginDialog(root_window, object())  # type: ignore[arg-type]
 
 
@@ -1197,7 +1562,7 @@ def test_login_dialog_puts_the_captcha_on_the_button(root_window: tk.Tk) -> None
 def test_login_dialog_falls_back_to_a_refresh_button_for_a_broken_captcha(
     root_window: tk.Tk,
 ) -> None:
-    """验证码图坏了不能把按钮永远卡在「加载中…」上，得让人点一下重试。"""
+    """验证码图片损坏时恢复刷新按钮。"""
     dialog = _login_dialog(root_window)
     try:
         dialog._result_queue.put(("form", _FakeForm(b"not an image")))  # noqa: SLF001
@@ -1242,7 +1607,7 @@ def test_login_dialog_demands_all_three_fields(
 
         dialog._do_login()  # noqa: SLF001
 
-        assert warned == [("提示", "请填写账号、密码和验证码。")]
+        assert warned == [("登录信息不完整", "请填写邮箱、密码和验证码。")]
     finally:
         dialog.destroy()
 
@@ -1263,7 +1628,7 @@ def test_login_dialog_waits_until_the_captcha_is_loaded(
 
         dialog._do_login()  # noqa: SLF001
 
-        assert warned == [("提示", "验证码还没加载完成，请稍候。")]
+        assert warned == [("验证码未就绪", "请等待验证码加载完成，或点击「刷新」重试。")]
     finally:
         dialog.destroy()
 
@@ -1306,11 +1671,7 @@ def test_login_dialog_explains_a_failed_login_and_refreshes_the_captcha(
 def test_login_dialog_keeps_waiting_while_the_captcha_is_on_its_way(
     root_window: tk.Tk,
 ) -> None:
-    """队列还空着且仍在忙：不该结束轮询，而要再排一次。
-
-    这条分支如果被删掉，界面就永远停在「加载中…」——后台线程还在跑，
-    却再也没人来收它的结果。
-    """
+    """验证码仍在加载时，空队列只表示结果尚未到达，需继续轮询。"""
     dialog = _login_dialog(root_window)
     scheduled: list[tuple[int, object]] = []
     try:
@@ -1340,9 +1701,7 @@ def test_login_dialog_keeps_waiting_while_the_login_is_on_its_way(
     finally:
         dialog.destroy()
 
-# ---------------------------------------------------------------------------
-# 主窗口上的几条动作：清缓存、更新提示、联网检查、开监控前的拦路条件
-# ---------------------------------------------------------------------------
+# 缓存管理、更新提示、联网检查和监控条件
 
 
 def test_clear_cache_says_there_is_nothing_to_clear(
@@ -1352,7 +1711,7 @@ def test_clear_cache_says_there_is_nothing_to_clear(
     monkeypatch.setattr(
         gui.messagebox, "showinfo", lambda title, body, **kw: said.append((title, body))
     )
-    monkeypatch.setattr(app, "current_cache_dir", lambda: tmp_path / "missing")
+    app.settings.cache_dir = str(tmp_path / "missing")
 
     app.clear_cache()
 
@@ -1365,39 +1724,223 @@ def test_clear_cache_does_nothing_when_the_user_says_no(
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     (cache_dir / "keep.txt").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: False)
+    app.settings.cache_dir = str(cache_dir)
+    cache = ThreadCache(cache_dir, 123)
+    cache.save()
+    prompts = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, text: prompts.append(text) or False)
     refreshed: list[int] = []
     monkeypatch.setattr(app, "refresh_cache_info", lambda: refreshed.append(1))
 
     app.clear_cache()
 
+    assert "可识别的串信息、分页" in prompts[0]
+    assert "保留导出文件、监控记录" in prompts[0]
+    assert str(cache_dir) in prompts[0]
+    assert "重新下载" in prompts[0]
     assert (cache_dir / "keep.txt").exists()
+    assert cache.path.exists()
     assert refreshed == []
 
 
-def test_clear_cache_removes_the_directory_and_logs_it(
+def _wait_cache_cleanup(app: gui.App) -> None:
+    """清理结束后，等待后台统计通过 Tk 轮询更新界面。"""
+    deadline = time.monotonic() + 5
+    while (app.is_busy() or app._cache_scan) and time.monotonic() < deadline:
+        app.root.update()
+        time.sleep(0.01)
+    assert not app.is_busy()
+    assert app._cache_scan is None
+
+
+def test_cache_refreshes_once_when_the_edited_output_directory_is_committed(app, artifacts_dir, monkeypatch):
+    from xdao.ui import files
+
+    _wait_cache_cleanup(app)
+    scans = []
+
+    def summarize(requested, actual):
+        scans.append(actual)
+        return str(actual)
+
+    monkeypatch.setattr(files, "_cache_summary", summarize)
+    entry = app._output_entry
+    assert entry.bind("<Return>")
+    app.output_var.set(str(artifacts_dir / "fixed"))
+    entry.event_generate("<FocusOut>")  # 独立缓存目录不随导出目录变化。
+    assert app._cache_scan is None
+
+    app.settings.cache_dir = ""
+    for name in ("n", "ne", "new"):
+        app.output_var.set(str(artifacts_dir / name))
+    assert app._cache_scan is None
+    # 连续失焦只提交一次最终路径。
+    entry.event_generate("<FocusOut>")
+    entry.event_generate("<FocusOut>")
+    _wait_cache_cleanup(app)
+    assert app.cache_info_var.get() == str(artifacts_dir / "new" / ".cache")
+    entry.event_generate("<FocusOut>")
+    assert app._cache_scan is None
+    monkeypatch.setattr(app, "_closing", True)
+    app.output_var.set(str(artifacts_dir / "closed"))
+    entry.event_generate("<FocusOut>")
+    assert app._cache_scan is None
+    assert scans == [artifacts_dir / "new" / ".cache"]
+
+
+def test_old_cache_result_does_not_trigger_scans_for_half_typed_paths(app, artifacts_dir, monkeypatch):
+    _wait_cache_cleanup(app)
+    entry = app._output_entry
+    monkeypatch.setattr(entry, "focus_get", lambda: entry)
+    app.settings.cache_dir = ""
+    app.output_var.set(str(artifacts_dir / "old"))
+    app.refresh_cache_info()
+    # 旧扫描返回时输入框仍有焦点，等待编辑结束再扫描新路径。
+    app.output_var.set(str(artifacts_dir / "half"))
+    _wait_cache_cleanup(app)
+    assert "回车" in app.cache_info_var.get()
+    app.output_var.set(str(artifacts_dir / "finished"))
+    entry.event_generate("<FocusOut>")
+    _wait_cache_cleanup(app)
+    assert str(artifacts_dir / "finished" / ".cache") in app.cache_info_var.get()
+
+
+@pytest.mark.parametrize("flag", ["_exporting", "_watching", "_watch_stopping", "_clearing_cache"])
+def test_clear_cache_is_refused_while_busy(app, monkeypatch, flag):
+    notices = []
+    monkeypatch.setattr(app, flag, True)
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: notices.append(title))
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a: pytest.fail("任务中不应再弹确认"))
+    app.clear_cache()
+    assert notices == ["任务进行中"]
+
+
+def test_clear_cache_rechecks_busy_after_confirmation(app, artifacts_dir, monkeypatch):
+    app.settings.cache_dir = str(artifacts_dir)
+    cache = ThreadCache(artifacts_dir, 123)
+    cache.save()
+    notices = []
+
+    def confirm(*args):
+        monkeypatch.setattr(app, "_watching", True)
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", confirm)
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: notices.append(title))
+    app.clear_cache()
+    assert notices == ["任务进行中"]
+    assert not app._clearing_cache and cache.path.exists()
+
+
+def test_clear_cache_uses_only_the_displayed_fallback(app, artifacts_dir, monkeypatch):
+    original = ThreadCache(artifacts_dir / "original", 123)
+    fallback = ThreadCache(artifacts_dir / "fallback", 123)
+    original.save()
+    fallback.save()
+    app.settings.cache_dir = str(original.cache_dir)
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: (fallback.cache_dir, "写入失败"))
+    assert app.current_cache_dir() == fallback.cache_dir
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计或清理时不能重新探测目录"))
+    app.refresh_cache_info()
+    _wait_cache_cleanup(app)
+    assert str(fallback.cache_dir) in app.cache_info_var.get()
+    assert "已自动切换目录" in app.cache_info_var.get()
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, body: str(fallback.cache_dir) in body)
+    app.clear_cache()
+    _wait_cache_cleanup(app)
+    assert original.path.exists() and not fallback.path.exists()
+    assert "0 个串" in app.cache_info_var.get() and str(fallback.cache_dir) in app.cache_info_var.get()
+
+
+def test_export_reports_the_actual_cache_and_clears_only_the_confirmed_path(app, artifacts_dir, monkeypatch):
+    from xdao import cache
+
+    original = ThreadCache(artifacts_dir / "original", 123)
+    fallback = ThreadCache(artifacts_dir / "fallback", 123)
+    original.save()
+    fallback.save()
+    app.settings.cache_dir = str(original.cache_dir)
+    app.settings.userhash = "TESTHASH"
+    app.use_cache_var.set(True)
+    monkeypatch.setattr(cache, "resolve_cache_dir", lambda _: (fallback.cache_dir, "写入失败"))
+    monkeypatch.setattr(gui.CachedThreadFetcher, "fetch", lambda *a, **kw: _FetchResult())
+    monkeypatch.setattr(gui, "create_exporter", lambda *a, **kw: _FakeExporter())
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("统计或清理时不能重新探测目录"))
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **kw: None)
+    app.start(["12345678"])
+    _wait_cache_cleanup(app)
+    assert app.client.image_cache_dir == fallback.cache_dir / "images"
+    assert str(fallback.cache_dir) in app.cache_info_var.get()
+    assert "已自动切换目录" in app.cache_info_var.get()
+
+    def confirm(title, body):
+        assert str(fallback.cache_dir) in body
+        app.settings.cache_dir = str(artifacts_dir / "other")
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", confirm)
+    app.clear_cache()
+    _wait_cache_cleanup(app)
+    assert original.path.exists() and not fallback.path.exists()
+    assert str(artifacts_dir / "other") in app.cache_info_var.get()
+    assert not (artifacts_dir / "other").exists()
+
+
+def test_clear_cache_preserves_the_directory_and_logs_removed_count(
     app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache_dir = tmp_path / "cache"
     (cache_dir / "images").mkdir(parents=True)
     (cache_dir / "images" / "a.bin").write_bytes(b"x")
-    monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
-    monkeypatch.setattr(app, "refresh_cache_info", lambda: None)
+    cache = ThreadCache(cache_dir, 123)
+    cache.save()
+    app.settings.cache_dir = str(cache_dir)
+    app.refresh_cache_info()
+    _wait_cache_cleanup(app)
+    assert "1 个串" in app.cache_info_var.get()
+    prompts = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda title, body: not prompts.append(body))
+    monkeypatch.setattr(gui, "resolve_cache_dir", lambda _: pytest.fail("清理时不能重新探测目录"))
 
     app.clear_cache()
+    assert app.is_busy() and "清理缓存" in app._busy_reason()
+    refusals = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, body: refusals.append(body))
+    app.start()
+    app.check_watch_once()
+    assert len(refusals) == 2 and all("正在清理缓存" in body for body in refusals)
+    _wait_cache_cleanup(app)
 
-    assert not cache_dir.exists()
-    assert "缓存已清空" in app.log_text.get("1.0", "end-1c")
+    assert "监控记录" in prompts[0] and str(cache_dir) in prompts[0]
+    assert (cache_dir / "images" / "a.bin").read_bytes() == b"x"
+    assert not cache.path.exists()
+    assert "已清理 1 个缓存文件" in app.log_text.get("1.0", "end-1c")
+    assert "0 个串" in app.cache_info_var.get()
 
 
+@pytest.mark.parametrize("busy_image", [False, True])
 def test_clear_cache_reports_a_failure_instead_of_pretending(
-    app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    app: gui.App, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, busy_image: bool
 ) -> None:
     cache_dir = tmp_path / "cache"
-    cache_dir.mkdir()
-    monkeypatch.setattr(app, "current_cache_dir", lambda: cache_dir)
+    app.settings.cache_dir = str(cache_dir)
+    blocked = ThreadCache(cache_dir, 123)
+    if busy_image:
+        from tests import SAMPLE_JPEG
+        from xdao.sites.base import ThreadPage
+
+        post = make_post(123, img="busy", ext=".jpg")
+        blocked.store_page(1, ThreadPage(123, "", "", 0, 1, [post]).to_payload())
+        app.client.image_cache_dir = cache_dir / "images"
+        busy_path = app.client._cache_path(app.client.image_url("busy", ".jpg"))
+        assert busy_path is not None
+        busy_path.parent.mkdir(parents=True, exist_ok=True)
+        busy_path.write_bytes(SAMPLE_JPEG)
+    else:
+        blocked.save()
+        busy_path = blocked.path
+    other = ThreadCache(cache_dir, 456)
+    other.save()
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
     monkeypatch.setattr(app, "refresh_cache_info", lambda: None)
     shown: list[tuple[str, str]] = []
@@ -1405,14 +1948,25 @@ def test_clear_cache_reports_a_failure_instead_of_pretending(
         gui.messagebox, "showerror", lambda title, body, **kw: shown.append((title, body))
     )
 
-    def boom(path: object) -> None:
-        raise OSError("文件被占用")
+    unlink = Path.unlink
 
-    monkeypatch.setattr("shutil.rmtree", boom)
+    def boom(path: Path, *args, **kwargs) -> None:
+        if path == busy_path:
+            raise OSError("文件被占用")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", boom)
 
     app.clear_cache()
+    _wait_cache_cleanup(app)
 
-    assert shown == [("清空失败", "文件被占用")]
+    assert busy_path.exists() and not other.path.exists()
+    assert len(shown) == 1 and shown[0][0] == "未能完成清理"
+    assert "已清理 1 个缓存文件。" in shown[0][1] and "文件被占用" in shown[0][1]
+    assert "重试" in shown[0][1]
+    if busy_image:
+        assert blocked.page_path(1).exists()
+        assert "保留关联分页" in shown[0][1] and "无法确认来源" not in shown[0][1]
 
 
 class _FakeCheck:
@@ -1424,13 +1978,13 @@ class _FakeCheck:
 
 
 class _StateStub:
-    """`ttk` 部件的 ``state([...])`` 只要别真的去找 Tk 部件就行。"""
+    """记录 ttk 控件的状态变更调用。"""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
 
     def state(self, *args: object) -> None:
-        # ttk 的写法是 state(["disabled"])，这里把列表拆平，断言才好写。
+        # 将状态列表和独立参数统一记录为元组。
         flat: list[str] = []
         for item in args:
             if isinstance(item, (list, tuple)):
@@ -1441,9 +1995,9 @@ class _StateStub:
 
 
 def _selftest_dialog(app: gui.App) -> gui.SelftestDialog:
-    """`_run_network()` 是自检对话框上的方法，这里只要一个能记账的空壳。"""
+    """构造记录联网检查结果和按钮状态的自检对话框替身。"""
     dialog = object.__new__(gui.SelftestDialog)
-    dialog.tk = app.root.tk  # update_idletasks() 要用它
+    dialog.tk = app.root.tk  # update_idletasks 需要 Tk 解释器。
     dialog.app = app
     dialog.net_button = _StateStub()
     dialog.status_var = tk.StringVar(master=app.root)
@@ -1466,7 +2020,7 @@ def test_run_network_reports_each_check(app: gui.App, monkeypatch: pytest.Monkey
     assert "[行] 二也通" in dialog.lines
     assert dialog.status_var.get() == ""
     assert dialog.net_button.calls == [("disabled",), ("!disabled",)]
-    assert "联网那两项已经测过" in app.log_text.get("1.0", "end-1c")
+    assert "联网检查已结束" in app.log_text.get("1.0", "end-1c")
 
 
 def test_run_network_does_not_hide_its_own_failure(
@@ -1482,7 +2036,7 @@ def test_run_network_does_not_hide_its_own_failure(
 
     dialog._run_network()
 
-    assert any("联网检查本身出错了" in line and "探针自己炸了" in line for line in dialog.lines)
+    assert any("[失败] 联网检查出错" in line and "探针自己炸了" in line for line in dialog.lines)
 
 
 def test_offer_download_opens_the_page_when_the_user_agrees(
@@ -1560,16 +2114,11 @@ def test_start_watching_refuses_without_an_output_directory(
     assert warned == [("提示", "请先选择导出目录。")]
     assert app._watching is False  # noqa: SLF001
 
-# ---------- 监控成功路径（v0.21.5）----------
-#
-# 这一组专门走「真的开始监控」这条路：以前只有两条「拦下」的用例，成功路径
-# 一行都没跑过 —— 而它一旦坏了，表现是监控按钮点了没反应、状态永远显示空闲，
-# 或者点了停止但线程不死。所以这里把 watch_forever 换成可观察的替身，
-# 检查参数透传、状态收口（哨兵消息）与各类结果消息怎么进日志。
+# 监控任务的启动、停止和结果通知
 
 
 def _drain_watch(app: gui.App, rounds: int = 40) -> None:
-    """把监控队列里的消息全部取走（主窗口不进事件循环，after 不会自己跑）。"""
+    """测试未启动 Tk 主循环，手动轮询监控队列直到任务结束或达到轮次上限。"""
     for _ in range(rounds):
         app._poll_watch()  # noqa: SLF001
         if app.watch_queue.empty() and not app._watching:  # noqa: SLF001
@@ -1732,7 +2281,7 @@ def test_start_watching_runs_the_loop_and_reports_results(
     text = app.log_text.get("1.0", "end-1c")  # noqa: SLF001
     assert "监控已启动：每 45 秒检查 1 个串。" in text
     assert "监控 No.50000001：首次导出 → 50000001.html" in text
-    # 线程自己上报哨兵后，状态必须落回 False（不能留假的「监控中」）。
+    # 工作线程发出结束标记后，界面应解除监控状态。
     assert app._watching is False  # noqa: SLF001
 
 
@@ -1824,19 +2373,14 @@ def test_poll_watch_writes_every_kind_of_result(
     assert "监控 No.50000001：出错 网络错误" in text
     assert "监控 No.50000001：新增 2 楼 → 50000001.html" in text
     assert "监控 No.50000001：没有新楼" in text
-    assert text.count("↳ 已弹桌面通知（No.50000001）") == 3
+    assert text.count("↳ 已发送桌面通知（No.50000001）") == 3
     assert app.watch_queue.empty()  # noqa: SLF001
 
-# ---------- 保存日志（v0.21.5）----------
+# 保存日志
 
 
 def _clear_log(app: gui.App) -> None:
-    """把日志框清空。
-
-    直接 ``delete`` 不行：日志框是只读的（state=disabled），删除会被 Tk 静默忽略，
-    于是 ``save_log`` 以为还有内容、弹出真正的「保存日志」对话框 —— 无头环境下
-    那个模态框会一直等下去（2026-10-27 实测把整轮 pytest 挂死）。
-    """
+    """临时解除日志框的只读状态。Tk 会忽略只读框的删除操作，残留文本会触发保存对话框。"""
     app.log_text.config(state="normal")  # noqa: SLF001
     app.log_text.delete("1.0", "end")  # noqa: SLF001
     app.log_text.config(state="disabled")  # noqa: SLF001
@@ -1851,7 +2395,7 @@ def test_save_log_says_there_is_nothing_to_save(app: gui.App, monkeypatch: pytes
 
     app.save_log()
 
-    assert said == [("提示", "日志是空的。")]
+    assert said == [("提示", "暂无可保存的日志。")]
     assert opened == []
 
 
@@ -1901,16 +2445,11 @@ def test_save_log_reports_a_failure_instead_of_pretending(
     assert wrong and wrong[0][0] == "保存失败"
     assert "磁盘满了" in wrong[0][1]
 
-# ---------- BrowserLoginDialog._worker 的失败分支（v0.21.6）----------
+# 浏览器登录任务的失败处理
 
 
 def _login_shell(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """造一个只够跑 `_worker` 的登录窗外壳。
-
-    `_worker` 是后台线程入口，按约定**不碰 Tk**（只往队列里投消息），
-    所以这里不需要真窗口：`object.__new__` 造个空壳、把队列/停止位/设置
-    补齐即可。真开一个 Toplevel 再起线程反而会慢好几倍，也更脆。
-    """
+    """登录工作线程通过队列通知界面，测试只需初始化线程依赖的属性。"""
     import queue as queue_module
     from types import SimpleNamespace
 
@@ -1948,7 +2487,7 @@ def test_login_worker_says_what_to_use_when_the_component_is_missing(
 
     kind, text = _drain(dialog)[0]
     assert kind == "error"
-    assert "缺少「浏览器登录」组件" in text
+    assert "缺少浏览器登录组件" in text
     assert "直接粘贴饼干登录" in text
 
 
@@ -1967,7 +2506,7 @@ def test_login_worker_explains_a_browser_lookup_failure(
 
     kind, text = _drain(dialog)[0]
     assert kind == "error"
-    assert "没能找到浏览器：注册表读不出来" in text
+    assert "查找浏览器失败。\n注册表读不出来" in text
 
 
 def test_login_worker_says_what_to_do_when_no_browser_is_installed(
@@ -1981,8 +2520,8 @@ def test_login_worker_says_what_to_do_when_no_browser_is_installed(
 
     kind, text = _drain(dialog)[0]
     assert kind == "error"
-    assert "没找到 Edge 或 Chrome" in text
-    assert "Firefox 走不了这条路" in text
+    assert "未找到可用的浏览器" in text
+    assert "不支持 Firefox" in text
 
 
 def test_login_worker_does_not_open_a_browser_after_cancel(
@@ -1995,7 +2534,7 @@ def test_login_worker_does_not_open_a_browser_after_cancel(
     monkeypatch.setattr(
         gui, "_find_login_browser", lambda _settings: SimpleNamespace(name="Edge", path="C:/edge.exe")
     )
-    dialog._stop.set()  # 用户已经在找浏览器的这段时间里点了取消
+    dialog._stop.set()  # 查找浏览器期间取消。
     started: list[int] = []
     fake = SimpleNamespace(
         user_data_dir=lambda _base: tmp_path / "profile",
@@ -2053,18 +2592,13 @@ def test_login_worker_releases_the_browser_and_writes_the_notes_when_start_fails
     kinds = [kind for kind, _ in items]
     assert "error" in kinds
     error = next(text for kind, text in items if kind == "error")
-    assert "打开浏览器失败：端口没起来" in error
+    assert "打开浏览器失败，请检查浏览器设置。\n端口没起来" in error
     assert "ready" not in kinds
 
 def test_login_worker_stops_the_browser_when_cancel_lands_during_startup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """取消正好落在「浏览器刚起来、还没连 CDP」那一刻：那扇窗必须被收掉。
-
-    这一支是最容易漏的：主线程那次 _release() 清空了 self._browser，后台线程
-    手里只剩局部引用 —— 如果这里不自己收，窗口就留成孤儿（运行环境 2026-10-18
-    那族多窗里就有它）。
-    """
+    """启动后、连接前收到取消时，主线程可能已清空浏览器字段，工作线程需用局部引用关闭窗口。"""
     from types import SimpleNamespace
 
     dialog = _login_shell(monkeypatch, tmp_path)
@@ -2082,7 +2616,7 @@ def test_login_worker_stops_the_browser_when_cancel_lands_during_startup(
             pass
 
         def start(self) -> None:
-            dialog._stop.set()  # 启动完成的那一瞬间，用户点了取消
+            dialog._stop.set()  # 在 start 返回前取消。
 
         def stop(self) -> None:
             stopped.append(1)
@@ -2103,11 +2637,11 @@ def test_login_worker_stops_the_browser_when_cancel_lands_during_startup(
     assert "ready" not in [kind for kind, _ in items]
 
 
-# ---------- 打开登录 / 设置对话框的收尾（v0.21.7） ----------
+# 登录和设置对话框关闭后的状态
 
 
 def _stub_dialog(monkeypatch, name: str, **attrs) -> dict:
-    """把 `gui.<name>` 换成一个只带属性的假对话框，返回记录用的字典。"""
+    """用指定属性构造对话框替身，记录创建次数。"""
     record: dict = {"made": 0}
     record.update(attrs)
 
@@ -2116,7 +2650,7 @@ def _stub_dialog(monkeypatch, name: str, **attrs) -> dict:
             record["made"] += 1
             self.__dict__.update(record)
 
-        def destroy(self) -> None:  # 真对话框关掉时会走这里
+        def destroy(self) -> None:
             pass
 
     monkeypatch.setattr(gui, name, _Stub)
@@ -2124,8 +2658,9 @@ def _stub_dialog(monkeypatch, name: str, **attrs) -> dict:
 
 
 def test_open_login_saves_the_new_cookie(app: gui.App, monkeypatch) -> None:
-    """登录成功：把读到的 userhash 写进设置，并在日志里说一声。"""
-    record = _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef")
+    """登录成功后将 userhash 写入设置并记录日志。"""
+    record = _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef",
+                          remember_var=tk.BooleanVar(app.root, True))
     monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
     saved: list[bool] = []
     monkeypatch.setattr(app, "save_settings", lambda loud=False: saved.append(loud) or True)
@@ -2136,12 +2671,87 @@ def test_open_login_saves_the_new_cookie(app: gui.App, monkeypatch) -> None:
     assert record["userhash"] == "abcdef"
     assert app.settings.userhash == "abcdef"
     assert saved == [True]
-    assert "登录成功，饼干已保存。" in app.log_text.get("1.0", "end-1c")
+    assert "登录配置已保存。" in app.log_text.get("1.0", "end-1c")
+
+
+@pytest.mark.parametrize("saved", [None, "previous"])
+def test_temporary_login_survives_preferences_without_replacing_saved_login(app, monkeypatch, saved):
+    import json
+
+    app.settings.userhash = saved
+    old_client = app.client
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="temporary",
+                 remember_var=tk.BooleanVar(app.root, False))
+    monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
+    app.open_login()
+    assert app.client is not old_client
+    assert app.settings.userhash == saved
+    assert app.status_var.get() == "本次登录"
+    app.switch_font_scale(1.25)
+    app.persist_prefs()
+    assert app.status_pill._text == "本次登录"
+    assert json.loads(app.settings.config_path.read_text(encoding="utf-8")).get("userhash") == saved
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a: pytest.fail("不应重复询问登录"))
+    monkeypatch.setattr(app, "prepare_export_dir", lambda: None)
+    app.start(["50000001"])
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="remembered",
+                 remember_var=tk.BooleanVar(app.root, True))
+    app.open_login()
+    assert app.status_var.get() == "已配置登录"
+    assert app.settings.userhash == "remembered"
+
+
+def test_cancelled_login_keeps_the_active_client(app, monkeypatch):
+    app.settings.userhash = "saved"
+    old_client = app.client
+    candidates = []
+
+    def dialog(root, client, settings, **kw):
+        candidates.append((client, settings.userhash))
+        return type("Cancelled", (), {"userhash": None})()
+
+    monkeypatch.setattr(gui, "LoginDialog", dialog)
+    monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
+    app.open_login()
+    assert candidates[0][0] is not old_client and candidates[0][1] is None
+    assert app.client is old_client
+    assert app.settings.userhash == "saved"
+
+
+@pytest.mark.parametrize("busy", ["_exporting", "_watching", "_watch_stopping"])
+def test_busy_window_keeps_active_login(app, monkeypatch, busy):
+    setattr(app, busy, True)
+    current = app.client
+    notices = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda title, text: notices.append(text))
+    monkeypatch.setattr(gui, "LoginDialog", lambda *a, **kw: pytest.fail("任务运行期间不能切换登录"))
+    app.open_login()
+    assert app.client is current
+    assert len(notices) == 1 and "切换登录" in notices[0]
+
+
+def test_failed_login_save_does_not_leak_into_future_preferences(app, monkeypatch):
+    import json
+
+    app.settings.userhash = "previous"
+    app.persist_prefs()
+    original = app.client
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="unsaved",
+                 remember_var=tk.BooleanVar(app.root, True))
+    monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
+    monkeypatch.setattr(gui.messagebox, "showwarning", lambda *a, **kw: None)
+    with monkeypatch.context() as block:
+        block.setattr(app, "save_settings", lambda loud=False: False)
+        app.open_login()
+    assert app.client is not original and app.status_var.get() == "本次登录"
+    app.persist_prefs()
+    assert json.loads(app.settings.config_path.read_text(encoding="utf-8"))["userhash"] == "previous"
 
 
 def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypatch) -> None:
-    """饼干能用但写不进配置：要明确警告，不能假装存好了。"""
-    _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef")
+    """登录凭据已生效但保存配置失败时，向用户显示警告。"""
+    _stub_dialog(monkeypatch, "LoginDialog", userhash="abcdef",
+                 remember_var=tk.BooleanVar(app.root, True))
     monkeypatch.setattr(app.root, "wait_window", lambda _w: None)
     monkeypatch.setattr(app, "save_settings", lambda loud=False: False)
     monkeypatch.setattr(app, "show_login_state", lambda: None)
@@ -2152,8 +2762,8 @@ def test_open_login_warns_when_the_cookie_cannot_be_saved(app: gui.App, monkeypa
 
     app.open_login()
 
-    assert warned and "没存下来" in warned[0][0]
-    assert "XD" not in warned[0][1] or True
+    assert warned and "未能保存登录配置" in warned[0][0]
+    assert "abcdef" not in warned[0][1]
 
 
 def test_open_login_reports_a_build_error_with_its_own_title(app: gui.App, monkeypatch) -> None:
@@ -2217,11 +2827,11 @@ def test_open_settings_falls_back_to_a_loud_save_when_the_dialog_did_not_save(
     assert louds == [True]
 
 
-# ---------- 挑选饼干对话框（v0.21.8） ----------
+# 饼干选择对话框
 
 
 def _open_picker(root, target: str, counter: dict, po_hash: str = ""):
-    """开一个真的挑选饼干窗口；`grab_set` 在未映射窗口上会抛 TclError，先按掉。"""
+    """构造饼干选择窗口，跳过要求窗口已映射的 grab_set。"""
     var = tk.StringVar(value=target)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(tk.Toplevel, "grab_set", lambda self: None)
@@ -2274,7 +2884,7 @@ def test_cookie_picker_apply_writes_the_chosen_cookies_back(app: gui.App) -> Non
 
 
 def test_cookie_picker_apply_with_nothing_ticked_leaves_the_box_empty(app: gui.App) -> None:
-    """本来就没勾：应用之后是空，而不是把此前框里的东西原样留着。"""
+    """未勾选任何项时，应用后的输入框为空。"""
     picker, var = _open_picker(app.root, "", {"aaa": 2, "bbb": 1})
 
     picker._apply()
@@ -2293,11 +2903,11 @@ def test_cookie_picker_set_all_toggles_every_box(app: gui.App) -> None:
         picker.destroy()
 
 
-# ---------- 从串里挑选饼干：入口与轮询（v0.21.8） ----------
+# 从串中选择饼干
 
 
 def _picker_stub(monkeypatch) -> list[tuple]:
-    """把真正的 CookiePicker 换成记录参数的替身（真窗口那一层另有五条用例）。"""
+    """用记录调用参数的替身代替 CookiePicker。"""
     calls: list[tuple] = []
 
     class _Stub:
@@ -2316,7 +2926,7 @@ def test_pick_cookies_warns_without_a_url(app: gui.App, monkeypatch) -> None:
 
     app.pick_cookies()
 
-    assert warned == [("提示", "请先在输入框里填写一个串网址。")]
+    assert warned == [("提示", "请先输入串网址或串号。")]
     assert str(app.pick_cookie_button.cget("state")) == "normal"
 
 
@@ -2331,7 +2941,7 @@ def test_pick_cookies_warns_when_the_first_url_has_no_thread_id(
 
     app.pick_cookies()
 
-    assert warned == [("提示", "无法识别第一个网址里的串号。")]
+    assert warned == [("提示", "无法识别第一项的串号。")]
     assert str(app.pick_cookie_button.cget("state")) == "normal"
 
 
@@ -2377,7 +2987,7 @@ def test_poll_cookies_says_when_the_first_page_has_no_cookies(
 
     app._poll_cookies()
 
-    assert info == [("提示", "第一页里没有可选的饼干。")]
+    assert info == [("提示", "首页没有可选的饼干。")]
 
 
 def test_poll_cookies_keeps_waiting_while_the_queue_is_empty(
@@ -2390,11 +3000,11 @@ def test_poll_cookies_keeps_waiting_while_the_queue_is_empty(
 
     assert again == [80]
 
-# ---------- 一键升级（v0.21.9）----------
+# 一键升级
 
 
 class _UpgradeJob(list):
-    """假的结果队列：收到 ``confirm`` 时立刻替用户作答，别让工作线程卡住。"""
+    """模拟升级结果队列，收到 confirm 后立即回复以解除工作线程的等待。"""
 
     def __init__(self, agree: bool = True) -> None:
         super().__init__()
@@ -2407,7 +3017,7 @@ class _UpgradeJob(list):
 
 
 def _upgrade_result(latest: str = "9.9.9", asset: str = "https://example.invalid/x.zip"):
-    """造一个「查到新版本」的结果对象（只带升级要用的那几个字段）。"""
+    """构造升级所需的新版本信息。"""
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -2426,7 +3036,7 @@ def _upgrade_plan(possible: bool = True, reason: str = "") -> object:
 
 
 def test_start_upgrade_marks_busy_and_schedules_polling(app: gui.App, monkeypatch) -> None:
-    """点「升级」之后：按钮变「升级中…」、线程起来、120 毫秒后开始收进度。"""
+    """开始升级后更新按钮和忙碌状态，安排 120 毫秒后首次轮询进度。"""
     started: list[dict] = []
     scheduled: list[tuple] = []
 
@@ -2452,7 +3062,7 @@ def test_start_upgrade_marks_busy_and_schedules_polling(app: gui.App, monkeypatc
 
 
 def test_start_upgrade_is_ignored_while_one_is_running(app: gui.App, monkeypatch) -> None:
-    """已经在升级时再点一次不能起第二个线程（否则会同时换两遍文件）。"""
+    """升级期间重复点击只保留原任务，避免并发替换文件。"""
     app._upgrading = True
     started: list[object] = []
 
@@ -2473,7 +3083,7 @@ def test_start_upgrade_is_ignored_while_one_is_running(app: gui.App, monkeypatch
 
 
 def test_poll_upgrade_writes_the_download_percentage(app: gui.App, monkeypatch) -> None:
-    """服务器给了总长度时按钮显示百分比。"""
+    """下载总大小已知时，按钮显示进度百分比。"""
     import queue as _queue
 
     app._upgrade_queue = _queue.Queue()
@@ -2486,7 +3096,7 @@ def test_poll_upgrade_writes_the_download_percentage(app: gui.App, monkeypatch) 
 
 
 def test_poll_upgrade_writes_kilobytes_when_the_size_is_unknown(app: gui.App, monkeypatch) -> None:
-    """没有 Content-Length 时就只报已经下了多少 KB。"""
+    """下载总大小未知时，按钮显示已下载的 KB 数。"""
     import queue as _queue
 
     app._upgrade_queue = _queue.Queue()
@@ -2499,7 +3109,7 @@ def test_poll_upgrade_writes_kilobytes_when_the_size_is_unknown(app: gui.App, mo
 
 
 def test_poll_upgrade_asks_before_replacing_and_remembers_the_answer(app, monkeypatch) -> None:
-    """自检通过后要问一句；用户答「是」就回 True 给工作线程。"""
+    """替换文件前请求确认，用户同意后将 True 传给工作线程。"""
     import queue as _queue
 
     asked: list[tuple] = []
@@ -2511,13 +3121,13 @@ def test_poll_upgrade_asks_before_replacing_and_remembers_the_answer(app, monkey
     keep = app._upgrade_progress("confirm", ("9.9.9", decision))
 
     assert keep is True
-    assert asked and asked[0][0] == "立刻升级"
+    assert asked and asked[0][0] == "确认升级"
     assert "9.9.9" in asked[0][1]
     assert decision.get_nowait() is True
 
 
 def test_poll_upgrade_logs_it_when_the_user_says_no(app, monkeypatch) -> None:
-    """用户答「否」：回 False 并留一句日志。"""
+    """用户拒绝升级时向工作线程返回 False 并记录取消。"""
     import queue as _queue
 
     monkeypatch.setattr(gui.messagebox, "askyesno", lambda *args: False)
@@ -2530,7 +3140,7 @@ def test_poll_upgrade_logs_it_when_the_user_says_no(app, monkeypatch) -> None:
 
 
 def test_poll_upgrade_finish_on_failure_says_why(app, monkeypatch) -> None:
-    """失败收尾：标记回空闲、按钮回到「有新版本」、弹一句原因。"""
+    """升级失败后恢复空闲状态和按钮文字，显示失败原因。"""
     errors: list[tuple] = []
     monkeypatch.setattr(
         gui.messagebox, "showerror", lambda title, text: errors.append((title, text))
@@ -2546,7 +3156,7 @@ def test_poll_upgrade_finish_on_failure_says_why(app, monkeypatch) -> None:
 
 
 def test_poll_upgrade_finish_on_success_hands_the_seat_over(app, monkeypatch) -> None:
-    """成功收尾：写「升级完成」，并让位（不能弹模态框）。"""
+    """升级准备就绪后退出进程，避免模态框阻塞重启。"""
     exited: list[bool] = []
     monkeypatch.setattr(app, "_end_self_for_upgrade", lambda: exited.append(True))
     app._upgrading = True
@@ -2555,12 +3165,12 @@ def test_poll_upgrade_finish_on_success_hands_the_seat_over(app, monkeypatch) ->
 
     assert keep is False
     assert app._upgrading is False
-    assert app._update_button.cget("text") == "升级完成"
+    assert app._update_button.cget("text") == "准备重启"
     assert exited == [True]
 
 
 def test_upgrade_worker_stops_when_this_copy_cannot_upgrade(app, monkeypatch) -> None:
-    """不能原地升级的环境：第一条就收手，并把暂存目录丢掉。"""
+    """当前安装方式不支持原地升级时，报告原因并清理暂存目录。"""
     from xdao import updater
 
     discarded: list[object] = []
@@ -2576,7 +3186,7 @@ def test_upgrade_worker_stops_when_this_copy_cannot_upgrade(app, monkeypatch) ->
 
 
 def test_upgrade_worker_reports_a_release_without_the_portable_package(app, monkeypatch) -> None:
-    """发布里没有免安装包时给一句人话，不硬下。"""
+    """发布缺少免安装包时报告原因。"""
     from xdao import updater
 
     monkeypatch.setattr(updater, "plan_upgrade", lambda: _upgrade_plan())
@@ -2591,7 +3201,7 @@ def test_upgrade_worker_reports_a_release_without_the_portable_package(app, monk
 
 
 def test_upgrade_worker_does_not_swap_when_the_selftest_fails(app, monkeypatch) -> None:
-    """新版自检没过就绝不替换，现场保持原样。"""
+    """新版自检失败时保留当前安装。"""
     from xdao import updater
 
     monkeypatch.setattr(updater, "plan_upgrade", lambda: _upgrade_plan())
@@ -2609,12 +3219,12 @@ def test_upgrade_worker_does_not_swap_when_the_selftest_fails(app, monkeypatch) 
     job = _UpgradeJob()
     gui.App._upgrade_worker(app, _upgrade_result(), job)
 
-    assert job[-1] == ("finish", (False, "打不开主窗口，这次不换，现场保持原样。", ""))
+    assert job[-1] == ("finish", (False, "新版本自检失败，已保留当前版本。\n打不开主窗口", ""))
     assert switched == []
 
 
 def test_upgrade_worker_aborts_when_the_user_backs_out_at_the_last_step(app, monkeypatch) -> None:
-    """自检通过了、用户这时反悔：不替换，把暂存丢掉。"""
+    """自检通过后取消升级时清理暂存目录，保留当前安装。"""
     from xdao import updater
 
     discarded: list[object] = []
@@ -2633,13 +3243,13 @@ def test_upgrade_worker_aborts_when_the_user_backs_out_at_the_last_step(app, mon
     job = _UpgradeJob(agree=False)
     gui.App._upgrade_worker(app, _upgrade_result(), job)
 
-    assert job[-1] == ("finish", (False, "已取消升级，现场保持原样。", ""))
+    assert job[-1] == ("finish", (False, "已取消升级，已保留当前版本。", ""))
     assert switched == []
     assert discarded
 
 
 def test_upgrade_worker_swaps_and_leaves_the_staging_for_the_helper(app, monkeypatch) -> None:
-    """一路通过：交给帮手，并且**不能**删暂存（帮手正要用里面的新版）。"""
+    """更新助手启动后还要读取新版文件，因此保留暂存目录。"""
     from xdao import updater
 
     discarded: list[object] = []
@@ -2669,7 +3279,7 @@ def test_upgrade_worker_swaps_and_leaves_the_staging_for_the_helper(app, monkeyp
 
 
 def test_upgrade_worker_turns_an_unexpected_error_into_a_message(app, monkeypatch) -> None:
-    """工作线程里炸了也不能把界面带走：只交一条 finish 回去。"""
+    """工作线程将未预期的异常转换为 finish 消息。"""
     from xdao import updater
 
     monkeypatch.setattr(updater, "plan_upgrade", lambda: _upgrade_plan())
@@ -2689,16 +3299,16 @@ def test_upgrade_worker_turns_an_unexpected_error_into_a_message(app, monkeypatc
     assert job[-1][1][0] is False
     assert "磁盘满了" in job[-1][1][1]
 
-# ---------- 罐里实际有没有真会话（v0.21.9）----------
+# 登录状态预判
 
 
 def test_jar_with_only_the_anonymous_session_is_not_logged_in() -> None:
-    """只有 PHPSESSID 的罐子不算登录着（匿名访客也有这个）。"""
+    """匿名访问也会产生 PHPSESSID，单独存在时不足以判定已登录。"""
     assert gui._jar_holds_a_session([{"name": "PHPSESSID", "value": "abc"}]) is False
 
 
 def test_jar_with_a_member_cookie_counts_as_logged_in() -> None:
-    """出现会员饼干（名字不是 PHPSESSID、值非空）就算登录着。"""
+    """存在 PHPSESSID 以外的非空饼干时，登录状态预判为真。"""
     cookies = [
         {"name": "PHPSESSID", "value": "abc"},
         {"name": "memberUserspapapa", "value": "xyz"},
@@ -2707,25 +3317,25 @@ def test_jar_with_a_member_cookie_counts_as_logged_in() -> None:
 
 
 def test_jar_cookie_names_are_case_insensitive_and_values_must_be_non_empty() -> None:
-    """名字比较不分大小写；空值不算（实际运行中站点会把会员饼干写成空）。"""
+    """比较饼干名时忽略大小写，排除空白值。"""
     assert gui._jar_holds_a_session([{"name": "phpsessid", "value": "abc"}]) is False
     assert gui._jar_holds_a_session([{"name": "PhpSessId", "value": "abc"}]) is False
-    # 名字只是长得像（PHPSSESSID 多一个 S）就算会员饼干 —— 判据刻意宽
+    # 仅排除完整匹配的 PHPSESSID，多一个 S 的名称仍参与判定。
     assert gui._jar_holds_a_session([{"name": "PHPSSESSID", "value": "abc"}]) is True
     assert gui._jar_holds_a_session([{"name": "memberUserspapapa", "value": "  "}]) is False
 
 
 def test_jar_ignores_junk_entries_and_missing_arguments() -> None:
-    """None、空列表、非字典条目都不能把判定弄崩。"""
+    """缺失列表、空列表和无效条目均不构成登录依据。"""
     assert gui._jar_holds_a_session(None) is False
     assert gui._jar_holds_a_session([]) is False
     assert gui._jar_holds_a_session(["junk", 42, None]) is False
 
-# ---------- 登录后台线程的提前返回与失败收尾（v0.21.10）----------
+# 登录工作线程的取消和失败处理
 
 
 def _bare_login_dialog(stop: bool = False):
-    """只把 `_worker` 要碰的几个属性摆上，不开窗口、不起进程。"""
+    """只初始化工作线程依赖的对话框属性，省去窗口和进程。"""
     import queue as _queue
     import threading as _threading
     from types import SimpleNamespace
@@ -2736,11 +3346,11 @@ def _bare_login_dialog(stop: bool = False):
     if stop:
         dialog._stop.set()
     dialog._browser = None
-    dialog.settings = SimpleNamespace(proxy="", config_path=str(ARTIFACTS_ROOT / "window-layout" / "config.json"))
+    dialog.settings = SimpleNamespace(proxy="", config_path=str(_WINDOW_LAYOUT / "config.json"))
     return dialog
 
 def test_worker_says_so_when_the_browser_component_is_missing(monkeypatch) -> None:
-    """打包时漏了「浏览器登录」组件：给一句能照着做的话，不去找浏览器。"""
+    """缺少浏览器登录组件时直接提示用户。"""
     dialog = _bare_login_dialog()
 
     def boom():
@@ -2751,11 +3361,11 @@ def test_worker_says_so_when_the_browser_component_is_missing(monkeypatch) -> No
 
     items = _drain(dialog)
     assert items and items[0][0] == "error"
-    assert "缺少「浏览器登录」组件" in items[0][1]
+    assert "缺少浏览器登录组件" in items[0][1]
 
 
 def test_worker_reports_why_no_browser_could_be_found(monkeypatch) -> None:
-    """找浏览器的过程本身抛了异常：报原文，别让用户以为是网络问题。"""
+    """查找浏览器失败时保留原始错误信息。"""
     from types import SimpleNamespace
 
     dialog = _bare_login_dialog()
@@ -2769,11 +3379,11 @@ def test_worker_reports_why_no_browser_could_be_found(monkeypatch) -> None:
 
     items = _drain(dialog)
     assert items and items[0][0] == "error"
-    assert items[0][1] == "没能找到浏览器：注册表读不出来"
+    assert items[0][1] == "查找浏览器失败。\n注册表读不出来"
 
 
 def test_worker_suggests_the_paste_route_when_no_browser_is_installed(monkeypatch) -> None:
-    """一台机器上既没有 Edge 也没有 Chrome：说清还有「直接粘贴饼干」这条路。"""
+    """未找到支持的浏览器时，提示可以直接粘贴饼干。"""
     from types import SimpleNamespace
 
     dialog = _bare_login_dialog()
@@ -2783,12 +3393,12 @@ def test_worker_suggests_the_paste_route_when_no_browser_is_installed(monkeypatc
 
     items = _drain(dialog)
     assert items and items[0][0] == "error"
-    assert "没找到 Edge 或 Chrome" in items[0][1]
+    assert "未找到可用的浏览器" in items[0][1]
     assert "直接粘贴饼干" in items[0][1]
 
 
 def test_worker_stops_before_launching_when_cancelled_while_searching(monkeypatch) -> None:
-    """用户在「找浏览器」那点时间里点了取消：应避免再次多开一个进程。"""
+    """查找浏览器期间收到取消请求时，跳过启动。"""
     from types import SimpleNamespace
 
     dialog = _bare_login_dialog(stop=True)
@@ -2818,10 +3428,7 @@ def test_worker_stops_before_launching_when_cancelled_while_searching(monkeypatc
 
 
 def test_worker_closes_the_window_it_opened_when_starting_fails(monkeypatch) -> None:
-    """浏览器起不来（或后面某步失败）：报「打开浏览器失败」并把那扇窗收掉。
-
-    v0.17.3 之前这里只报错不收敛 —— 用户再点一次就多一扇窗。
-    """
+    """浏览器启动失败时关闭已打开的窗口并报告原因。"""
     from types import SimpleNamespace
 
     dialog = _bare_login_dialog()
@@ -2863,7 +3470,7 @@ def test_worker_closes_the_window_it_opened_when_starting_fails(monkeypatch) -> 
     kinds = [item[0] for item in items]
     assert stopped == [True]
     assert dialog._browser is None
-    assert kinds.count("census") == 1  # 普查看到了什么，失败时也要吐出来
+    assert kinds.count("census") == 1  # 启动失败时仍需提供一次检查结果。
     notes = "".join(str(item[1]) for item in items if item[0] == "note")
     assert "第 1 扇没成" in notes
     errors = [item for item in items if item[0] == "error"]
@@ -2872,7 +3479,7 @@ def test_worker_closes_the_window_it_opened_when_starting_fails(monkeypatch) -> 
 
 
 def test_worker_closes_the_window_when_cancelled_mid_start(monkeypatch) -> None:
-    """取消正好落在启动过程中：拿局部引用收尾，不留孤儿进程，也不报错。"""
+    """启动期间取消时用局部引用关闭窗口，跳过错误提示。"""
     from types import SimpleNamespace
 
     dialog = _bare_login_dialog()
@@ -2890,7 +3497,7 @@ def test_worker_closes_the_window_when_cancelled_mid_start(monkeypatch) -> None:
         browser_ws_url = "ws://127.0.0.1:1/devtools/page/x"
 
         def start(self) -> None:
-            dialog._stop.set()  # 模拟「启动过程中用户点了取消」
+            dialog._stop.set()  # 模拟启动期间取消。
 
         def stop(self) -> None:
             stopped.append(True)
@@ -2917,16 +3524,11 @@ def test_worker_closes_the_window_when_cancelled_mid_start(monkeypatch) -> None:
     assert dialog._browser is None
     assert all(item[0] != "error" for item in items)
 
-# ---------- 导出与监控的早期退出分支（v0.21.12）----------
+# 导出和监控的启动条件
 
 
 def test_start_offers_to_log_in_instead_of_blocking_export(app: gui.App, monkeypatch) -> None:
-    """没登录时给个二选一：现在登录，或者照样导（公开串能读前 100 页）。
-
-    v0.22.1 之前这里是硬拦（弹「请先登录或设置饼干。」再把登录窗打开），
-    可是命令行与使用说明都写着「不登录也能用，只能读到前 100 页」——
-    同一个程序两种说法，界面那条还让「不登录能不能导」变成不能。
-    """
+    """可选择现在登录或继续导出公开串，实际能读取的页数以抓取结果为准。"""
     asked: list[tuple] = []
     opened: list[bool] = []
     monkeypatch.setattr(
@@ -2935,9 +3537,10 @@ def test_start_offers_to_log_in_instead_of_blocking_export(app: gui.App, monkeyp
     monkeypatch.setattr(app, "open_login", lambda: opened.append(True))
     app.settings.userhash = ""
 
-    app.start()
+    app.start(["50000001"])
 
     assert asked and asked[0][0] == "还没登录"
+    assert "公开串" in asked[0][1] and "可能受限" in asked[0][1] and "前 100 页" not in asked[0][1]
     assert opened == [True]
 
 
@@ -2950,13 +3553,15 @@ def test_start_exports_anyway_when_the_user_declines_to_log_in(
     monkeypatch.setattr(
         app, "open_login", lambda: pytest.fail("选了「否」就不该再开登录窗")
     )
-    monkeypatch.setattr(app, "_collect_urls", lambda: [])
+    prepared = []
+    monkeypatch.setattr(app, "prepare_export_dir", lambda: prepared.append(True))
     app.settings.userhash = ""
 
-    app.start()
+    app.start(["50000001"])
 
-    assert "未登录，只能读取每个串的前 100 页" in app.log_text.get("1.0", "end")
-    assert warned == [("提示", "请至少输入一个串网址。")]
+    log = app.log_text.get("1.0", "end")
+    assert "未登录" in log and "可能受限" in log and "前 100 页" not in log
+    assert prepared == [True] and not warned
 
 
 def test_start_asks_for_at_least_one_url(app: gui.App, monkeypatch) -> None:
@@ -2967,11 +3572,11 @@ def test_start_asks_for_at_least_one_url(app: gui.App, monkeypatch) -> None:
 
     app.start()
 
-    assert warned == [("提示", "请至少输入一个串网址。")]
+    assert warned == [("提示", "请至少输入一个串网址或串号。")]
 
 
 def test_start_explains_when_the_until_cut_hides_everything(app: gui.App, monkeypatch) -> None:
-    """串号截止把整张列表都挡掉时，要说清「截止是怎么算的」，别只弹个空提示。"""
+    """所有串号都超过截止串号时，指出筛选结果为空的原因。"""
     app.settings.userhash = "x" * 40
     monkeypatch.setattr(app, "_collect_urls", lambda: ["12345678"])
     monkeypatch.setattr(app, "until_thread_id", lambda: 1234567)
@@ -2983,7 +3588,7 @@ def test_start_explains_when_the_until_cut_hides_everything(app: gui.App, monkey
     app.start()
 
     assert warned and warned[0][0] == "没有要导出的串"
-    assert "串号截止把列表里的串全都挡住了" in warned[0][1]
+    assert "所有串号均大于截止串号" in warned[0][1]
     assert app._exporting is False
 
 
@@ -3015,7 +3620,7 @@ def test_start_watching_returns_early_when_it_is_already_running(
 def test_start_watching_says_when_notifications_are_unavailable(
     app: gui.App, tmp_path, monkeypatch
 ) -> None:
-    """系统发不出桌面通知时说一句，别让用户以为通知开关坏了。"""
+    """系统通知不可用时提示用户。"""
     app.watch_targets = [gui.WatchTarget("50000001")]
     app.output_var.set(str(tmp_path))
     app.notify_var.set(True)
@@ -3033,11 +3638,11 @@ def test_start_watching_says_when_notifications_are_unavailable(
     app.start_watching(30)
     _drain_watch(app)
 
-    assert "提示：当前环境发不出桌面通知" in app.log_text.get("1.0", "end-1c")
+    assert "提示：桌面通知不可用" in app.log_text.get("1.0", "end-1c")
 
 
 def test_start_watching_reports_a_loop_failure(app: gui.App, tmp_path, monkeypatch) -> None:
-    """监控循环抛异常：把那句话写进日志，而不是让线程悄悄死掉。"""
+    """监控循环异常退出时将原因写入日志。"""
     app.watch_targets = [gui.WatchTarget("50000001")]
     app.output_var.set(str(tmp_path))
 
@@ -3051,7 +3656,7 @@ def test_start_watching_reports_a_loop_failure(app: gui.App, tmp_path, monkeypat
 
     assert "监控出错：RuntimeError: 炸了" in app.log_text.get("1.0", "end-1c")
 
-# ------------------------------------------------- 导出线程内层分支（v0.21.13）
+# 导出工作线程
 
 
 class _Meta:
@@ -3081,7 +3686,7 @@ class _FetchResult:
 
 
 class _FakeFetcher:
-    """``CachedThreadFetcher`` 的替身：按顺序回放预先排好的结果或异常。"""
+    """模拟 CachedThreadFetcher，按预设顺序返回结果或抛出异常。"""
 
     def __init__(self, plan) -> None:
         self.plan = list(plan)
@@ -3120,7 +3725,7 @@ class _FakeExporter:
 
 
 class _ImmediateThread:
-    """把 ``threading.Thread`` 换成「start() 就地跑完」。"""
+    """模拟线程，调用 start 时在当前线程执行任务。"""
 
     def __init__(self, target=None, **kwargs) -> None:  # noqa: ANN001
         self._target = target
@@ -3131,7 +3736,7 @@ class _ImmediateThread:
 
 
 class _AlreadyCancelled:
-    """停止位一开始就是举着的。"""
+    """模拟任务启动前已设置的取消事件。"""
 
     def is_set(self) -> bool:
         return True
@@ -3153,7 +3758,7 @@ def _run_export(
     cancelled: bool = False,
     urls: list[str] | None = None,
 ) -> tuple[_FakeFetcher, _FakeExporter]:
-    """让 ``App.start()`` 的 worker 当场跑完，返回替身以便断言。"""
+    """同步运行导出任务，返回抓取器和导出器替身。"""
     fetcher = _FakeFetcher(plan)
     fake_exporter = exporter or _FakeExporter()
     monkeypatch.setattr(gui, "CachedThreadFetcher", lambda *a, **k: fetcher)
@@ -3170,7 +3775,7 @@ def _run_export(
 
 
 def _drained(app: gui.App) -> tuple[list[str], list[object]]:
-    """把导出队列抽干，返回（日志行, done 载荷）。"""
+    """读完导出队列，分别返回日志和 done 消息的内容。"""
     logs: list[str] = []
     done: list[object] = []
     while not app._export_queue.empty():  # noqa: SLF001
@@ -3185,7 +3790,7 @@ def _drained(app: gui.App) -> tuple[list[str], list[object]]:
 def test_export_worker_logs_incomplete_and_cache_warnings(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """缺页/撞页数上限与缓存问题都要进日志，并记进「不完整」名单。"""
+    """页数上限和缓存警告均写入日志，只有页数上限计入不完整列表。"""
     _run_export(
         app,
         monkeypatch,
@@ -3206,7 +3811,7 @@ def test_export_worker_logs_incomplete_and_cache_warnings(
 def test_export_worker_stops_before_the_first_thread_when_cancelled(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """停止位一开始就举着：一项都不抓，done 里 cancelled 为真。"""
+    """启动前已取消时跳过抓取，在 done 消息中标记取消。"""
     fetcher, _exporter = _run_export(app, monkeypatch, [_FetchResult()], cancelled=True)
 
     assert fetcher.calls == []
@@ -3217,7 +3822,7 @@ def test_export_worker_stops_before_the_first_thread_when_cancelled(
 def test_export_worker_counts_a_cancel_raised_by_the_fetcher_as_cancelled(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """抓取层抛 ExportCancelled：这条不算失败，剩下的串不再处理。"""
+    """抓取器抛出 ExportCancelled 时终止后续任务，当前串按取消处理。"""
     from xdao.cancel import ExportCancelled
 
     fetcher, _exporter = _run_export(
@@ -3229,14 +3834,14 @@ def test_export_worker_counts_a_cancel_raised_by_the_fetcher_as_cancelled(
 
     assert len(fetcher.calls) == 2, "第一个串抓成功、第二个在抓取时抛取消"
     logs, done = _drained(app)
-    assert "已取消，这一项没导完" in "\n".join(logs)
+    assert "已取消，当前串未完成导出" in "\n".join(logs)
     assert done[-1][5] is True
 
 
 def test_export_worker_separates_xdao_errors_from_unexpected_ones(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """保存抛 XdaoError 与抛别的异常都算失败，但日志措辞不同。"""
+    """保存失败时，日志区分 XdaoError 和未预期异常。"""
     from xdao.client import XdaoError
 
     _run_export(
@@ -3261,7 +3866,7 @@ def test_export_worker_separates_xdao_errors_from_unexpected_ones(
 
 
 def test_export_worker_reports_a_failed_merge(app: gui.App, monkeypatch: pytest.MonkeyPatch) -> None:
-    """合并写盘失败：日志说「合并失败」。"""
+    """合并写入失败时记录合并错误。"""
     from xdao.client import XdaoError
 
     exporter = _FakeExporter(many_error=XdaoError("目标文件被占用"))
@@ -3271,19 +3876,19 @@ def test_export_worker_reports_a_failed_merge(app: gui.App, monkeypatch: pytest.
     logs, done = _drained(app)
     assert done[-1][:3] == (0, 1, ["https://www.nmbxd1.com/t/12345678"])
     text = "\n".join(logs)
-    assert "已收进合并文件" in text
+    assert "已加入合并队列" in text
     assert "合并失败：目标文件被占用" in text
 
 
 def test_export_worker_marks_a_cancelled_merge(app: gui.App, monkeypatch: pytest.MonkeyPatch) -> None:
-    """合并保存时被取消：日志说合并文件没生成，done 里 cancelled 为真。"""
+    """取消合并保存时，日志提示未生成文件，done 消息标记取消。"""
     from xdao.cancel import ExportCancelled
 
     exporter = _FakeExporter(many_error=ExportCancelled("取消"))
     _run_export(app, monkeypatch, [_FetchResult()], exporter=exporter, merge=True)
 
     logs, done = _drained(app)
-    assert "已取消：合并文件没有生成" in "\n".join(logs)
+    assert "已取消，未生成合并文件" in "\n".join(logs)
     assert done[-1][:3] == (0, 1, [])
     assert done[-1][5] is True
 
@@ -3311,7 +3916,7 @@ def test_merge_io_error_keeps_retry_order_and_drops_unwritten_notes(app, monkeyp
 
 
 def test_clear_log_empties_the_read_only_box(app: gui.App) -> None:
-    """日志框是只读的：clear_log 要先放开再删，否则 Tk 静默忽略。"""
+    """Tk 会忽略只读框的删除操作，清空后应恢复只读状态。"""
     app.log("第一行")
     assert app.log_text.get("1.0", "end").strip()
 
@@ -3324,7 +3929,7 @@ def test_clear_log_empties_the_read_only_box(app: gui.App) -> None:
 def test_open_selftest_raises_the_existing_window(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """自检窗口已经开着时只抬起来，不新建第二扇。"""
+    """自检窗口已打开时，将已有窗口置顶并聚焦。"""
     calls: list[str] = []
 
     class _Dialog:
@@ -3353,7 +3958,7 @@ def test_setup_style_applies_theme_and_fonts(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_paste_dialog_has_a_right_click_menu(app: gui.App) -> None:
-    """右键要绑上菜单（真窗口验证一次，不弹出来）。"""
+    """检查右键菜单绑定，避免实际弹出菜单。"""
     dialog = gui.PasteCookieDialog(app.root)
     try:
         assert dialog.text.bind("<Button-3>"), "右键要绑上菜单"
@@ -3362,12 +3967,12 @@ def test_paste_dialog_has_a_right_click_menu(app: gui.App) -> None:
 
 
 def test_jar_dump_is_skipped_when_the_backend_lacks_it() -> None:
-    """后端没有 jar_dump/write_jar_dump 时直接放过，不当成错误。"""
+    """后端缺少摘要接口时跳过写入。"""
     assert gui.BrowserLoginDialog._write_jar_dump(object(), object(), object(), "S", "") is None
 
 
 def test_jar_dump_survives_a_broken_backend() -> None:
-    """地址列不出来、落盘失败都只返回 None，绝不往外抛。"""
+    """后端无法列出地址或生成摘要时返回 None。"""
 
     class _Backend:
         def jar_dump(self, session, **kwargs):  # noqa: ANN001, ANN003
@@ -3383,7 +3988,7 @@ def test_jar_dump_survives_a_broken_backend() -> None:
 
 
 def test_jar_dump_falls_back_when_profile_path_is_rejected() -> None:
-    """老后端不收 profile_path：TypeError 之后要再调一次（不带它）。"""
+    """旧后端拒绝 profile_path 参数时，去掉该参数重试。"""
     seen: list[dict] = []
 
     class _Backend:
@@ -3431,7 +4036,7 @@ def test_try_leaf_cookie_rejects_a_value_of_the_wrong_shape() -> None:
     value, detail, navigated = gui.BrowserLoginDialog._try_leaf_cookie(
         _Backend(), object(), navigate=True, waiting_for_login=False
     )
-    assert value is None and "形状不像" in detail and navigated is True
+    assert value is None and "userhash 格式无效" in detail and navigated is True
 
 
 def test_try_leaf_cookie_accepts_a_good_value() -> None:
@@ -3454,7 +4059,7 @@ def test_try_leaf_cookie_accepts_a_good_value() -> None:
 
 
 def test_carry_browser_jar_gives_up_on_a_client_without_importer() -> None:
-    """客户端没有 import_cookies：当前批次直接放过，不算错。"""
+    """客户端缺少导入接口时跳过当前批次。"""
     dialog = object.__new__(gui.BrowserLoginDialog)
     dialog._session_jar_carried = False  # noqa: SLF001
     dialog.client = object()  # type: ignore[attr-defined]
@@ -3491,7 +4096,7 @@ def test_carry_browser_jar_swallows_reader_and_importer_errors() -> None:
 def test_manual_userhash_warns_when_the_client_rejects_it(
     app: gui.App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """「直接粘贴饼干」：客户端不认时弹「设置失败」，窗口不关。"""
+    """客户端拒绝饼干时显示登录错误，并保留窗口。"""
     shown: list[tuple[str, str]] = []
     monkeypatch.setattr(gui, "ask_pasted_cookie", lambda parent: "USERHASH")
     monkeypatch.setattr(
@@ -3504,18 +4109,18 @@ def test_manual_userhash_warns_when_the_client_rejects_it(
 
         monkeypatch.setattr(dialog.client, "set_userhash", _boom)  # type: ignore[attr-defined]
         dialog._manual_userhash()  # noqa: SLF001
-        assert shown and shown[0][0] == "设置失败"
+        assert shown and shown[0][0] == "饼干登录失败"
         assert "这不像一块饼干" in shown[0][1]
         assert dialog.winfo_exists()
     finally:
         dialog.destroy()
 
-# ---------- 登录窗握手与导航分支（v0.21.14）----------
+# 浏览器登录的连接与导航
 
 
 def _login_backend(browser, *, session=None, stop_on_connect=False, stop_on_navigate=False,
                    navigate_error: Exception | None = None, connect_error: Exception | None = None):
-    """造一个够用的假浏览器后端：只提供 _worker 走这几条分支要用的东西。"""
+    """为登录工作线程提供模拟浏览器后端。"""
     from types import SimpleNamespace
 
     class _Session:
@@ -3610,9 +4215,9 @@ def _login_browser(dialog, *, alive: bool = True):  # noqa: ANN001
 
 
 def test_worker_notes_a_failed_login_page_navigation(monkeypatch) -> None:
-    """导航到登录页失败只是「尽力而为」：留一句提示，流程照走。"""
+    """自动打开登录页失败时提示用户，保留登录流程。"""
     dialog = _bare_login_dialog()
-    browser = _login_browser(dialog, alive=False)  # 后续轮询立即检测到「窗口已关」，不用真等
+    browser = _login_browser(dialog, alive=False)  # 首次轮询即报告窗口已关闭。
     backend, _state = _login_backend(browser, navigate_error=RuntimeError("Page.navigate 失败"))
 
     monkeypatch.setattr(gui, "_load_browser_login", lambda: backend)
@@ -3625,7 +4230,8 @@ def test_worker_notes_a_failed_login_page_navigation(monkeypatch) -> None:
 
     items = _drain(dialog)
     notes = "".join(str(item[1]) for item in items if item[0] == "note")
-    assert "没能把浏览器窗口切到登录页" in notes
+    assert "打开登录页失败" in notes
+    assert any(kind == "notice" and "登录页未能自动打开" in text for kind, text in items)
     assert "Page.navigate 失败" in notes
     kinds = [item[0] for item in items]
     assert "ready" in kinds, "导航失败不该掐掉整条登录流程"
@@ -3633,7 +4239,7 @@ def test_worker_notes_a_failed_login_page_navigation(monkeypatch) -> None:
 
 
 def test_worker_closes_the_window_when_cancel_lands_during_the_handshake(monkeypatch) -> None:
-    """取消正好落在握手过程中：拿局部引用收尾，不报错、不留孤儿。"""
+    """建立连接期间取消时，通过局部引用关闭窗口，跳过错误提示。"""
     dialog = _bare_login_dialog()
     stopped: list[bool] = []
 
@@ -3674,7 +4280,7 @@ def test_worker_closes_the_window_when_cancel_lands_during_the_handshake(monkeyp
 
 
 def test_worker_reports_a_session_that_cannot_connect(monkeypatch) -> None:
-    """连会话失败：报「打开浏览器失败」并且把窗口收掉。"""
+    """会话连接失败时报告错误并关闭浏览器窗口。"""
     dialog = _bare_login_dialog()
     stopped: list[bool] = []
 
@@ -3713,12 +4319,12 @@ def test_worker_reports_a_session_that_cannot_connect(monkeypatch) -> None:
     assert stopped == [True]
     assert dialog._browser is None
 
-# ---------- _read_userhash 的兜底分支（v0.21.14）----------
+# 登录状态的补充读取
 
 
 def _cookie_backend(*, url_value="", merged=None, merged_error: Exception | None = None,
                     named=None):
-    """造一个只够 _read_userhash 用的假后端。"""
+    """为登录状态读取测试提供模拟后端和会话。"""
     class _Backend:
         @staticmethod
         def cookie_urls_for(session):  # noqa: ANN001
@@ -3754,42 +4360,42 @@ def _cookie_backend(*, url_value="", merged=None, merged_error: Exception | None
 
 
 def test_read_userhash_swallows_a_failed_whole_jar_read() -> None:
-    """按地址读漏了、整罐读又抛异常：当作没读到，不把流程搞崩。"""
+    """按地址查询无结果且补充读取失败时，返回空结果。"""
     backend, session = _cookie_backend(merged_error=OSError("罐读不出来"))
 
     assert gui.BrowserLoginDialog._read_userhash(backend, session) == (None, "")
 
 
 def test_read_userhash_notes_a_hidden_cookie_without_where_it_was() -> None:
-    """整罐读补上的饼干若分不出域/路径，就给一句不带定位的说明。"""
+    """补充读取的条目缺少域名和路径时，提示中省略位置信息。"""
     merged = [{"name": "userhash", "value": "ABCDEF", "domain": "", "path": ""}]
     backend, session = _cookie_backend(merged=merged, named=[])
 
     value, note = gui.BrowserLoginDialog._read_userhash(backend, session)
 
     assert value == "ABCDEF"
-    assert note == "按地址读饼干漏了 userhash，是整罐读补上的。"
+    assert note == "已从站点饼干中补充读取 userhash。"
 
 
 def test_read_userhash_prefers_the_address_read() -> None:
-    """按地址就能读到：直接用，不做第二次读、也不带诊断。"""
+    """按地址查询成功时直接返回结果，附加说明为空。"""
     backend, session = _cookie_backend(url_value="FROMURL")
 
     assert gui.BrowserLoginDialog._read_userhash(backend, session) == ("FROMURL", "")
 
 
 
-# ---------- 顶栏下拉框与启动检查的绕路（v0.21.18 覆盖补齐）----------
+# 顶栏选项和启动检查
 
 
 def test_theme_selector_ignores_a_missing_variable(app: gui.App) -> None:
-    """界面还没搭完时没有这个变量（构造过程中会绑一次）；点一下不该炸。"""
+    """界面构造期间，主题变量可能尚未初始化。"""
     app._theme_var = None
     app._on_theme_selected()
 
 
 def test_theme_selector_does_nothing_when_the_theme_is_unchanged(app: gui.App, monkeypatch) -> None:
-    """选了当前这一档：不重建界面（重建很贵，而且会把日志冲掉）。"""
+    """重复选择当前主题时跳过界面重建。"""
     calls: list[str] = []
     monkeypatch.setattr(app, "switch_theme", lambda name: calls.append(name))
     app._theme_var.set(app._theme_name)
@@ -3832,7 +4438,7 @@ def test_font_selector_switches_when_another_step_is_picked(app: gui.App, monkey
 
 
 def test_format_box_falls_back_to_html_when_the_text_is_unknown(app: gui.App) -> None:
-    """下拉框被写成不认识的值时（配置文件坏了之类）不能当场抛 KeyError。"""
+    """下拉框的格式名称未知时回退到 HTML。"""
     app.format_box.set("不认识的格式")
     assert app.format_box.current() == -1
     assert app.current_format() == "html"
@@ -3932,11 +4538,11 @@ def test_update_done_writes_one_line_when_the_check_failed(app: gui.App) -> None
     assert "没查到新版本" in text
 
 
-# ---------- 登录窗的几个提前返回（v0.21.18 覆盖补齐）----------
+# 登录对话框的提前返回和取消
 
 
 def test_http_note_ignores_empty_text() -> None:
-    """没有结论时不写那一行（否则界面上多一个空标签）。"""
+    """忽略空白结果，避免显示空标签。"""
     dialog = _bare_login_dialog()
     dialog._set_http_note("")
 
@@ -3947,6 +4553,37 @@ def test_start_does_nothing_after_the_dialog_began_closing() -> None:
     dialog._thread = None
     dialog.start()
     assert dialog._thread is None
+
+
+@pytest.mark.parametrize("busy", [True, False], ids=["still_busy", "saved_during_join"])
+def test_cancel_does_not_compete_with_worker_diagnostics(monkeypatch, busy) -> None:
+    """等待超时或后台已写完摘要时，关闭窗口不再读取同一会话。"""
+    dialog = _bare_login_dialog()
+    dialog._browser = object()
+    dialog._session = object()
+    dialog._jar_dump_written = False
+    dialog._stamp = dialog._jar_path = ""
+    messages = []
+    dialog._log = messages.append
+
+    class Worker:
+        joined = False
+
+        def is_alive(self):
+            return not self.joined or busy
+
+        def join(self, timeout):
+            assert dialog._stop.is_set()
+            assert timeout == gui.BROWSER_CANCEL_DUMP_WAIT
+            self.joined = True
+            dialog._jar_dump_written = not busy
+
+    dialog._thread = Worker()
+    monkeypatch.setattr(gui, "_load_browser_login", lambda: pytest.fail("不应再次读取登录状态"))
+    dialog._dump_jar_before_close()
+    assert dialog._thread.joined
+    assert dialog._jar_dump_written is (not busy)
+    assert bool(messages) is busy
 
 
 def test_restart_cleans_up_before_starting_again() -> None:
@@ -3988,11 +4625,11 @@ def test_manual_paste_reports_a_bad_cookie(monkeypatch) -> None:
     assert "认不出这段饼干" in calls[0][1]
 
 
-# ---------- 右键菜单、收尾与升级轮询的绕路（v0.21.18 覆盖补齐）----------
+# 右键菜单、任务结束和升级轮询
 
 
 def _quiet_menus(monkeypatch) -> list[tuple[int, int]]:
-    """把真弹菜单换成记账：测试里弹出来的菜单没人点，留在屏幕上会干扰后面的用例。"""
+    """记录菜单调用，避免弹出菜单干扰后续用例。"""
     shown: list[tuple[int, int]] = []
     monkeypatch.setattr(tk.Menu, "tk_popup", lambda self, x, y, *a: shown.append((x, y)))
     monkeypatch.setattr(tk.Menu, "grab_release", lambda self: None)
@@ -4020,7 +4657,7 @@ def test_paste_cookie_box_has_a_right_click_menu(root_window: tk.Tk, monkeypatch
 
 
 def test_image_mode_sync_returns_early_before_the_window_is_ready(app: gui.App) -> None:
-    """构造过程中会先调一次，那时滚动区还没建出来。"""
+    """界面构造期间可能先触发图片模式同步，此时滚动区尚未初始化。"""
     del app._scroll_needed
     app._sync_image_mode()
 
@@ -4029,9 +4666,9 @@ def test_settings_save_failure_is_reported_once(app: gui.App, monkeypatch) -> No
     monkeypatch.setattr(app.settings, "save", lambda: False)
     app._settings_save_warned = False
     assert app.save_settings() is False
-    app.save_settings()  # 第二次不再重复念同一句
+    app.save_settings()
     text = app.log_text.get("1.0", "end-1c")
-    assert text.count("设置没能写进") == 1
+    assert text.count("无法保存设置至") == 1
 
 
 def test_settings_save_failure_is_repeated_when_it_is_loud(app: gui.App, monkeypatch) -> None:
@@ -4039,7 +4676,7 @@ def test_settings_save_failure_is_repeated_when_it_is_loud(app: gui.App, monkeyp
     app._settings_save_warned = True
     assert app.save_settings(loud=True) is False
     text = app.log_text.get("1.0", "end-1c")
-    assert text.count("设置没能写进") == 1
+    assert text.count("无法保存设置至") == 1
 
 
 def test_upgrade_poll_does_nothing_without_a_queue(app: gui.App) -> None:
@@ -4081,33 +4718,33 @@ def test_close_does_nothing_when_it_already_began_closing(app: gui.App, monkeypa
 
 def test_fit_log_height_gives_up_when_the_metrics_are_odd(app: gui.App, monkeypatch) -> None:
     monkeypatch.setattr(app.log_text.master, "winfo_height", lambda: "高")
-    app._fit_log_height()  # 不该炸
+    app._fit_log_height()
 
 
-# ---------- 自检、登录窗与清理的兜底（v0.21.18 覆盖补齐）----------
+# 自检、登录和窗口清理
 
 
 def test_dialog_colors_do_nothing_without_a_mapping(root_window: tk.Tk) -> None:
-    """新旧配色一样时映射是空的：不该挨个改控件（很贵，而且没意义）。"""
+    """颜色映射为空时跳过对话框控件更新。"""
     gui._sync_dialog_colors(root_window, theme.PALETTE, theme.PALETTE)
 
 
 def test_login_error_explains_a_missing_account() -> None:
     title, text = gui.describe_login_failure("账号不存在")
-    assert title == "账号有问题"
+    assert title == "账号信息有误"
     assert "请确认邮箱地址" in text
 
 
 def test_login_error_explains_an_empty_cookie_jar() -> None:
     title, text = gui.describe_login_failure("饼干列表是空的")
-    assert title == "这个账号还没有饼干"
+    assert title == "当前账号暂无饼干"
     assert "领取并应用一块饼干" in text
 
 
 def test_captcha_refresh_is_ignored_while_one_is_loading(root_window: tk.Tk) -> None:
     dialog = _login_dialog(root_window)
     dialog._busy = True
-    dialog._refresh_captcha()  # 上一次还在路上，不再起一条
+    dialog._refresh_captcha()
     assert dialog._busy is True
 
 
@@ -4120,7 +4757,7 @@ def test_load_form_kicks_off_the_captcha_fetch(root_window: tk.Tk, monkeypatch) 
 
 
 def test_browser_cookie_check_flags_a_stale_cookie_on_the_jump_page(monkeypatch) -> None:
-    """HTTP 200 但内容是登录跳转页：这块饼干不认了，要给一句能照着做的话。"""
+    """即使 HTTP 状态码为 200，返回登录跳转页也应提示重新登录。"""
 
     class _Client:
         SITE = "https://www.nmbxd1.com"
@@ -4162,7 +4799,7 @@ def test_selftest_reports_when_every_browser_fails(app: gui.App) -> None:
         ok = False
 
         def render(self) -> str:
-            return "[不行] 两扇都起不来"
+            return "[失败] 浏览器均未通过测试"
 
         def first_ok(self):
             return None
@@ -4181,8 +4818,8 @@ def test_selftest_reports_when_every_browser_fails(app: gui.App) -> None:
     dialog._poll_browser_check()
 
     assert dialog._browser_busy is False
-    assert lines and "[不行]" in lines[0]
-    assert "暂时用不了" in app.log_text.get("1.0", "end-1c")
+    assert lines and "[失败]" in lines[0]
+    assert "没有浏览器通过测试" in app.log_text.get("1.0", "end-1c")
 
 
 def test_selftest_copy_does_nothing_when_the_text_is_empty(app: gui.App) -> None:
@@ -4235,7 +4872,7 @@ def test_upgrade_poll_stops_at_the_finish_event(app: gui.App, monkeypatch) -> No
 
 
 def test_watch_check_points_the_client_at_the_image_cache(app: gui.App, monkeypatch, tmp_path) -> None:
-    """勾了本地缓存：当前批次检查要把客户端的图片缓存指到缓存目录下。"""
+    """启用本地缓存后，单次监控检查使用当前缓存目录下的图片子目录。"""
     from types import SimpleNamespace
 
     app.watch_targets = [gui.WatchTarget("50000001", format_key="html")]
@@ -4255,7 +4892,7 @@ def test_watch_check_points_the_client_at_the_image_cache(app: gui.App, monkeypa
     assert app.client.image_cache_dir.parent == app.current_cache_dir()
 
 def test_image_mode_options_hide_the_folder_mode_for_pdf_and_epub() -> None:
-    """「存到同名目录」只对 HTML / Markdown 有意义：PDF 在内存里渲染、EPUB 是 zip。"""
+    """只有 HTML 和 Markdown 支持将图片保存到同名目录。"""
     for key in ("html", "markdown"):
         keys, labels = gui.image_mode_options(key)
         assert keys == ["embed", "url", "drop", "folder"]
@@ -4267,7 +4904,7 @@ def test_image_mode_options_hide_the_folder_mode_for_pdf_and_epub() -> None:
 
 
 def test_the_image_box_hides_the_folder_mode_when_the_format_is_epub(app: gui.App) -> None:
-    """选 EPUB 时下拉框里不该留一个选了也不生效的「存到同名目录」。"""
+    """从同名目录模式切换到 EPUB 后，移除该选项并恢复内嵌图片。"""
     app.format_box.current(app._format_keys.index("html"))
     app._sync_image_mode()
     app.image_mode_box.current(app._image_mode_keys.index("folder"))

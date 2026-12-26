@@ -71,6 +71,12 @@ textarea { display:block; padding:0 5px 6px; width:100%; resize:none; height:cla
 summary { display:flex; list-style:none; padding:10px 2px; gap:10px; color:var(--muted); border-radius:6px; font-weight:500; }
 details { border-top:1px solid var(--line); padding-top:7px; }
 details[open] summary i { transform:rotate(180deg); }
+#editAuthors { width:100%; margin-top:10px; padding:10px 9px; border-radius:9px; color:var(--accent); background:var(--tint); justify-content:space-between; }
+#editAuthors:hover { border-color:var(--accent); }
+#editAuthors span { display:flex; }
+#activeOptions { min-width:0; display:flex; flex-wrap:wrap; gap:2px 10px; justify-content:flex-end; color:var(--accent); font-size:12px; }
+#activeOptions span { overflow-wrap:anywhere; }
+#advanced input:invalid { border-color:var(--error); }
 details .stack { padding-top:12px; }
 .checks { flex-wrap:wrap; justify-content:space-between; }
 label:has(input[type=checkbox]) { display:flex; align-items:center; gap:6px; font-size:13px; font-weight:400; }
@@ -103,7 +109,7 @@ body.focus { grid-template-columns:minmax(0,1fr); }
 #level { width:auto; padding:6px; margin:0; background:var(--paper); }
 #logs,#targets { list-style:none; }
 #logs { padding:8px 18px; border-radius:12px; background:var(--paper); border:1px solid var(--line); }
-#logs:not(:has(li:not([hidden])))::after,#targets:empty::after { display:block; color:var(--muted); text-align:center; padding:38px 0; content:'暂无匹配的日志'; }
+#logs:not(:has(li:not([hidden])))::after,#targets:empty::after { display:block; color:var(--muted); text-align:center; padding:38px 0; content:'暂无符合条件的日志'; }
 #logs li { padding-block:10px; line-height:1.6; font-size:13px; overflow-wrap:anywhere; white-space:pre-wrap; }
 #logs li+li,#targets li+li { border-top:1px solid var(--line); }
 #logs time { color:var(--light); font:12px Consolas,monospace; padding-right:10px; }
@@ -117,10 +123,15 @@ dialog::backdrop { background:#080f245c; backdrop-filter:blur(4px); }
 dialog header { height:65px; }
 dialog .scroll { padding:10px var(--pad) 24px; flex:auto; }
 dialog footer { padding-block:16px; }
-#targets:empty::after { content:'将导出区的串添加到这里，按所选格式定时备份。'; padding:18px 0; font-size:13px; }
+#targets:empty::after { content:'先在导出页输入串号或链接，再点「添加当前清单」。'; padding:18px 0; font-size:13px; }
 #cacheFolder { margin-top:10px; }
 #targets li { padding:6px 0; overflow-wrap:anywhere; }
 #toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); max-width:min(450px,90vw); background:var(--text); color:var(--paper); font-size:14px; border-radius:10px; box-shadow:var(--shadow); padding:12px 18px; overflow-wrap:anywhere; white-space:pre-line; }
+/* 工作区下方留给导出按钮和任务结果。 */
+body > #toast { bottom:clamp(140px,22vh,164px); }
+@media(min-width:711px) {
+  body:not(.focus) > #toast { left:auto; right:var(--pad); transform:none; max-width:min(450px,41vw); }
+}
 @media(max-height:700px) {
   :root { --head:64px; }
   .form-body { gap:16px; }

@@ -1,12 +1,4 @@
-"""自绘控件的单元测试。
-
-这样做的原因是要单独测这一层：这些控件是 Canvas 手绘的，不靠 ttk 布局，几何计算全在自己手里
-（宽度按内容反推、高度由内容同步、圆角半径夹取、进度条填充比例……）。它们的 bug 表现
-通常不报错，只是"画歪了/被裁掉/永远停在 0%"——只能靠断言几何量抓住。
-
-需要 Tcl/Tk 的用例统一用真根窗口（``withdraw()`` 不显示）；没有显示环境（无头 CI）
-时整组跳过，与 ``test_theme.py`` / ``test_window.py`` 同一套做法。
-"""
+"""检查 Canvas 自绘控件的尺寸、绘制坐标和事件响应。"""
 
 from __future__ import annotations
 
@@ -31,7 +23,7 @@ from xdao.widgets import (
 
 @pytest.fixture(scope="module")
 def window() -> tk.Tk:
-    """真根窗口（隐藏）；没有显示环境时跳过整组。"""
+    """共用隐藏的 Tk 根窗口。无显示环境时跳过依赖该窗口的用例。"""
     root = conftest.make_root()
     root.withdraw()
     yield root
@@ -40,7 +32,7 @@ def window() -> tk.Tk:
 
 @pytest.fixture(scope="module")
 def host(window: tk.Tk) -> tk.Frame:
-    """一个固定尺寸的容器：让控件拿到确定的 ``winfo_width/height``。"""
+    """固定容器尺寸，避免子控件改变布局。"""
     frame = tk.Frame(window, width=420, height=260)
     frame.pack_propagate(False)
     frame.pack()
@@ -51,20 +43,20 @@ def host(window: tk.Tk) -> tk.Frame:
 def _place(
     widget: tk.Widget, width: int = 320, height: int = 120
 ) -> tk.Widget:
-    """把控件摆进固定尺寸的坑里，然后等几何生效。"""
+    """按指定尺寸放置控件并等待 Tk 完成布局。"""
     widget.place(x=0, y=0, width=width, height=height)
     widget.winfo_toplevel().update()
     return widget
 
 
-# ---------------------------------------------------------------- 圆角矩形
+# 圆角矩形
 
 
 def test_round_rect_points_keeps_the_corner_radius_inside_the_rect() -> None:
-    """半径不能超过短边的一半，否则勾出来的多边形会自交。"""
+    """圆角半径上限为短边的一半，避免多边形自交。"""
     points = round_rect_points(0, 0, 100, 20, 999)
 
-    assert points[:2] == [10, 0]  # 半径被夹到 20/2
+    assert points[:2] == [10, 0]
     assert (100 - 10, 0) == tuple(points[2:4])
 
 
@@ -88,10 +80,14 @@ def test_draw_round_rect_returns_the_polygon_item_id(host: tk.Frame) -> None:
 
     item = draw_round_rect(canvas, 1, 1, 100, 40, 8, fill="red", outline="")
 
+    assert canvas.itemcget(item, "smooth") == "raw"
+    assert canvas.coords(item)[:2] == [9.0, 1.0]
+    assert canvas.coords(item)[12:14] == [100.0, 9.0]
+
     assert item == canvas.find_withtag("current") or canvas.type(item) == "polygon"
 
 
-# ---------------------------------------------------------------- 卡片
+# 卡片
 
 
 def test_card_body_uses_the_default_padding(host: tk.Frame) -> None:
@@ -133,7 +129,7 @@ def test_card_without_accent_has_no_accent_bar(host: tk.Frame) -> None:
 
 
 def test_card_redraw_does_nothing_when_the_canvas_is_still_tiny(host: tk.Frame) -> None:
-    """构造过程中画布可能还是 1x1，这时不能画（否则会画出负坐标的框）。"""
+    """布局前画布可能只有 1×1 像素，此时绘制边框会产生负坐标。"""
     card = Card(host)
 
     card._redraw()
@@ -183,7 +179,7 @@ def test_card_body_height_becomes_the_canvas_height(host: tk.Frame) -> None:
 
 
 def test_card_widens_itself_for_wrapped_text(host: tk.Frame) -> None:
-    """带 wraplength 的文本请求宽度只有一行宽：容器得按 wraplength 反推宽度。"""
+    """标签的请求宽度可能小于 wraplength，卡片仍需预留换行宽度。"""
     card = _place(Card(host), width=120, height=120)
     tk.Label(card.body, text="很长的一段说明文字", wraplength=300).pack()
     card.body.update_idletasks()
@@ -222,7 +218,7 @@ def test_card_walk_visits_nested_children(host: tk.Frame) -> None:
 
 
 def test_card_body_configure_is_ignored_while_it_is_already_syncing(host: tk.Frame) -> None:
-    """``_syncing`` 防的是"设尺寸 → 触发 Configure → 再设尺寸"的死循环。"""
+    """同步尺寸时忽略重复触发的 Configure 事件。"""
     card = _place(Card(host), width=200, height=120)
     card._canvas.configure(height=55)
     card._syncing = True
@@ -232,7 +228,7 @@ def test_card_body_configure_is_ignored_while_it_is_already_syncing(host: tk.Fra
     assert int(card._canvas.cget("height")) == 55
 
 
-# ---------------------------------------------------------------- 状态胶囊
+# 状态胶囊
 
 
 def _pill(window: tk.Tk, **kwargs) -> StatusPill:
@@ -296,7 +292,18 @@ def test_status_pill_draws_nothing_when_it_has_no_text(window: tk.Tk) -> None:
     assert not pill.find_all()
 
 
-# ---------------------------------------------------------------- 进度条
+@pytest.mark.parametrize("tone", ["ok", "warn", "danger"])
+def test_status_pill_shows_a_symbol_in_addition_to_colour(window: tk.Tk, tone: str) -> None:
+    pill = _pill(window, text="状态", tone=tone)
+    pill._redraw()
+    assert pill.find_withtag("symbol")
+    assert pill.type(pill.find_withtag("symbol")[0]) == "line"
+    pill.set("待命", tone="muted")
+    assert not pill.find_withtag("symbol")
+    assert len(pill.find_all()) == 3
+
+
+# 进度条
 
 
 def _progress(window: tk.Tk) -> ModernProgress:
@@ -333,7 +340,7 @@ def test_progress_clamps_a_value_above_the_maximum(window: tk.Tk) -> None:
 
     bar.set_value(500, 100)
 
-    assert bar._value == 500  # 原始值保留，填充比例在绘制时夹到 100%
+    assert bar._value == 500  # 保留原始值，仅将绘制比例限制在 100% 以内。
     assert len(bar.find_all()) == 2
 
 
@@ -412,7 +419,7 @@ def test_progress_draws_nothing_while_the_canvas_is_still_tiny(window: tk.Tk) ->
     assert not bar.find_all()
 
 
-# ---------------------------------------------------------------- 文本域
+# 文本域
 
 
 def test_flat_text_provides_a_real_text_widget(window: tk.Tk) -> None:
@@ -477,6 +484,25 @@ def test_flat_text_configure_syncs_the_inner_window(window: tk.Tk) -> None:
     assert list(field._canvas.coords(field._window)) == [1.0, 1.0]
 
 
+@pytest.mark.parametrize("padding", [0, 8])
+def test_flat_text_keeps_all_rows_visible_with_a_focus_line(window: tk.Tk, padding: int) -> None:
+    field = FlatText(window, height=2, padding=padding)
+    canvas = field._canvas
+    _place(canvas, width=240, height=int(canvas.cget("height")))
+    field._on_configure()
+    initial_height = int(canvas.itemcget(field._window, "height"))
+    field._set_focus(True)
+    assert canvas.find_withtag("focus-line")
+    assert int(canvas.itemcget(field._window, "height")) == initial_height
+    assert initial_height - 2 * int(field.text.cget("pady")) >= int(canvas.cget("height")) - 2 * padding - 2
+    field.set_enabled(False)
+    assert not canvas.find_withtag("focus-line")
+    field.set_enabled(True)
+    assert canvas.find_withtag("focus-line")
+    field._set_focus(False)
+    assert not canvas.find_withtag("focus-line")
+
+
 def test_flat_text_redraw_does_nothing_while_the_canvas_is_still_tiny(window: tk.Tk) -> None:
     field = FlatText(window, height=2)
 
@@ -502,7 +528,7 @@ def test_flat_text_falls_back_when_the_font_cannot_be_measured(
     assert FlatText._measure_linespace(theme.font(theme.SIZE_BODY)) == theme.gap(4)
 
 
-# ---------------------------------------------------------------- 小标题 / 链接
+# 小标题和链接
 
 
 def test_section_heading_shows_the_title_alone_without_a_subtitle(window: tk.Tk) -> None:
@@ -522,11 +548,9 @@ def test_section_heading_shows_the_subtitle_when_given(window: tk.Tk) -> None:
 
 
 def _link_handlers(monkeypatch: pytest.MonkeyPatch, *args, **kwargs):
-    """造一个 LinkLabel，并把它注册到各事件上的回调原样交出来。
+    """返回 LinkLabel 及其绑定的事件回调。
 
-    此处直接调用处理函数：Tk 的鼠标事件只送给**已映射**的部件，
-    而无头环境/隐藏根窗口下部件根本没映射；用例若依赖这一点，就会在
-    「单跑通过、连跑失败」之间摇摆。这里直接取构造函数注册的那个回调来调。
+    根窗口隐藏时，Tk 不向未映射的控件分发鼠标事件，测试直接调用回调。
     """
     handlers: dict[str, object] = {}
     real_bind = tk.Label.bind

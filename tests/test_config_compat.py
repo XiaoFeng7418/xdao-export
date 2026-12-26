@@ -1,17 +1,5 @@
 # -*- coding: utf-8 -*-
-"""旧配置与旧文件名模板在新版本里的行为（向后兼容的守卫）。
-
-该功能单独一份：``tests/test_settings.py`` 管的是「每个键怎么读、怎么存」，
-这一份只管**跨版本**的那几件事——老配置文件里多出来的键、写错的枚举值、
-老用户手写的文件名模板、以及监控条目存盘时的字段改名。它们是升级时最容易
-悄悄坏掉、又最难被用户说清的地方。
-
-这份测试只锁定**当前行为**，不改产品行为：写"应该怎样"之前，先确认现在
-实际怎样，免得把既有行为当成 bug 改掉。已知的几处「宽松」也照实钉住，
-将来真要收紧时，改这里的同时就能看到影响面。
-
-所有读写都落在 ``tmp_path``，绝不碰 ``%APPDATA%`` 里那份真配置。
-"""
+"""旧版配置、监控规则和文件名模板的兼容性测试。"""
 
 from __future__ import annotations
 
@@ -21,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from xdao import settings as settings_module
 from xdao.client import XdaoClient
 from xdao.exporters import EXPORTERS, HtmlBuilder, create_exporter
 from xdao.exporters._shared import Post, ThreadData, render_filename
@@ -29,27 +16,21 @@ from xdao.settings import AppSettings
 from xdao.watcher import WatchTarget
 
 
-def settings_type(path: Path) -> type[AppSettings]:
-    """造一个把 ``_path`` 指向临时文件的配置类。"""
+@pytest.fixture
+def config_file(artifacts_dir: Path):
+    """读写同一份用例专属的配置文件。"""
+    path = artifacts_dir / "config.json"
 
     @dataclass
     class Scoped(AppSettings):
-        _path: Path = field(default_factory=lambda: path)
+        _path: Path = field(default=path)
+
+        @staticmethod
+        def write(data: dict) -> Path:
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            return path
 
     return Scoped
-
-
-def load_config(path: Path) -> AppSettings:
-    assert "tmp" in str(path).lower() or str(path).startswith(str(Path.home())), (
-        f"配置路径不在临时目录：{path}"
-    )
-    return settings_type(path).load()
-
-
-def write_config(path: Path, data: dict) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    return path
 
 
 def make_thread() -> ThreadData:
@@ -77,13 +58,12 @@ def make_thread() -> ThreadData:
 # ---------------------------------------------------------------- 配置：多出来的键
 
 
-def test_unknown_keys_are_dropped_on_save_but_extra_survives(tmp_path: Path) -> None:
+def test_unknown_keys_are_dropped_on_save_but_extra_survives(config_file) -> None:
     """不认识的键在存盘时被丢掉；只有 ``extra`` 是自由字典。"""
-    path = write_config(
-        tmp_path / "config.json",
+    path = config_file.write(
         {"format_key": "html", "user_added_key": 42, "nested": {"a": 1}, "extra": {"keep": 1}},
     )
-    config = load_config(path)
+    config = config_file.load()
     assert config.save() is True
 
     saved = json.loads(path.read_text(encoding="utf-8"))
@@ -92,44 +72,69 @@ def test_unknown_keys_are_dropped_on_save_but_extra_survives(tmp_path: Path) -> 
     assert saved["extra"] == {"keep": 1}, "extra 是唯一被原样保留的自由字典"
 
 
-def test_unknown_extra_is_not_read_by_anything(tmp_path: Path) -> None:
-    """``extra`` 只是存着，程序里没有一处读它（钉住现状，免得误以为它在生效）。"""
-    source = (Path(settings_module.__file__)).read_text(encoding="utf-8")
-    uses = [line for line in source.splitlines() if ".extra" in line or '"extra"' in line]
-    assert len(uses) == 2, f"extra 只应在读写两处出现，实际 {len(uses)} 处：{uses}"
+def test_unknown_preferences_survive_a_theme_change(config_file) -> None:
+    from xdao.desktop.options import set_mode
+
+    extras = {"custom": {"palette": ["a", "b"]}, "prefer_classic": True}
+    config_file.write({"extra": extras})
+    config = set_mode(config_file.load(), "dark")
+    assert config.save()
+    assert config_file.load().extra == {**extras, "desktop_follow_system": False}
+
+
+@pytest.mark.parametrize("value", [None, True, 1, "dark", [], [1]])
+def test_invalid_extension_data_cannot_be_overwritten(config_file, value) -> None:
+    from xdao.desktop.options import set_mode
+
+    path = config_file.write({"extra": value})
+    original = path.read_bytes()
+    config = config_file.load()
+    assert config.extra == {} and config.load_failed
+    assert not set_mode(config, "dark").save()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("value", [False, "false", "off", "0"])
+def test_false_follow_system_keeps_the_saved_palette(config_file, value) -> None:
+    from xdao.desktop.options import appearance
+
+    config_file.write({
+        "theme": "dark", "extra": {"desktop_follow_system": value},
+    })
+    assert appearance(config_file.load()) == "dark"
 
 
 # ---------------------------------------------------------------- 配置：写错的枚举值
 
 
 @pytest.mark.parametrize("bad", ["123", "docx", "PDF"])
-def test_unknown_format_key_still_falls_back_to_html(tmp_path: Path, bad: str) -> None:
+def test_unknown_format_key_still_falls_back_to_html(config_file, bad: str) -> None:
     """不认识的导出格式：配置里原样留着，真正导出时静默用 HTML。"""
-    path = write_config(tmp_path / "config.json", {"format_key": bad})
-    config = load_config(path)
+    config_file.write({"format_key": bad})
+    config = config_file.load()
     assert config.format_key == bad, "配置层不做校验，原样保留"
 
     exporter = create_exporter(config.format_key, XdaoClient())
     assert isinstance(exporter, HtmlBuilder), "不认识的格式键回退到 HTML"
 
 
-def test_empty_format_key_reads_as_html(tmp_path: Path) -> None:
+def test_empty_format_key_reads_as_html(config_file) -> None:
     """空字符串不是「不认识的格式」，而是「没写」，直接读成 html。"""
-    path = write_config(tmp_path / "config.json", {"format_key": ""})
-    assert load_config(path).format_key == "html"
+    config_file.write({"format_key": ""})
+    assert config_file.load().format_key == "html"
 
 
-def test_format_key_given_as_a_number_becomes_a_string(tmp_path: Path) -> None:
-    path = write_config(tmp_path / "config.json", {"format_key": 123})
-    config = load_config(path)
+def test_format_key_given_as_a_number_becomes_a_string(config_file) -> None:
+    config_file.write({"format_key": 123})
+    config = config_file.load()
     assert config.format_key == "123"
     assert isinstance(config.format_key, str)
 
 
-def test_a_misspelled_scope_exports_everything(tmp_path: Path) -> None:
+def test_a_misspelled_scope_exports_everything(config_file) -> None:
     """``scope`` 拼错（比如 ``po_only``）不会报错，效果等于 all。"""
-    path = write_config(tmp_path / "config.json", {"scope": "po_only"})
-    config = load_config(path)
+    config_file.write({"scope": "po_only"})
+    config = config_file.load()
     assert config.scope == "po_only"
 
     thread = make_thread()
@@ -146,30 +151,28 @@ def test_a_misspelled_scope_exports_everything(tmp_path: Path) -> None:
     ],
 )
 def test_unknown_enum_values_fall_back(
-    tmp_path: Path, field_name: str, bad: str, expected: str
+    config_file, field_name: str, bad: str, expected: str
 ) -> None:
-    path = write_config(tmp_path / "config.json", {field_name: bad})
-    config = load_config(path)
+    config_file.write({field_name: bad})
+    config = config_file.load()
     assert getattr(config, field_name) == expected
 
 
-def test_numbers_written_as_strings_are_still_numbers(tmp_path: Path) -> None:
+def test_numbers_written_as_strings_are_still_numbers(config_file) -> None:
     """手改配置文件时把数字写成字符串，也要能读出来。"""
-    path = write_config(
-        tmp_path / "config.json",
+    config_file.write(
         {"timeout": "30", "retries": "3", "throttle": "0.5", "page_workers": "4"},
     )
-    config = load_config(path)
+    config = config_file.load()
     assert config.timeout == 30.0
     assert config.retries == 3
     assert config.throttle == 0.5
     assert config.page_workers == 4
 
 
-def test_a_fully_broken_config_still_opens(tmp_path: Path) -> None:
+def test_a_fully_broken_config_still_opens(config_file) -> None:
     """整份配置都是错的类型，也要能起来（全部落默认，不抛异常）。"""
-    path = write_config(
-        tmp_path / "config.json",
+    config_file.write(
         {
             "format_key": 123,
             "scope": None,
@@ -179,7 +182,7 @@ def test_a_fully_broken_config_still_opens(tmp_path: Path) -> None:
             "page_workers": "9",
         },
     )
-    config = load_config(path)
+    config = config_file.load()
     assert config.scope == "all"
     assert config.image_mode == "embed"
     assert config.theme_name == "light"
@@ -229,10 +232,17 @@ def test_watch_target_always_writes_the_new_hashes_key_name() -> None:
     assert "include_hashes" not in saved
 
 
-def test_watch_target_rejects_the_folder_image_mode() -> None:
-    """监控不支持「存到同名目录」，老配置里存了也会被打回内嵌。"""
+def test_watch_target_falls_back_to_embed_for_legacy_records_without_a_format() -> None:
+    """未指定格式的旧规则沿用内嵌图片。"""
     target = WatchTarget.from_dict({"url_or_id": "50000001", "image_mode": "folder"})
     assert target.image_mode == "embed"
+
+
+@pytest.mark.parametrize("format_key", ["html", "markdown"])
+def test_watch_restores_folder_mode_with_explicit_format(format_key) -> None:
+    original = WatchTarget("50000001", format_key=format_key, image_mode="folder")
+    restored = WatchTarget.from_dict(json.loads(json.dumps(original.to_dict())))
+    assert restored.image_mode == "folder" and restored.to_dict() == original.to_dict()
 
 
 def test_watch_target_survives_a_round_trip_through_json() -> None:

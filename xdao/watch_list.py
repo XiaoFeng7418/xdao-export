@@ -1,70 +1,55 @@
-"""监控列表的导入 / 导出（纯文本 JSON，界面与命令行共用）。
+"""监控列表的 JSON 导入与导出，供命令行和图形界面共用。
 
-监控列表平时存在配置文件的 ``watch_targets`` 里，跟着配置一起走。这一层是
-**另一条可搬移的通道**：导出一个 ``.json`` 文件，换台机器、或者重装之后
-导进来，不必一条条重新填网址。
-
-设计上刻意做成「与界面无关」的一层，和 :mod:`xdao.watcher` 同样的理由：
-导入要能单独测，也要能在命令行里用。
-
-两条硬规矩（用于保持数据兼容与容错）：
-
-- **导入必须容错**：文件是用户手改得动的文本，坏一处不能带走整份列表，
-  也不能报个 ``KeyError`` 上去。逐条校验，坏的跳过并报出原因。
-- **导入默认合并、不覆盖**：用户手上那份列表是他自己攒的，一次导入把它
-  抹掉是不可接受的。重复的（同一个串、同样的范围/格式/图片模式/饼干筛选）
-  直接跳过 —— 判据用 :func:`~xdao.watcher.target_key`，和监控本身认键的方式一致。
+逐条校验并记录跳过原因。导入按 watcher.target_key 去重，保留现有条目。
 """
 
 from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .cache import parse_thread_id
 from .exporters import EXPORTERS
+from .settings import parse_max_pages, write_atomic_text
 from .sites import get_site_adapter, resolve_thread_ref
-from .watcher import WatchTarget, target_key
+from .watcher import WatchTarget, saved_image_mode, target_key
 
-#: 导出文件的格式版本。以后字段变了靠它认，不认识就明确拒绝而不是猜着读。
+# 未声明 schema 的旧列表仍可导入。
 SCHEMA_VERSION = 1
-
-#: 文件后缀（界面文件对话框与命令行提示共用）。
 FILE_SUFFIX = ".json"
-
-#: 一份列表最多多大。防的是「选错文件」——用户把几百兆的东西选进来时，
-#: 先看大小拒绝，比读进内存再报 MemoryError 友好。
 MAX_FILE_BYTES = 10 * 1024 * 1024
+EXISTING_RULE = "已存在相同的监控规则"
 
 _SCOPES = ("all", "po")
 _IMAGE_MODES = ("embed", "url", "drop", "folder")
 
 
 class WatchListError(Exception):
-    """导入 / 导出失败，消息是给用户看的中文。"""
+    """监控列表读写或校验失败，异常消息可直接显示给用户。"""
+
+
+class WatchListDestinationError(WatchListError):
+    """可在桌面窗口直接显示的导出限制，不包含用户路径或字段值。"""
 
 
 @dataclass
 class ImportResult:
-    """一次导入的结果：加进来的、跳过的、以及各项的跳过原因。
+    """监控列表的导入结果。
 
-    ``skipped`` 里是 ``(原因, 指认这一条的说法)``。整份文件坏掉的情况直接抛
-    :class:`WatchListError`，所以能拿到这个对象就说明「文件是好的，只是有些条目不能用」。
+    skipped 记录跳过原因和条目标识。文件无法读取或格式无效时抛出 WatchListError。
     """
 
     added: list[WatchTarget] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
     total: int = 0
-    #: 文件里的条目**已经在当前列表里**（同一个串、同样的设置）的那些。
-    #: 合并时它们什么都不用做；但「用文件替换现有列表」时它们是**要留下来的** ——
-    #: 少了这一份，「替换」就会把它们当垃圾丢掉（列表被清空）。
+    #: 替换列表时需保留文件中与现有配置相同的条目。
     duplicates: list[WatchTarget] = field(default_factory=list)
 
     @property
     def summary(self) -> str:
-        """一句话说清这次导入干了什么。"""
+        """汇总新增、重复和跳过的条目数。"""
         parts = [f"新增 {len(self.added)} 条"]
         if self.duplicates:
             parts.append(f"原本就有 {len(self.duplicates)} 条")
@@ -80,42 +65,42 @@ def suggested_filename(stamp: float | None = None) -> str:
 
 
 def _describe_target(target: WatchTarget) -> str:
-    """给跳过原因配一个人能认出来的说法。"""
-    label = target.label or target.url_or_id or "(空的网址)"
-    return f"No.{label}"
+    """生成跳过记录中的条目标识。"""
+    return target.rule_label or "(空的网址)"
 
 
 def _normalize_text(value: object) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _clean_url(raw: object, thread_id: int, site: str = "auto") -> str:
-    """把条目里的网址收拾成 :class:`WatchTarget` 认的样子。
-
-    抓取按已识别的站点与串号定位，网址写得不规范时可由条目里的串号修复。
-    这里只在两种情况下去动手改它：
-
-    - **压根没写网址**（手写文件时最常见的就是只写一个号）：补一个裸串号，
-      不去编一个网址 —— 用户看到的就是自己写的东西；
-    - **写了但认不出串号**（比如网址被截断了）：补成站点标准网址，
-      这样这一条还能用，也会在界面上显示成正常的样子。
-    """
+def _clean_url(raw: str | int | None, thread_id: object, site: str = "auto") -> str:
+    """优先保留有效网址或串号。旧列表可用独立的 thread_id 恢复地址。"""
     text = _normalize_text(raw)
-    if not text:
-        return str(thread_id)
-    if parse_thread_id(text) is not None:
+    if resolve_thread_ref(raw, site=site) is not None:
         return text
-    ref = resolve_thread_ref(thread_id, site=site)
-    return get_site_adapter(ref.site).thread_url(thread_id)
+
+    if site != "auto" and resolve_thread_ref(raw) is not None:
+        raise WatchListError(f"串网址与指定站点 {site} 不符。")
+    if site == "auto" and "/" in text:
+        raise WatchListError("无法从网址确认站点，请检查串号和链接。")
+    number = _normalize_text(thread_id)
+    ref = resolve_thread_ref(number, site=site) if number.isdecimal() else None
+    if ref is None:
+        raise WatchListError(f"无法解析串号：{text or number or '(空)'}")
+    if text:
+        url = get_site_adapter(ref.site).thread_url(ref.thread_id)
+        # 部分短串号只支持数字形式。
+        if resolve_thread_ref(url, site=site) == ref:
+            return url
+    return str(ref.thread_id)
 
 
 def _clean_hashes(raw: object) -> list[str] | None:
-    """饼干筛选：认「字符串列表」；不是列表就当条目有问题（返回 None）。"""
+    """解析饼干筛选列表。无效时返回 None。"""
     if raw is None:
         return []
     if isinstance(raw, str):
-        # 手写文件时容易写成一个字符串。逗号分隔还认，整段当一块饼干不认——
-        # 那多半是写错了，而且写错之后会一直「筛选范围内没有楼层」。
+        # 兼容使用中英文逗号分隔的字符串。
         pieces = [p.strip() for p in raw.replace("，", ",").split(",")]
         return [p for p in pieces if p]
     if isinstance(raw, (list, tuple)):
@@ -124,65 +109,53 @@ def _clean_hashes(raw: object) -> list[str] | None:
 
 
 def _clean_max_pages(raw: object) -> int | None:
-    """页数上限：缺省＝不限（0）；写了但不是 0/正整数就返回 None（判为坏条目）。"""
+    """缺省为 0，使用默认安全上限。无效值返回 None。"""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return 0
-    try:
-        pages = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return None
-    return pages if pages >= 0 else None
+    return parse_max_pages(raw)
 
 
 def target_from_entry(entry: dict) -> WatchTarget:
-    """把文件里的一条记录变成 :class:`WatchTarget`，坏的就抛 :class:`WatchListError`。
-
-    ``thread_id`` 一律**重新算**，不信文件里写的那个：监控键（``target_key``）是
-    按串号拼的，串号被人改过之后，一份「指向 7001 的缓存状态」会挂到 8002 上，
-    表现是明明有新回复却一直报「无更新」。这类错误只看文件是看不出来的。
-    """
+    """校验并还原一条监控规则。"""
     if not isinstance(entry, dict):
-        raise WatchListError("这一条不是一段配置（应该是一个 {} 包起来的小节）")
+        raise WatchListError("每条监控规则应为一个 JSON 对象。")
 
     site = _normalize_text(entry.get("site")).lower() or "auto"
     if site not in ("auto", "xdao", "bog"):
-        raise WatchListError(f"站点认不出：{site}（只能是 auto、xdao 或 bog）")
+        raise WatchListError(f"站点无效：{site}（只能是 auto、xdao 或 bog）")
 
-    ref = resolve_thread_ref(entry.get("url_or_id"), site=site)
-    thread_id = ref.thread_id if ref is not None else None
-    if thread_id is None:
-        thread_id = parse_thread_id(entry.get("thread_id"))
-    if thread_id is None:
-        raise WatchListError(f"认不出串号：{_normalize_text(entry.get('url_or_id')) or '(空)'}")
+    url_or_id = _clean_url(entry.get("url_or_id"), entry.get("thread_id"), site)
 
     scope = _normalize_text(entry.get("scope")).lower() or "all"
     if scope not in _SCOPES:
-        raise WatchListError(f"范围认不出：{scope}（只能是 all 或 po）")
+        raise WatchListError(f"导出范围无效：{scope}（只能是 all 或 po）")
 
     format_key = _normalize_text(entry.get("format_key")).lower() or "html"
     if format_key not in EXPORTERS:
         allowed = "、".join(sorted(EXPORTERS))
-        raise WatchListError(f"格式认不出：{format_key}（只能是 {allowed}）")
+        raise WatchListError(f"导出格式无效：{format_key}（只能是 {allowed}）")
 
     image_mode = _normalize_text(entry.get("image_mode")).lower() or "embed"
     if image_mode not in _IMAGE_MODES:
         raise WatchListError(
-            f"图片处理认不出：{image_mode}（只能是 {'、'.join(_IMAGE_MODES)}）"
+            f"图片处理方式无效：{image_mode}（只能是 {'、'.join(_IMAGE_MODES)}）"
         )
+    # 去重和重启后都按实际生效的图片模式识别同一条规则。
+    image_mode = saved_image_mode(image_mode, format_key)
 
     hashes = _clean_hashes(entry.get("hashes", entry.get("include_hashes")))
     if hashes is None:
-        raise WatchListError("饼干筛选（hashes）应该是一个列表")
+        raise WatchListError("饼干筛选（hashes）应为列表或逗号分隔的字符串。")
 
     max_pages = _clean_max_pages(entry.get("max_pages"))
     if max_pages is None:
         raise WatchListError(
-            f"页数上限认不出：{_normalize_text(entry.get('max_pages'))}"
-            "（只能是 0 或正整数；0 表示不限）"
+            f"页数上限无效：{_normalize_text(entry.get('max_pages'))}"
+            "。请输入正整数或 0，填 0 使用默认上限。"
         )
 
     return WatchTarget(
-        url_or_id=_clean_url(entry.get("url_or_id"), thread_id, site),
+        url_or_id=url_or_id,
         scope=scope,
         format_key=format_key,
         include_hashes=hashes,
@@ -192,17 +165,38 @@ def target_from_entry(entry: dict) -> WatchTarget:
     )
 
 
+def saved_target(entry: object) -> WatchTarget:
+    """读取配置中的监控规则，沿用旧版的图片模式和页数回退规则。"""
+    if not isinstance(entry, dict):
+        raise WatchListError("已保存的监控规则应为 JSON 对象。")
+
+    try:
+        mode = saved_image_mode(
+            _normalize_text(entry.get("image_mode")).lower(), _normalize_text(entry.get("format_key")).lower(),
+        )
+        return target_from_entry({
+            **entry,
+            "image_mode": mode,
+            "max_pages": parse_max_pages(entry.get("max_pages")) or 0,
+        })
+    except (WatchListError, TypeError, ValueError, OverflowError, RecursionError):
+        # 配置可能含有私密链接，避免在错误消息中显示字段原值。
+        raise WatchListError("已保存的监控规则无效，请检查串号和设置。") from None
+
+
+def saved_targets(records: Iterable[object]) -> list[WatchTarget | None]:
+    """按原顺序读取监控规则。无效项保留位置，便于按原下标修改或移除。"""
+    targets: list[WatchTarget | None] = []
+    for record in records:
+        try:
+            targets.append(saved_target(record))
+        except WatchListError:
+            targets.append(None)
+    return targets
+
+
 def _target_record(target: WatchTarget) -> dict:
-    """导出时一条记录的形态 —— 只有「怎么监控」，不带跑出来的状态。
-
-    ``state`` / ``last_check`` / ``last_error`` / ``exports`` / ``last_export_path``
-    这类字段是**跑出来的临时状态**，跟着缓存目录走。导出它们会让导入方以为
-    「这个串已经检查过了、文件也导出过了」，于是第一轮该导出的不导出；
-    而缓存目录在另一台机器上根本没有。所以只搬配置，导入后第一轮会正常导出一份。
-
-    配置那几项与配置文件里的形态**同一个来源**（``WatchTarget.to_dict``，v0.13.49
-    起统一写 ``hashes``），这里只多补一个 ``thread_id`` 方便人读写。
-    """
+    """只导出监控规则和串号，运行状态和本地路径留在原目录。"""
     record = target.to_dict()
     record["thread_id"] = target.thread_id
     return record
@@ -213,12 +207,9 @@ def export_targets(
     path: str | Path,
     *,
     stamp: float | None = None,
+    config_path: Path | None = None,
 ) -> Path:
-    """把监控列表写成 JSON 文件，返回真正写入的路径。
-
-    列表为空时也照写（一份空列表是合法的、能覆盖用），但这是界面该拦的事，
-    不在这里替用户做主。
-    """
+    """将监控列表写入 JSON 文件并返回路径。允许导出空列表。"""
     target_path = Path(path)
     payload = {
         "app": "xdao-export",
@@ -230,21 +221,24 @@ def export_targets(
         "targets": [_target_record(t) for t in targets],
     }
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        # 手写一点缩进，用户改起来才看得下去；ensure_ascii=False 让中文网址可读。
+        if config_path is not None and target_path.resolve() == config_path.resolve():
+            raise WatchListDestinationError("不能用监控列表覆盖当前配置文件，请另选保存位置。")
         text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        target_path.write_text(text, encoding="utf-8")
+        if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+            raise WatchListDestinationError(
+                f"监控列表超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB，无法重新导入。请减少条目后再导出。"
+            )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic_text(target_path, text, newline="\n")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise WatchListError("监控列表包含无法保存的内容，请检查条目。") from exc
     except OSError as exc:
-        raise WatchListError(f"写不进去：{exc}") from exc
+        raise WatchListError(f"无法写入监控列表：{exc}") from exc
     return target_path
 
 
 def read_targets(path: str | Path) -> list[WatchTarget]:
-    """读一份列表文件并逐条转成 :class:`WatchTarget`（跳过坏条目）。
-
-    文件本身的问题（不存在、太大、不是 JSON、不是这份工具的列表）抛
-    :class:`WatchListError`；单条的问题只记录在返回值的 ``skipped`` 里。
-    """
+    """返回文件中的有效条目。需要跳过原因时使用 import_targets。"""
     return _read_targets(path)[0]
 
 
@@ -253,32 +247,35 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
     try:
         if source.stat().st_size > MAX_FILE_BYTES:
             raise WatchListError(
-                f"文件太大了（超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB），"
-                "多半不是监控列表 —— 请确认选对了文件。"
+                f"监控列表文件太大了，请选择不超过 {MAX_FILE_BYTES // (1024 * 1024)} MiB 的文件。"
             )
         text = source.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise WatchListError(f"找不到这个文件：{source}") from exc
     except OSError as exc:
-        raise WatchListError(f"读不了这个文件：{exc}") from exc
+        raise WatchListError(f"无法读取监控列表：{exc}") from exc
     except UnicodeDecodeError as exc:
-        raise WatchListError("这个文件不是 UTF-8 文本，认不出里面的内容。") from exc
+        raise WatchListError("无法读取监控列表。请使用 UTF-8 编码保存文件。") from exc
 
     try:
         payload = json.loads(text)
+    except RecursionError as exc:
+        raise WatchListError("监控列表的 JSON 嵌套过深，请检查文件格式。") from exc
     except json.JSONDecodeError as exc:
-        raise WatchListError(f"这个文件不是有效的 JSON（第 {exc.lineno} 行）：{exc.msg}") from exc
+        raise WatchListError(f"监控列表不是有效的 JSON（第 {exc.lineno} 行）：{exc.msg}") from exc
+    except ValueError as exc:
+        raise WatchListError("监控列表中的整数超出位数限制，请检查串号和页数上限。") from exc
 
     if not isinstance(payload, dict):
-        raise WatchListError("这个文件的顶层应该是一个 JSON 对象，不是列表或其它东西。")
+        raise WatchListError("监控列表的顶层应该是一个 JSON 对象。")
     raw_targets = payload.get("targets")
     if not isinstance(raw_targets, list):
-        raise WatchListError("这个文件里没有 targets 这一段，不像是本工具导出的监控列表。")
+        raise WatchListError("监控列表中没有 targets 数组。")
     schema = payload.get("schema")
     if schema is not None and schema != SCHEMA_VERSION:
         raise WatchListError(
-            f"这份列表的格式版本是 {schema}，本版只认 {SCHEMA_VERSION}。"
-            "请用导出它的那个版本导入，或升级到更新的版本。"
+            f"监控列表的格式版本为 {schema}，当前仅支持版本 {SCHEMA_VERSION}。"
+            "请使用与该文件格式兼容的版本导入。"
         )
 
     good: list[WatchTarget] = []
@@ -294,37 +291,37 @@ def _read_targets(path: str | Path) -> tuple[list[WatchTarget], list[tuple[str, 
 
 
 def _describe_target_entry(entry: object) -> str:
-    """坏条目也要能指出来是哪一条，所以从原始记录里抠一个说法。"""
+    """从未通过校验的原始条目中提取网址或串号。"""
     if isinstance(entry, dict):
         for key in ("url_or_id", "thread_id"):
             value = _normalize_text(entry.get(key))
             if value:
                 return value
-    return "(认不出的一条)"
+    return "(无效条目)"
 
 
 def import_targets(
     existing: list[WatchTarget],
     path: str | Path,
 ) -> ImportResult:
-    """把文件里的监控条目并进 ``existing``（**合并**，不覆盖已有的）。
+    """按 target_key 与现有列表比对，返回合并结果，保持 existing 不变。
 
-    重复的判据是 :func:`~xdao.watcher.target_key` —— 同一个串按不同格式/范围
-    各监控一份是允许的，所以「去重」必须按监控键比，不能只看串号。
+    同一串可按不同的导出格式和筛选条件分别监控。
     """
     parsed, bad, total = _read_targets(path)
     result = ImportResult(total=total)
-    seen = {target_key(t) for t in existing}
+    existing_keys = {target_key(t) for t in existing}
+    seen_in_file: set[str] = set()
     for target in parsed:
         key = target_key(target)
-        if key in seen:
-            # 「已经有了」分两种：既有列表里的（和文件里这条完全一样）和文件内部重复的。
-            # 前者在「替换」时必须留下，所以单独记一份；这里不细分，replace 模式下
-            # 万一多留一条，也比把用户的列表清空强。
-            result.duplicates.append(target)
-            result.skipped.append(("这份列表里已经有了（同一个串、同样的设置）", _describe_target(target)))
+        if key in seen_in_file:
+            result.skipped.append(("文件中重复的监控规则", _describe_target(target)))
             continue
-        seen.add(key)
+        seen_in_file.add(key)
+        if key in existing_keys:
+            result.duplicates.append(target)
+            result.skipped.append((EXISTING_RULE, _describe_target(target)))
+            continue
         result.added.append(target)
     result.skipped.extend(bad)
     return result

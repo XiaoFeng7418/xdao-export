@@ -147,6 +147,25 @@ def test_bog_adapter_rejects_an_error_envelope() -> None:
     ("value", "site", "expected"),
     [
         ("12345678", "bog", ThreadRef("bog", 12345678)),
+        ("12", "auto", ThreadRef("xdao", 12)),
+        ("https://bog.ac/t/9/2", "auto", ThreadRef("bog", 9, 2)),
+        ("bog.ac/t/9/2", "auto", ThreadRef("bog", 9, 2)),
+        ("bog.ac/t/789", "xdao", None),
+        ("www.nmbxd1.com/m/t/7001?page=64", "auto", ThreadRef("xdao", 7001)),
+        ("nmbxd.com/t/7001.html", "auto", ThreadRef("xdao", 7001)),
+        ("other.example/t/789", "auto", None),
+        ("bog.ac.evil.example/t/789", "auto", None),
+        ("https:///other.example/t/789", "auto", None),
+        ("https://nmbxd.com/?next=/t/789", "auto", None),
+        ("123.5", "auto", None),
+        ("https://nmbxd.com/t/7001.5", "auto", None),
+        ("https://nmbxd.com/t/7001/²", "auto", None),
+        ("https://nmbxd.com/t/7001/2.5", "auto", None),
+        ("https://nmbxd.com/t/7001串", "auto", None),
+        ("/thread/7001", "auto", ThreadRef("xdao", 7001)),
+        ("7001串", "auto", ThreadRef("xdao", 7001)),
+        ("https://nmbxd.com/Forum/po/id/7001/page/4.html", "auto", ThreadRef("xdao", 7001)),
+        ("²", "auto", None),
         ("https://www.nmbxd1.com/t/12345678", "auto", ThreadRef("xdao", 12345678)),
         ("https://nmbxd.com/t/12345678", "auto", ThreadRef("xdao", 12345678)),
         ("https://bog.ac/t/12345678/0", "auto", None),
@@ -160,6 +179,21 @@ def test_bog_adapter_rejects_an_error_envelope() -> None:
 )
 def test_thread_input_keeps_the_site_and_rejects_invalid_targets(value, site, expected) -> None:
     assert resolve_thread_ref(value, site=site) == expected
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{}",
+        "https://bog.ac/t/{}",
+        "https://bog.ac/t/9/{}",
+        "https://nmbxd.com/t/{}",
+        "https://nmbxd.com/t/7001/{}",
+        "https://nmbxd.com/Forum/po/id/7001/page/{}.html",
+    ],
+)
+def test_resolve_thread_ref_rejects_oversized_numbers(template: str) -> None:
+    assert resolve_thread_ref(template.format("9" * 5000)) is None
 
 
 def _bog_page(reply_count: int = 21, *, images=None) -> dict:

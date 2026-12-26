@@ -34,9 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# 产品名、启动器名、包名与版本号读法的真源都在 xdao/appinfo.py —— 更新检查与升级器
-# 认的是同一张表，这里不再各拼一遍。脚本要能直接 `python tools/build_zip.py` 跑，
-# 所以先把仓库根挂进 sys.path 再 import（和 tools/repo_info.py 一个路子）。
+# 直接运行脚本时需要从仓库根目录导入 xdao.appinfo，复用更新程序的版本和命名规则。
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -50,8 +48,8 @@ from xdao.appinfo import (  # noqa: E402  （必须在上面那段 sys.path 之�
     read_version,
 )
 
-#: 打进包里的几个仓库文件（源文件 -> 包内文件名）。使用说明要给用户看，
-#: 两个 .ps1/.cmd 是「把抓取与导出的每一步写进日志」的诊断脚本，出问题时让用户跑它，
+#: 仓库文件与包内文件名的对应关系。
+#: 使用说明和记录抓取、导出过程的诊断脚本随包分发。
 #: LICENSE 是 MIT 协议全文 —— MIT 要求「版权声明与许可声明」随副本一起走，
 #: 所以它必须跟着 exe 一起发出去（使用说明里也点明了包内有这一份）。
 EXTRA_FILES: tuple[tuple[str, str], ...] = (
@@ -70,7 +68,7 @@ PRODUCT = PRODUCT_NAME
 
 
 def version_quad(version: str) -> tuple[int, int, int, int]:
-    """``"0.13.29"`` -> ``(0, 13, 29, 0)``（PE 的 FixedFileInfo 要四段）。"""
+    """将三段版本号补零为 PE FixedFileInfo 所需的四段整数。"""
     parts = version.split(".")
     if len(parts) != 3 or not all(part.isdigit() for part in parts):
         raise ValueError(f"版本号得是 x.y.z 三段数字，现在是 {version!r}")
@@ -111,12 +109,12 @@ def version_file_text(version: str, author: str = AUTHOR, product: str = PRODUCT
 
 
 def sidecar_text(digest: str, zip_name: str) -> str:
-    """`.sha256` 的内容：一行 ``<摘要>  <文件名>``（两个空格是这类工具的约定）。"""
+    """生成一行 .sha256 校验记录，摘要与文件名之间保留两个空格。"""
     return f"{digest}  {zip_name}\n"
 
 
 def sha256_file(path: Path) -> str:
-    """算文件摘要。分块读 —— 包有十几兆，别整份塞进内存。"""
+    """分块计算 SHA256 摘要，避免将整个压缩包读入内存。"""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -125,7 +123,7 @@ def sha256_file(path: Path) -> str:
 
 
 def has_bom(path: Path) -> bool:
-    """开头是否正好一个 UTF-8 BOM（多贴一个也是错的）。"""
+    """检查文件是否以单个 UTF-8 BOM 开头。"""
     data = path.read_bytes()
     return data[:3] == b"\xef\xbb\xbf" and data[3:6] != b"\xef\xbb\xbf"
 
@@ -234,11 +232,9 @@ def copy_third_party_licenses(stage: Path, environment: dict) -> list[str]:
 
 
 def zip_members(root: Path, stage: Path):
-    """``stage`` 下所有文件，配它在 zip 里的名字（相对 ``root``，用 ``/`` 分隔）。
+    """按包内路径排序，返回源文件及其相对于 root 的 POSIX 路径。
 
-    按**包内名字**排序，不按 Path 排 —— Windows 上 `Path` 的比较是大小写折叠过的，
-    中英文混排时顺序会很奇怪（2026-10-02：`xdao-export.exe` 排到了 `使用说明.txt` 前面）。
-    按名字排还有个好处：同一份源码两次打包的条目顺序一致，能直接对 diff。
+    Windows 的 Path 比较忽略大小写，使用包内路径字符串可保持不同平台的条目顺序一致。
     """
     entries = [
         (path, path.relative_to(root).as_posix())
@@ -250,7 +246,7 @@ def zip_members(root: Path, stage: Path):
 
 
 def check_docs(repo: Path, version: str) -> list[str]:
-    """打包前先把「文档跟上了没有」问一遍，返回问题清单（空就是没问题）。"""
+    """检查发布说明、使用说明和包版本号是否与目标版本一致，返回问题列表。"""
     problems: list[str] = []
     notes = repo / "docs" / "releases" / f"RELEASE_NOTES_v{version}.md"
     if not notes.exists():
@@ -271,11 +267,7 @@ def check_docs(repo: Path, version: str) -> list[str]:
 
 
 def pe_product_version(path: Path) -> str | None:
-    """读 Windows PE 版本资源里的 ``ProductVersion``；读不到返回 None。
-
-    A PyInstaller ``--windowed`` executable has no console in some CI environments.
-    The PE version resource provides a fallback when stdout is unavailable.
-    """
+    """读取 Windows PE 版本资源中的 ProductVersion，无法读取时返回 None。"""
     if os.name != "nt":  # pragma: no cover - 只在 Windows 上有意义
         return None
     try:
@@ -291,8 +283,8 @@ def pe_product_version(path: Path) -> str | None:
             return None
         value = ctypes.c_void_p()
         length = wintypes.UINT()
-        # Translation 里的每一项是「langid（小端 WORD）+ 代码页（小端 WORD）」，
-        # 例如 04 08 b0 04 表示 0x0804 / 0x04B0，块名要写成 080404B0。
+        # Translation 中的语言 ID 和代码页各占一个小端 WORD。
+        # 例如字节序列 04 08 B0 04 对应 StringFileInfo 块名 080404B0。
         chips = [(0x0804, 0x04B0)]
         if api.VerQueryValueW(
             buffer, "\\VarFileInfo\\Translation",
@@ -325,13 +317,8 @@ def pe_product_version(path: Path) -> str | None:
 def version_check(
     version: str, output: str, pe_version: str | None
 ) -> tuple[bool, str]:
-    """判断包里程序的版本号对不对，返回 ``(是否通过, 一行说明)``。
-
-    ``output`` 是 ``--version`` 抓到的输出，``pe_version`` 是 exe 里 PE 版本资源的
-    ``ProductVersion``（抓不到就是 None）。有些环境（CI 的 runner）抓不到
-    ``--windowed`` 程序的 stdout，那时只能按 PE 版本判。
-    """
-    # PE 的四段形式只允许额外的补零；任一来源明确报出别的版本都应失败。
+    """核对 --version 输出和 PE 版本资源，返回检查结果及说明。"""
+    # ProductVersion 可在三段版本号后补 .0，任一来源报告版本不符时检查失败。
     if pe_version and pe_version not in (version, f"{version}.0"):
         return False, f"应为 {version}，exe 的 ProductVersion 是 {pe_version}"
     if output.strip():
@@ -346,13 +333,8 @@ def version_check(
 def pyinstaller_command(
     python: str, version_file: Path, work: Path, out: Path, *, desktop: bool = False,
 ) -> list[str]:
-    """拼出这次打包要跑的 PyInstaller 命令行（纯函数，方便用例断言）。
-
-    ``--pdfdiag`` is imported lazily by ``main.py`` and is not detected by PyInstaller's
-    static analysis. Explicitly listing ``tools.pdf_diag`` includes it in the package.
-    """
-    # Opt in explicitly so a desktop dependency installed in the developer environment
-    # does not silently add the desktop host to the classic-only build.
+    """生成指定构建模式的 PyInstaller 命令行参数。"""
+    # 经典版显式排除 webview，避免构建环境中已安装的桌面依赖被一并打包。
     ui = ["--exclude-module", "webview"]
     if desktop:
         ui = ["--add-data", f"{ROOT / 'xdao' / 'web'}:xdao/web", "--hidden-import", "webview.platforms.edgechromium"]
@@ -360,10 +342,10 @@ def pyinstaller_command(
         python, "-m", "PyInstaller",
         "--onedir", "--windowed", "--clean", "--noconfirm",
         "--version-file", str(version_file),
-        # 延迟导入的排障模块：不点名就不会被打进包
+        # main.py 在使用 --pdfdiag 时才导入此模块，需显式加入构建。
         "--hidden-import", "tools.pdf_diag",
         *ui,
-        # spec 与中间产物都放到临时目录：仓库里的 *.spec 是历史文件，别让这次打包改到它
+        # 在临时目录生成 spec 和中间文件，避免覆盖仓库中的 spec。
         "--specpath", str(work),
         "--workpath", str(work / "build"),
         "--distpath", str(out),
@@ -375,7 +357,7 @@ def pyinstaller_command(
 def build_pyinstaller(
     repo: Path, python: str, version_file: Path, work: Path, out: Path, *, desktop: bool = False,
 ) -> Path:
-    """跑 PyInstaller，返回它产出的程序目录（`<out>/xdao-export`）。"""
+    """运行 PyInstaller 并返回生成的程序目录。"""
     command = pyinstaller_command(python, version_file, work, out, desktop=desktop)
     done = subprocess.run(
         command, cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace"
@@ -403,11 +385,9 @@ def verify_desktop_files(internal: Path) -> None:
 
 
 def publish_release(root: Path, zip_path: Path, sidecar: Path, release_dir: Path) -> list[Path]:
-    """把这次的三件套再摆一份到 ``release_dir``：解开的版本目录 + zip + `.sha256`。
+    """将版本目录、压缩包和校验文件复制到 release_dir，返回实际复制的目标路径。
 
-    `root` 是这次解开的目录（`xdao-export-v<版本>`，里面一层 `…-win64`），
-    `zip_path` / `sidecar` 是打包目录里那两份文件。同名旧目录先删掉再摆，免得新旧
-    文件混在一起；返回真正摆过去的那几样（`release_dir` 就是打包目录时返回空）。
+    先删除同名目标目录，避免保留旧文件。源目录与目标目录相同时跳过复制并返回空列表。
     """
     release_dir = Path(release_dir).resolve()
     placed: list[Path] = []
@@ -528,8 +508,7 @@ def main(argv: list[str] | None = None) -> int:
 
         exe = stage / LAUNCHER_NAME
         if os.name == "nt":
-            # --version 必须报出这次的版本号：打错了版本（比如忘了改 xdao/__init__.py）
-            # 以前只是把它打印出来，谁也没看；现在它直接判失败。
+            # 检查打包后的程序能否启动并报告预期版本。
             done = subprocess.run(
                 [str(exe), "--version"], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
@@ -540,8 +519,7 @@ def main(argv: list[str] | None = None) -> int:
             if done.returncode != 0:
                 print("  × 包里的程序起不来（--version 退出码不是 0）", flush=True)
                 return 1
-            # 抓不到 stdout 时（--windowed 的程序在 CI 上没有控制台）用 PE 版本
-            # 资源兜底：ProductVersion 同样是 exe 里真实带着的版本号。
+            # --windowed 程序在 CI 中可能没有控制台，此时改用 PE 的 ProductVersion。
             ok, note = version_check(version, text, pe_product_version(exe))
             if ok:
                 if note:

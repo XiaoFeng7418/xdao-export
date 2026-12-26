@@ -1,21 +1,4 @@
-"""``xdao.pdf_opts`` 的用例：纸张 / 方向 / 边距 / 缩放 / 页码范围。
-
-全是纯函数，不碰浏览器也不碰界面，所以在任何平台的 CI 上都能跑。契约里有几条
-特别容易在后续改动中回归，这里都单独钉住了：
-
-* 非法值**静默回落**（配置脏了不该让导出挂掉），只有 CLI 入口
-  :func:`require_valid_pdf_options` 才抛 :class:`PdfOptionsError`；
-* 自定义毫米数优先于预设名，否则「自定义 10mm」会被当成「跟随网页样式」丢掉；
-* 横向只互换宽高，不发 ``orientation`` 之类的 CDP 参数；
-* ``preferCSSPageSize`` **只在纸张走默认时**出现，而且它只管纸张：显式纸张 + 这个键会让
-  浏览器改用页面 ``@page size``，用户选的纸张白选（运行环境实测还会时对时错）；反过来纸张走
-  默认却不带它，页面里写的 A4 不被采纳、产物退成 Letter（612×792pt，实测）。
-  边距与这个键可以并存 —— 运行环境实测四边 ``margin*`` 照样生效。
-* 全默认时不发 ``paperWidth``/``paperHeight``，但要发 ``preferCSSPageSize: True``。
-
-契约里的尺寸与默认值在本文件里另抄一份（``CONTRACT_*``）：实现被改动时这里必须
-同时改，改动才会浮出来。
-"""
+"""验证 PDF 配置的默认值、严格输入校验及浏览器打印参数。"""
 
 from __future__ import annotations
 
@@ -53,7 +36,7 @@ from xdao.pdf_opts import (
     require_valid_pdf_options,
 )
 
-# 契约里写死的纸张尺寸（英寸）。
+# 独立列出期望尺寸，防止测试与实现共用错误的换算值。纸张用英寸，边距用毫米。
 CONTRACT_PAPER_SIZES = {
     "a4": (8.27, 11.69),
     "a3": (11.69, 16.54),
@@ -63,10 +46,11 @@ CONTRACT_PAPER_SIZES = {
 }
 CONTRACT_MARGIN_MM = {"none": 0.0, "narrow": 10.0, "normal": 18.0, "wide": 25.0}
 
-# CDP ``Page.printToPDF`` 允许出现的键：多一个都算接线错误。
+# 导出器使用的 Page.printToPDF 参数。
 CDP_KEYS = {
     "paperWidth",
     "paperHeight",
+    "landscape",
     "marginTop",
     "marginBottom",
     "marginLeft",
@@ -77,9 +61,10 @@ CDP_KEYS = {
     "pageRanges",
 }
 
-# 常见组合（含全默认），用来扫 to_cdp_params() 的键集合与取值类型。
 CDP_COMBOS = [
     PdfOptions(),
+    PdfOptions(orientation="landscape"),
+    PdfOptions(background=False),
     PdfOptions(paper="a3", orientation="landscape"),
     PdfOptions(paper="letter", margin="none"),
     PdfOptions(margin="narrow", scale=0.5),
@@ -92,7 +77,7 @@ CDP_COMBOS = [
 
 
 class FakeSettings:
-    """``AppSettings`` 替身：只有传进来的字段（用来验证缺字段时的容错）。"""
+    """只包含指定字段，模拟缺少部分 PDF 选项的旧配置。"""
 
     def __init__(self, **fields):
         for name, value in fields.items():
@@ -100,20 +85,17 @@ class FakeSettings:
 
 
 class BrokenSettings:
-    """读任何字段都抛异常的替身：``from_settings`` 也不许把它抛出来。"""
+    """模拟配置属性读取失败。"""
 
     def __getattr__(self, name):
         raise RuntimeError(f"读不到配置字段 {name}")
-
-
-# ---------------- 常量契约 ----------------
 
 
 @pytest.mark.parametrize("paper", sorted(CONTRACT_PAPER_SIZES))
 def test_paper_sizes_match_contract(paper):
     assert PAPER_SIZES[paper] == CONTRACT_PAPER_SIZES[paper]
     width, height = PAPER_SIZES[paper]
-    assert 0 < width < height  # 竖版：宽 < 高，横向靠互换
+    assert 0 < width < height  # 纸张尺寸按纵向存储，横向打印时交换宽高。
 
 
 def test_paper_sizes_hold_exactly_the_five_papers():
@@ -152,7 +134,6 @@ def test_page_ranges_regex_is_the_contract_pattern():
 
 @pytest.mark.parametrize("text", ["1", "2-5", "2-5,8", "1-3,5,7-9", "0"])
 def test_page_ranges_regex_accepts_numeric_forms(text):
-    # 正则只负责「长得像」；页码从 1 开始这类语义由 normalize_page_ranges 把关。
     assert PAGE_RANGES_RE.match(text)
 
 
@@ -162,7 +143,7 @@ def test_page_ranges_regex_rejects_other_forms(text):
 
 
 def test_page_ranges_regex_only_checks_the_shape_not_the_semantics():
-    # "5-2" 和 "0" 都「长得像」页码范围：正则放行，倒序与 0 起点由 normalize 层拒掉。
+    # 正则只检查格式，normalize_page_ranges 负责排除倒序区间和第 0 页。
     assert PAGE_RANGES_RE.match("5-2")
     assert normalize_page_ranges("5-2") == ""
     assert PAGE_RANGES_RE.match("0")
@@ -174,8 +155,7 @@ def test_module_is_pure_stdlib_without_gui_imports():
         name for name, value in vars(pdf_opts).items() if isinstance(value, types.ModuleType)
     }
     assert imported == {"math", "re"}
-    # 直接扫源码的 import 语句：不用 import dataclasses 也能拿到 dataclass，
-    # 所以「模块对象」列表不完整，但「根模块名」列表必须钉死。
+    # from ... import ... 可能只引入名称，需检查语法树才能覆盖这类依赖。
     roots = set()
     for node in ast.walk(ast.parse(inspect.getsource(pdf_opts))):
         if isinstance(node, ast.Import):
@@ -188,9 +168,6 @@ def test_module_is_pure_stdlib_without_gui_imports():
 
 def test_pdf_options_error_is_a_plain_exception():
     assert issubclass(PdfOptionsError, Exception)
-
-
-# ---------------- normalize_*：合法值 ----------------
 
 
 @pytest.mark.parametrize(
@@ -233,9 +210,6 @@ def test_normalize_page_ranges_keeps_valid_forms(raw, expected):
     assert normalize_page_ranges(raw) == expected
 
 
-# ---------------- normalize_*：非法值静默回落 ----------------
-
-
 @pytest.mark.parametrize(
     "raw", ["a2", "a0", "b5", "", "   ", "tabloid", None, 4, 4.0, True, ["a4"], {"paper": "a4"}],
 )
@@ -250,7 +224,7 @@ def test_normalize_orientation_falls_back_to_portrait(raw):
 
 @pytest.mark.parametrize("raw", ["thin", "18", "18mm", "", None, 18, 0.0, ["wide"]])
 def test_normalize_margin_falls_back_to_default(raw):
-    # 数字串不算预设名：那是 margin_mm 槽位的事（见 from_values 的用例）。
+    # 数值边距由 from_values 另行解析。
     assert normalize_margin(raw) == "default"
 
 
@@ -277,7 +251,7 @@ def test_normalize_scale_clamps_infinities(raw, expected):
      "1-3;5", "1.5", "1e3", None, 3, ["1"], {"pages": "1"}],
 )
 def test_normalize_page_ranges_falls_back_to_empty(raw):
-    # 空串＝整篇；倒序（5-2/3-1）与「0 页」都当非法，免得 CDP 拿到无效 pageRanges。
+    # 空字符串表示导出全文。
     assert normalize_page_ranges(raw) == ""
 
 
@@ -293,9 +267,6 @@ def test_clamp_margin_mm_keeps_and_clamps_numbers(raw, expected):
 @pytest.mark.parametrize("raw", [None, "", "   ", "abc", "18mm", [], {}, float("nan"), "nan"])
 def test_clamp_margin_mm_returns_none_for_non_numbers(raw):
     assert clamp_margin_mm(raw) is None
-
-
-# ---------------- margin_inches ----------------
 
 
 def test_margin_inches_default_means_follow_the_page():
@@ -329,9 +300,6 @@ def test_margin_inches_invalid_custom_mm_falls_back_to_preset():
     assert margin_inches("narrow", None) == pytest.approx(10 / MM_PER_INCH)
 
 
-# ---------------- apply_page_ranges ----------------
-
-
 def test_apply_page_ranges_expands_ranges_and_single_pages():
     assert apply_page_ranges("1-3,5", 10) == {1, 2, 3, 5}
     assert apply_page_ranges("2-5,8", 10) == {2, 3, 4, 5, 8}
@@ -341,7 +309,7 @@ def test_apply_page_ranges_expands_ranges_and_single_pages():
 
 def test_apply_page_ranges_drops_pages_beyond_total():
     assert apply_page_ranges("1-3,9", 3) == {1, 2, 3}
-    assert apply_page_ranges("9-12", 5) == set()  # 用户要的页整段都不存在
+    assert apply_page_ranges("9-12", 5) == set()  # 页码有效，但均超出文档。
 
 
 def test_apply_page_ranges_accepts_a_total_given_as_text():
@@ -350,7 +318,7 @@ def test_apply_page_ranges_accepts_a_total_given_as_text():
 
 @pytest.mark.parametrize("pages", ["", "   ", "abc", "5-2", "0", "1-", None, 3, "1;2", "1.5"])
 def test_apply_page_ranges_illegal_forms_mean_no_limit(pages):
-    # None ＝「不限制」，不要拿空集合去当「用户一页都不要」。
+    # None 表示不限制页码，空集合表示没有匹配的页面。
     assert apply_page_ranges(pages, 10) is None
 
 
@@ -363,9 +331,6 @@ def test_apply_page_ranges_returns_independent_sets():
     first = apply_page_ranges("1-2", 5)
     first.add(99)
     assert apply_page_ranges("1-2", 5) == {1, 2}
-
-
-# ---------------- PdfOptions：默认值与不可变性 ----------------
 
 
 def test_defaults_are_all_follow_the_page():
@@ -409,8 +374,15 @@ def test_is_default_false_when_layout_changes(field, value):
 
 def test_is_default_ignores_background_and_page_ranges():
     opts = PdfOptions(background=False, page_ranges="1-3")
-    assert opts.is_default is True  # 契约：is_default 只看纸张/方向/边距/缩放
-    assert opts.needs_cdp is True  # 但这两项旧命令行路径表达不了，接线得走 CDP
+    assert opts.is_default is True
+    assert opts.needs_cdp is True
+
+
+def test_disabling_background_alone_requires_cdp():
+    opts = PdfOptions(background=False)
+    assert opts.is_default is True
+    assert opts.needs_cdp is True
+    assert opts.to_cdp_params() == {"preferCSSPageSize": True, "printBackground": False}
 
 
 def test_needs_cdp_follows_page_ranges():
@@ -452,9 +424,6 @@ def test_constructor_normalizes_each_field(field, value, expected):
     assert getattr(PdfOptions(**{field: value}), field) == expected
 
 
-# ---------------- to_cdp_params ----------------
-
-
 def test_all_default_params_prefer_the_page_css():
     params = PdfOptions().to_cdp_params()
     assert params == {"preferCSSPageSize": True, "printBackground": True}
@@ -472,36 +441,40 @@ def test_portrait_paper_uses_contract_size(paper):
     assert "preferCSSPageSize" not in params
 
 
-def test_a3_landscape_swaps_width_and_height():
-    params = PdfOptions(paper="a3", orientation="landscape").to_cdp_params()
-    assert params["paperWidth"] == pytest.approx(16.54)
-    assert params["paperHeight"] == pytest.approx(11.69)
+def test_landscape_without_explicit_paper_preserves_page_size():
+    opts = PdfOptions(orientation="landscape")
+    assert opts.needs_cdp is True
+    assert opts.to_cdp_params() == {"preferCSSPageSize": True, "landscape": True, "printBackground": True}
+
+
+@pytest.mark.parametrize("paper", sorted(CONTRACT_PAPER_SIZES))
+def test_explicit_landscape_paper_swaps_width_and_height_only_once(paper):
+    params = PdfOptions(paper=paper, orientation="landscape").to_cdp_params()
+    width, height = CONTRACT_PAPER_SIZES[paper]
+    assert params["paperWidth"] == pytest.approx(height)
+    assert params["paperHeight"] == pytest.approx(width)
+    assert "landscape" not in params
     assert "preferCSSPageSize" not in params
 
 
 def test_explicit_paper_never_asks_for_the_page_css_size():
-    # 契约守卫（实际运行环境中复现的 bug）：带 preferCSSPageSize 时浏览器改以页面 @page size 为准，
-    # 用户选的 A3 会被静默出成 A4，而且时对时错。显式纸张必须只靠 paperWidth/paperHeight。
+    # 启用 preferCSSPageSize 会让网页中的 A4 规则覆盖用户选择的 A3。
     assert "preferCSSPageSize" not in PdfOptions(paper="a3").to_cdp_params()
     assert "preferCSSPageSize" not in PdfOptions(paper="a4", margin="normal").to_cdp_params()
     assert "preferCSSPageSize" not in PdfOptions(paper="letter", margin="none").to_cdp_params()
     assert "preferCSSPageSize" not in PdfOptions(paper="a5", scale=1.5).to_cdp_params()
-    # 反过来：纸张走默认时它必须在（这是「沿用网页打印样式」的等价开关）。
     assert PdfOptions().to_cdp_params()["preferCSSPageSize"] is True
 
 
 def test_margins_keep_the_page_css_flag_because_it_only_governs_paper():
-    # 实际运行环境实测（无 @page margin 的页面，正文块 275mm > 18mm 边距容量 261mm）：只在纸张
-    # 显式时才需要撤掉这个键；边距与它并存时四边 margin* 照样生效、照样翻页，页面
-    # 自己的 @page size 也还认。撤掉它反而会让「跟随网页样式」的纸张退成 Letter
-    # （612×792pt，实测），所以边距显式时**不要**动这个键。
+    # 只改边距时仍需沿用网页纸张，否则浏览器可能改用 Letter。
     for opts in (PdfOptions(margin="normal"), PdfOptions(margin="none"), PdfOptions(margin_mm=10)):
         params = opts.to_cdp_params()
         assert params["preferCSSPageSize"] is True
         assert "marginTop" in params
 
 
-def test_landscape_never_sends_an_orientation_key():
+def test_explicit_paper_never_sends_an_orientation_key():
     for orientation in ("portrait", "landscape"):
         params = PdfOptions(
             paper="a4", orientation=orientation, margin="normal", scale=1.3
@@ -513,7 +486,6 @@ def test_landscape_never_sends_an_orientation_key():
 @pytest.mark.parametrize("preset", sorted(CONTRACT_MARGIN_MM))
 def test_preset_margins_go_to_all_four_sides(preset):
     params = PdfOptions(margin=preset).to_cdp_params()
-    # 只改边距时纸张仍跟随网页样式，所以 preferCSSPageSize 还要在（它只管纸张规格）。
     assert params["preferCSSPageSize"] is True
     for key in ("marginTop", "marginBottom", "marginLeft", "marginRight"):
         assert params[key] == pytest.approx(CONTRACT_MARGIN_MM[preset] / MM_PER_INCH)
@@ -536,8 +508,7 @@ def test_zero_margin_is_an_explicit_margin():
     params = PdfOptions(margin="none").to_cdp_params()
     assert params["marginTop"] == 0.0
     assert params["marginBottom"] == 0.0
-    # 「无边距」是明确要求，不能被算成「跟随网页样式」而丢掉；
-    # 同时纸张仍跟随网页样式，所以 preferCSSPageSize 也还在。
+    # 无边距需要显式传入 0，省略边距会沿用网页样式。
     assert params["marginTop"] == 0.0 and params["preferCSSPageSize"] is True
 
 
@@ -575,9 +546,6 @@ def test_params_only_contain_known_keys_with_json_safe_values(opts):
 
 
 def test_prefer_css_page_size_appears_exactly_for_the_default_paper():
-    # 一条规则扫全部组合：preferCSSPageSize ⟺ 纸张走 default。两者同时出现的写法
-    # （显式纸张 + 这个键）正是实际运行中「选了 A3 出 A4」的根因，必须堵死；反过来纸张走
-    # 默认时不带它，页面里的 @page size 就不被采纳，产物退成 Letter（实测 612×792pt）。
     for opts in CDP_COMBOS:
         params = opts.to_cdp_params()
         assert ("preferCSSPageSize" in params) is (opts.paper == "default"), opts.describe()
@@ -585,9 +553,6 @@ def test_prefer_css_page_size_appears_exactly_for_the_default_paper():
             assert "paperWidth" in params and "paperHeight" in params
         else:
             assert "paperWidth" not in params and "paperHeight" not in params
-
-
-# ---------------- describe ----------------
 
 
 def test_describe_all_default_is_follow_the_page():
@@ -638,7 +603,7 @@ def test_describe_joins_parts_with_a_separator():
 def test_describe_uses_labels_instead_of_raw_keys(paper, margin):
     text = PdfOptions(paper=paper, orientation="landscape", margin=margin).describe()
     assert text != "跟随网页样式"
-    assert paper not in text  # 显示的是 A4 而不是 a4
+    assert paper not in text
     assert margin not in text
     assert "None" not in text and "{}" not in text
 
@@ -654,9 +619,6 @@ def test_describe_and_params_tell_the_same_story(opts):
         assert opts.page_ranges in text
     if opts.background is False:
         assert "不打印背景" in text
-
-
-# ---------------- from_values：配置/界面路径，非法值静默回落 ----------------
 
 
 def test_from_values_full_combination():
@@ -682,7 +644,7 @@ def test_from_values_full_combination():
      {"paper": "", "margin": "", "page_ranges": "", "scale": None, "margin_mm": ""}],
 )
 def test_from_values_falls_back_silently(kwargs):
-    assert from_values(**kwargs) == PdfOptions()  # 非法值等于没填，绝不抛异常
+    assert from_values(**kwargs) == PdfOptions()
 
 
 def test_from_values_accepts_mm_shorthand_in_the_margin_slot():
@@ -714,9 +676,6 @@ def test_from_values_signature_matches_contract():
     assert list(inspect.signature(from_values).parameters) == [
         "paper", "orientation", "margin", "margin_mm", "scale", "background", "page_ranges",
     ]
-
-
-# ---------------- from_settings ----------------
 
 
 def test_from_settings_reads_all_pdf_fields():
@@ -774,9 +733,6 @@ def test_from_settings_module_alias_and_classmethod_are_the_same():
     assert from_settings(settings) == PdfOptions.from_settings(settings)
 
 
-# ---------------- require_valid_pdf_options：CLI 路径，非法值报错 ----------------
-
-
 def test_require_valid_accepts_all_defaults():
     opts = require_valid_pdf_options()
     assert opts == PdfOptions()
@@ -784,7 +740,6 @@ def test_require_valid_accepts_all_defaults():
 
 
 def test_require_valid_accepts_the_default_sentinel_values():
-    # 老配置/命令行里「不设置」的表现形式就是 default/空串，这条主流路径不能炸。
     for value in ("default", "DEFAULT", " default ", "", None):
         opts = require_valid_pdf_options(margin=value)
         assert opts.margin == "default" and opts.margin_mm is None
@@ -796,9 +751,7 @@ def test_require_valid_accepts_the_default_sentinel_values():
 
 
 def test_require_valid_treats_default_as_unset_for_every_listy_field():
-    # 纸张与边距的取值里本来就有 "default"；方向没有这个取值，但同样按「没要求」处理，
-    # 免得三个参数里唯独方向多一条报错规则。页码不是这类字段：它的「没设置」就是空串，
-    # 写 "default" 属于填错，必须报错而不是悄悄导出全书。
+    # 方向兼容旧配置的 default，页码仅接受空值表示未限定范围。
     assert require_valid_pdf_options(orientation="default").orientation == "portrait"
     with pytest.raises(PdfOptionsError) as err:
         require_valid_pdf_options(page_ranges="default")
@@ -853,7 +806,7 @@ def test_require_valid_rejects_with_an_actionable_message(kwargs, message_part):
         require_valid_pdf_options(**kwargs)
     message = str(info.value)
     assert message_part in message
-    assert "收到" in message  # 说清「收到什么」，用户照着改
+    assert "收到" in message
 
 
 def test_require_valid_quotes_the_offending_value():
@@ -868,7 +821,7 @@ def test_require_valid_quotes_the_offending_value():
      {"scale": []}, {"scale": 0.1}, {"page_ranges": "1;"}, {"page_ranges": "5-2"}],
 )
 def test_require_valid_raises_only_pdf_options_error(kwargs):
-    # 不能漏出 ValueError/TypeError 这类底层异常：CLI 只捕获 PdfOptionsError。
+    # 调用方统一处理 PdfOptionsError。
     with pytest.raises(PdfOptionsError):
         require_valid_pdf_options(**kwargs)
 

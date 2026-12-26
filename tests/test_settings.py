@@ -1,29 +1,20 @@
-"""配置读写的测试：重点是 PDF 纸张 / 边距这 7 个新键。
+"""配置迁移、默认值和读写保护。
 
-用户给这条功能的硬要求是「老配置文件必须与 v0.7.0 行为完全一致」，所以这里
-的断言分三层：
-1. 没有这些键的老配置读进来，得到的值**等于**内置默认值（不是"看起来差不多"）；
-2. 由它算出来的 :class:`~xdao.pdf_opts.PdfOptions` 落在「跟随网页样式」那条路上
-   （``is_default`` 且 ``needs_cdp`` 为假），也就是 PDF 渲染不套任何纸张参数；
-3. 存回去时只是多出这 7 个键，别的键一个字都不许动。
-
-坏值一律回落默认；配置文件整体损坏也不能让程序起不来。
-
-**这一条最要紧**：所有读写都必须落在临时目录。``AppSettings._path`` 的
-default_factory 在类创建时就绑进了 ``__init__``，monkeypatch 模块里的
-``_default_config_path`` 不起作用 —— 写这份测试时正是踩了这个坑，把用户真实的
-``%APPDATA%\\xdao-export\\config.json`` 读写了一遍。现在统一用
-:func:`settings_type` 造一个把 ``_path`` 指向临时文件的子类，而
-:func:`load_config` / :func:`fresh_config` 里都带一句「路径必须是临时目录」的断言。
+dataclass 会在类定义时绑定路径工厂。测试通过子类指定临时配置文件，
+避免读写用户目录。
 """
 
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -342,13 +333,92 @@ def test_broken_config_file_falls_back_to_defaults(config_path: Path, broken: st
     assert {name: getattr(loaded, name) for name in RANGE_FIELDS} == RANGE_DEFAULTS
 
 
-# ---------------------------------------------------------------- 导出范围
-# 页数上限与串号截止：0 / 空串都是**合法值**（分别表示"不限"与"不截止"），
-# 所以坏值的判据与 PDF 那几项不同 —— 这里专门钉住这条边界。
+# 配置读取失败与监控设置
 
+
+@pytest.mark.parametrize("content", [b"{", b"[]", b"null", b"\xff", b'{"watch_targets": {}}', b'{"watch_targets": null}'])
+def test_unreadable_settings_do_not_replace_the_original(config_path: Path, content: bytes) -> None:
+    config_path.write_bytes(content)
+    settings = load_config(config_path)
+    assert not settings.save()
+    assert settings.load_failed
+    assert not replace(settings, scope="po").save()
+    assert config_path.read_bytes() == content
+
+
+def test_read_error_is_distinct_from_first_run(config_path: Path, monkeypatch) -> None:
+    new = load_config(config_path)
+    assert not new.load_failed and new.save()
+    original = config_path.read_bytes()
+    with monkeypatch.context() as patch:
+        def denied(*args, **kwargs):
+            raise PermissionError
+        patch.setattr(Path, "read_text", denied)
+        settings = load_config(config_path)
+    assert settings.load_failed and not settings.save()
+    assert config_path.read_bytes() == original
+    assert load_config(config_path).save()
+
+
+def test_apply_error_discards_partial_values(config_path: Path, monkeypatch) -> None:
+    write_config(config_path, {"scope": "po"})
+    def broken(settings, data):
+        settings.scope = "po"
+        raise ValueError
+    monkeypatch.setattr(AppSettings, "_apply", broken)
+    settings = load_config(config_path)
+    assert settings.load_failed and settings.scope == "all" and not settings.save()
+
+
+@pytest.mark.parametrize("key", ["userhash", "output_dir"])
+@pytest.mark.parametrize("value", [True, False, 0, 42, [1], {"id": 2}, "invalid\x00value"])
+def test_invalid_login_or_path_keeps_the_original_configuration(config_path: Path, key, value) -> None:
+    write_config(config_path, {key: value, "theme": "dark"})
+    original = config_path.read_bytes()
+    settings = load_config(config_path)
+    assert getattr(settings, key) is None
+    assert settings.theme_name == "dark"
+    assert settings.load_failed and not settings.save()
+    assert config_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("blank", [None, "", " \t"])
+def test_unset_login_and_output_directory_are_valid(config_path: Path, blank) -> None:
+    write_config(config_path, {"userhash": blank, "output_dir": blank})
+    settings = load_config(config_path)
+    assert settings.userhash is None and settings.output_dir is None
+    assert settings.save()
+
+
+def test_mixed_watch_records_survive_other_preference_changes(config_path: Path) -> None:
+    items = [None, {"thread_id": "12", "site": "bog"}, 7, "unknown", [3], {"x": True}]
+    write_config(config_path, {"watch_targets": items})
+    settings = load_config(config_path)
+    assert settings.watch_targets == items
+    assert replace(settings, scope="po").save()
+    assert load_config(config_path).watch_targets == items
+    assert "load_failed" not in json.loads(config_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("1e999", 300), ("nan", 300), (float("inf"), 300), (10**500, 300),
+    (12, 15), ("15.5", 15.5), (1e300, 31_536_000), (True, 300), (None, 300),
+])
+def test_watch_interval_is_safe_for_timer(config_path: Path, value, expected) -> None:
+    write_config(config_path, {"watch_interval": value})
+    assert load_config(config_path).watch_interval == expected
+
+
+@pytest.mark.parametrize("key", ["timeout", "throttle", "notify_interval"])
+def test_invalid_infinite_durations_revert_to_default(config_path: Path, key: str) -> None:
+    write_config(config_path, {key: "1e999"})
+    assert getattr(load_config(config_path), key) == getattr(fresh_config(config_path), key)
+
+
+# 导出范围
 
 def test_export_range_defaults_are_unlimited(config_path: Path) -> None:
-    """全新配置：页数不限（0）、串号不截止（空串）。"""
+    """默认使用安全页数上限，不限制串号。"""
     settings = fresh_config(config_path)
     assert {name: getattr(settings, name) for name in RANGE_FIELDS} == RANGE_DEFAULTS
     assert settings.max_pages == 0
@@ -356,10 +426,9 @@ def test_export_range_defaults_are_unlimited(config_path: Path) -> None:
 
 
 def test_export_range_round_trip(config_path: Path) -> None:
-    """两个新字段要能原样存下来、再读回来。"""
+    """保存后重新加载，保留页数上限和界面回显的串网址。"""
     settings = fresh_config(config_path)
     settings.max_pages = 12
-    # 网址原样存（界面上回显的是用户写的那一串），解析另有 parse_thread_id 一套。
     settings.until_thread_id = "https://www.nmbxd1.com/t/50000001"
     settings.save()
 
@@ -369,7 +438,7 @@ def test_export_range_round_trip(config_path: Path) -> None:
 
 
 def test_export_range_zero_and_empty_survive_a_round_trip(config_path: Path) -> None:
-    """0 与空串是"不限/不截止"的正规写法，不能被偷偷换成别的值。"""
+    """保存后重新加载，保留表示默认范围的零和空串。"""
     settings = fresh_config(config_path)
     settings.max_pages = 0
     settings.until_thread_id = ""
@@ -382,30 +451,47 @@ def test_export_range_zero_and_empty_survive_a_round_trip(config_path: Path) -> 
 
 @pytest.mark.parametrize(
     "bad",
-    (None, "", "abc", -1, "3.5", [], {}),
+    (None, "", "abc", -1, True, False, 3.5, 3.0, "3.5", "1_0", "+3", "²", [], {}),
 )
 def test_bad_max_pages_falls_back_to_unlimited(config_path: Path, bad: object) -> None:
-    """坏值只影响页数上限这一项，且回落到"不限"（0）；读配置绝不抛异常。"""
+    """无效的页数上限回退至默认值，保留截止串号。"""
     write_config(config_path, {"max_pages": bad, "until_thread_id": "50000001"})
 
     loaded = load_config(config_path)
 
     assert loaded.max_pages == DEFAULT_MAX_PAGES
-    assert loaded.until_thread_id == "50000001"  # 另一项不受牵连
+    assert loaded.until_thread_id == "50000001"
+
+
+@pytest.mark.parametrize("value", (12, "12", " 0012 ", "１２"))
+def test_max_pages_accepts_integers_and_decimal_text(config_path: Path, value: object) -> None:
+    write_config(config_path, {"max_pages": value})
+
+    assert load_config(config_path).max_pages == 12
+
+
+def test_oversized_max_pages_are_rejected():
+    from xdao.settings import parse_max_pages
+
+    assert parse_max_pages("9" * 5000) is None
+    assert parse_max_pages(10**5000) is None
 
 
 @pytest.mark.parametrize(
     "bad",
-    (None, "", "不是网址", "abc123xyz", 0, [], {}),
+    (
+        None, "", "不是网址", "abc123xyz", 0, [], {}, 7001.5, "7001串", "https://example.com/t/7001",
+        "https://www.nmbxd1.com/t/7001.5", "https://bog.ac/t/7001/0",
+    ),
 )
 def test_bad_until_thread_id_falls_back_to_no_cutoff(config_path: Path, bad: object) -> None:
-    """解析不出串号的截止值一律当"没填"；不影响页数上限。"""
+    """无效的截止串号回退至默认值，保留页数上限。"""
     write_config(config_path, {"max_pages": 7, "until_thread_id": bad})
 
     loaded = load_config(config_path)
 
     assert loaded.until_thread_id == DEFAULT_UNTIL_THREAD_ID
-    assert loaded.max_pages == 7  # 另一项不受牵连
+    assert loaded.max_pages == 7
 
 
 @pytest.mark.parametrize(
@@ -414,12 +500,15 @@ def test_bad_until_thread_id_falls_back_to_no_cutoff(config_path: Path, bad: obj
         (50000001, "50000001"),  # 纯数字（JSON 里也可能写成数字）
         (" 50000001 ", "50000001"),  # 手改配置时带空白
         ("https://www.nmbxd1.com/t/50000001", "https://www.nmbxd1.com/t/50000001"),
+        ("https://bog.ac/t/7001/3", "https://bog.ac/t/7001/3"),
+        ("https://bog.ac/t/9", "9"),
+        ("https://bog.ac/t/12/3", "12"),
     ),
 )
 def test_until_thread_id_keeps_anything_parseable(
     config_path: Path, good: object, expected: str
 ) -> None:
-    """能解析出串号就原样保留原文（数字写进来则存成字符串）。"""
+    """保留可回显的网址，B 岛短串链接转换成串号文本。"""
     write_config(config_path, {"until_thread_id": good})
 
     assert load_config(config_path).until_thread_id == expected
@@ -520,6 +609,7 @@ def test_tests_never_touch_the_real_config(config_path: Path) -> None:
     assert real_dir not in load_config(config_path).config_path.parents
     assert real_dir not in fresh_config(config_path).config_path.parents
 
+
 def test_save_reports_whether_the_file_could_be_written(tmp_path: Path) -> None:
     """``save()`` 要把「写没写成」交出去（v0.13.53）。
 
@@ -536,6 +626,171 @@ def test_save_reports_whether_the_file_could_be_written(tmp_path: Path) -> None:
     blocker = tmp_path / "blocker"
     blocker.write_text("我不是目录", encoding="utf-8")
     assert AppSettings(_path=blocker / "config.json").save() is False
+
+
+@pytest.mark.parametrize("bad", [object(), "\ud800"], ids=["serialize", "encode"])
+def test_failed_save_keeps_original_bytes_and_no_temp(legacy_config: Path, bad) -> None:
+    """孤立代理码会通过 JSON 序列化，在 UTF-8 写入时失败。"""
+    before = legacy_config.read_bytes()
+    settings = load_config(legacy_config)
+    settings.extra = {"bad": bad}
+    assert settings.save() is False
+    assert legacy_config.read_bytes() == before
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+@pytest.mark.parametrize("step", ["permissions", "sync"])
+def test_failed_write_keeps_original_and_no_temp(
+    legacy_config: Path, step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = legacy_config.read_bytes()
+    attempted = []
+
+    def fail(*args) -> None:
+        attempted.append(step)
+        raise OSError("模拟写入失败")
+
+    if step == "sync":
+        monkeypatch.setattr(os, "fsync", fail)
+    elif os.name == "nt":
+        monkeypatch.setattr(settings_module, "_copy_windows_dacl", fail)
+    else:
+        monkeypatch.setattr(os, "fchmod", fail)
+    assert fresh_config(legacy_config).save() is False
+    assert attempted == [step]
+    assert legacy_config.read_bytes() == before
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_replace_cleans_only_its_own_file(
+    config_path: Path, existing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if existing:
+        write_config(config_path, LEGACY_V070)
+    unrelated = config_path.with_suffix(".tmp")
+    unrelated.write_bytes(b"other writer")
+    before = {p: p.read_bytes() for p in config_path.parent.iterdir()}
+    staged = []
+
+    def deny_replace(source: Path, destination: Path) -> None:
+        staged.append((source.parent, destination, json.loads(source.read_bytes())["theme"]))
+        raise PermissionError("配置被占用")
+
+    monkeypatch.setattr(os, "replace", deny_replace)
+    settings = fresh_config(config_path)
+    settings.theme_name = "dark"
+    assert settings.save() is False
+    assert staged == [(config_path.parent.resolve(), config_path.resolve(), "dark")]
+    assert {p: p.read_bytes() for p in config_path.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize("busy_count", [1, 4])
+def test_save_retries_brief_windows_sharing_violation(
+    legacy_config: Path, busy_count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = legacy_config.read_bytes()
+    replace = os.replace
+    attempts = []
+
+    def busy(source: Path, target: Path) -> None:
+        attempts.append(source)
+        if len(attempts) <= busy_count:
+            error = PermissionError("配置暂时被占用")
+            error.winerror = 32
+            raise error
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", busy)
+    success = fresh_config(legacy_config).save()
+    assert success is (busy_count == 1)
+    assert len(attempts) == (2 if success else 4)
+    assert len(set(attempts)) == 1
+    assert (legacy_config.read_bytes() == before) is (not success)
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_saves_publish_one_whole_config(
+    config_path: Path, existing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if existing:
+        write_config(config_path, LEGACY_V070)
+    ready = Barrier(2, timeout=10)
+    replace = os.replace
+    staged = []
+
+    def track(source: Path, destination: Path) -> None:
+        staged.append(source)
+        replace(source, destination)
+
+    def save(settings: AppSettings) -> bool:
+        ready.wait()
+        return settings.save()
+
+    monkeypatch.setattr(os, "replace", track)
+    writers = [fresh_config(config_path) for _ in range(2)]
+    for i, settings in enumerate(writers):
+        settings.output_dir = f"目录 {i}"
+        settings.extra = {"data": str(i) * (100 + i * 10000)}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(save, writers)) == [True, True]
+
+    assert len(set(staged)) == 2
+    assert list(config_path.parent.iterdir()) == [config_path]
+    saved = json.loads(config_path.read_bytes())
+    assert (saved["output_dir"], saved["extra"]) in [(s.output_dir, s.extra) for s in writers]
+
+
+def test_save_respects_existing_permissions(legacy_config: Path) -> None:
+    before = legacy_config.read_bytes()
+    try:
+        legacy_config.chmod(0o400)
+        assert fresh_config(legacy_config).save() is False
+        assert legacy_config.read_bytes() == before
+    finally:
+        legacy_config.chmod(0o640)
+    mode = stat.S_IMODE(legacy_config.stat().st_mode)
+    assert fresh_config(legacy_config).save() is True
+    assert stat.S_IMODE(legacy_config.stat().st_mode) == mode
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+
+
+def test_save_rejects_a_directory_target(config_path: Path) -> None:
+    config_path.mkdir()
+    assert fresh_config(config_path).save() is False
+    assert config_path.is_dir()
+    assert list(config_path.parent.iterdir()) == [config_path]
+
+
+def test_save_keeps_relative_unicode_path(artifacts_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(artifacts_dir)
+    relative = Path("独立目录") / "用户设置.json"
+    settings = fresh_config(relative)
+    settings.output_dir = "备份目录"
+    assert settings.save() is True
+    assert settings.config_path == relative
+    assert load_config(artifacts_dir / relative).output_dir == "备份目录"
+    assert list(relative.parent.iterdir()) == [relative]
+
+
+def test_save_through_symlink_keeps_the_link(artifacts_dir: Path) -> None:
+    directory = artifacts_dir / "独立目录"
+    directory.mkdir()
+    target = write_config(directory / "用户设置.json", LEGACY_V070)
+    link = artifacts_dir / "config.json"
+    try:
+        link.symlink_to(target.relative_to(link.parent))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("这台机器不给普通用户建符号链接")
+        raise
+    settings = load_config(link)
+    settings.output_dir = "备份目录"
+    assert settings.save() is True
+    assert settings.config_path == link and link.is_symlink()
+    assert load_config(target).output_dir == "备份目录"
+    assert list(directory.iterdir()) == [target]
 
 
 # ---------------------------------------------------------------- 批量断点续跑
@@ -695,7 +950,7 @@ def test_config_still_loads_when_tkinter_is_missing(tmp_path: Path) -> None:
     }
     expected = {key: value for key, value in config.items() if key != "schema"}
     expected["theme_name"] = expected.pop("theme")
-    assert set(expected) == set(AppSettings.__dataclass_fields__) - {"_path"}
+    assert set(expected) == set(AppSettings.__dataclass_fields__) - {"_path", "load_failed"}
     config_dir = tmp_path / "xdao-export"
     config_dir.mkdir()
     (config_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -717,7 +972,7 @@ from xdao.settings import AppSettings
 
 loaded = AppSettings.load()
 print(json.dumps({
-    "values": {f.name: getattr(loaded, f.name) for f in fields(loaded) if f.name != "_path"},
+    "values": {f.name: getattr(loaded, f.name) for f in fields(loaded) if f.name not in ("_path", "load_failed")},
     "theme_imported": "xdao.theme" in sys.modules,
     "tkinter_attempted": attempted,
 }))

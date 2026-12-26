@@ -1,4 +1,4 @@
-"""主窗口布局、标题栏和配色字号切换。"""
+"""经典界面主窗口。"""
 
 from __future__ import annotations
 
@@ -11,23 +11,15 @@ from ..widgets import Divider, StatusPill
 
 
 class WindowView:
-    """主窗口布局、标题栏和配色字号切换。"""
-
-    # ---------- 主题 ----------
+    """管理主窗口的布局、配色和字号。"""
 
     def _remember_theme_widget(self, widget: tk.Misc) -> None:
         self._widget_roots.append(widget)
 
     def _build_ui(self, log_text: str = "", log_tags: dict[str, tuple] | None = None) -> None:
-        """按当前配色把整个界面画一遍（切换主题时也会再调一次）。
-
-        原生控件在创建时就保存了当时的颜色，所以换肤不能
-        只改 ``theme.PALETTE``：必须销毁旧控件、按新配色重画。用户填过的
-        串网址、日志正文等状态存在 ``StringVar``/文本里，由调用方传进来。
-        """
+        """重建主界面并恢复日志和标记。输入内容由调用方恢复。"""
         outer = ttk.Frame(self.root, padding=(theme.gap(4), theme.gap(3)))
         outer.pack(fill="both", expand=True)
-        outer.columnconfigure(0, minsize=theme.settings_column_width())
         outer.columnconfigure(1, weight=1)
         outer.rowconfigure(1, weight=1)
         self._remember_theme_widget(outer)
@@ -36,8 +28,6 @@ class WindowView:
         self._build_settings_column(outer)
         self._build_activity_card(outer)
         if log_text:
-            # 日志框建出来就是 disabled（只读），直接 insert 什么也写不进去，
-            # 所以先开门、写完再关上 —— 切换主题时旧日志才不会丢。
             self.log_text.config(state="normal")
             self.log_text.insert("1.0", log_text)
             for tag, ranges in (log_tags or {}).items():
@@ -45,6 +35,7 @@ class WindowView:
                     self.log_text.tag_add(tag, *ranges)
             self.log_text.config(state="disabled")
             self.log_text.see("end")
+            self._apply_log_filter()
         self.sync_theme_selector()
         self.sync_font_selector()
         self.refresh_watch_status()
@@ -52,15 +43,51 @@ class WindowView:
     def _log_color_ranges(self) -> dict[str, tuple]:
         return {
             tag: tuple(str(index) for index in self.log_text.tag_ranges(tag))
-            for tag in ("time", "info", "ok", "warn", "danger")
+            for tag in (
+                "time", "info", "ok", "warn", "danger",
+                "line_info", "line_ok", "line_warn", "line_danger",
+            )
         }
 
-    def switch_theme(self, name: str, *, persist: bool = True) -> bool:
-        """换配色并立刻重画界面。返回是否真的换了（同一个主题返回 False）。
+    def _rebuild_ui(self, message: str) -> None:
+        """应用新样式，保留清单和日志的阅读位置。"""
+        log_text = self.log_text.get("1.0", "end-1c")
+        log_tags = self._log_color_ranges()
+        urls = self.urls_text.get("1.0", "end-1c")
+        positions = [
+            (box.index("insert"), box.index("@0,0"), tuple(map(str, box.tag_ranges("sel"))))
+            for box in (self.urls_text, self.log_text)
+        ]
+        follow_log = self.log_text.yview()[1] >= 0.999
+        start, end = self._settings_canvas.yview()
 
-        导出/监控正在跑时**不要**调它：工作线程还在往旧控件投递消息，中途重建
-        界面容易丢一条进度或弹一半的对话框（``_poll_export`` 还在按旧控件刷进度）。
-        这条判断在 :meth:`_on_theme_selected` 里做（那里能提示用户）。
+        for widget in self._widget_roots:
+            try:
+                widget.destroy()
+            except tk.TclError:  # pragma: no cover - 已被销毁
+                pass
+        self._widget_roots.clear()
+        self._build_ui(log_text, log_tags)
+        if urls:
+            self.urls_text.insert("1.0", urls)
+        self.log(message)
+
+        # 字号变化会改变行高和换行位置，布局完成后按原文索引定位。
+        self.root.update_idletasks()
+        for box, (cursor, top, selection) in zip((self.urls_text, self.log_text), positions, strict=True):
+            box.mark_set("insert", cursor)
+            if selection:
+                box.tag_add("sel", *selection)
+            if box is self.log_text and follow_log:
+                box.see("end")
+            else:
+                box.yview(top)
+        self._settings_canvas.yview_moveto(1 if start > 0 and end >= 1 else start)
+
+    def switch_theme(self, name: str, *, persist: bool = True) -> bool:
+        """切换配色并重建主界面。配色未改变时返回 False。
+
+        原生控件保留创建时的配色。调用方需在任务期间禁止切换，以免中断进度更新。
         """
         from .. import gui
 
@@ -74,45 +101,19 @@ class WindowView:
         if persist:
             self.persist_prefs()
 
-        keep_log = ""
-        keep_tags = {}
-        keep_urls = ""
-        try:
-            keep_log = self.log_text.get("1.0", "end-1c")
-            keep_tags = self._log_color_ranges()
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
-            pass
-        try:
-            # 重建会把输入框清空，用户手打的串网址得留下来
-            keep_urls = self.urls_text.get("1.0", "end-1c")
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
-            pass
-
         theme.set_palette(palette)
         self.style = gui.apply_theme(self.root, palette)
-        # 旧配色对象要在 refresh_colors() 之前拿到：那一步会把 _PAL 换成新的，
-        # 之后再拿"旧色"就只能拿到新色，对话框迁移会整个失效。
+        # 已打开的对话框需要根据旧配色替换各控件的颜色。
         previous = gui._PAL
         gui.refresh_colors()
         self.root.configure(bg=gui._PAL.bg)
-        # 已打开的对话框不在重建范围内，单独迁移它们的颜色
         gui.refresh_open_dialogs(self.root, previous, palette)
 
-        for widget in self._widget_roots:
-            try:
-                widget.destroy()
-            except tk.TclError:  # pragma: no cover - 已被销毁
-                pass
-        self._widget_roots.clear()
-
-        self._build_ui(keep_log, keep_tags)
-        if keep_urls:
-            self.urls_text.insert("1.0", keep_urls)
-        self.log(f"界面配色已切换为{'深色' if palette.name == 'dark' else '浅色'}。")
+        self._rebuild_ui(f"界面配色已切换为{'深色' if palette.name == 'dark' else '浅色'}。")
         return True
 
     def sync_theme_selector(self) -> None:
-        """把下拉框的显示值对齐当前主题（切换后要回写，否则显示不同步）。"""
+        """同步主题下拉框的显示名称。"""
         from .. import gui
 
         var = getattr(self, "_theme_var", None)
@@ -124,7 +125,7 @@ class WindowView:
             label_var.set(label)
 
     def _on_theme_label_selected(self, _event: object = None) -> None:
-        """下拉框里选的是中文名：先换回 light / dark 写进 ``_theme_var``，再走原来的切换逻辑。"""
+        """将中文配色名称转换为配置中的 light 或 dark。"""
         from .. import gui
 
         label_var = getattr(self, "_theme_label_var", None)
@@ -145,23 +146,15 @@ class WindowView:
             return
         if self.is_busy():
             messagebox.showinfo(
-                "正在忙",
-                "导出或监控正在跑，等它结束再换配色吧。\n"
-                "（中途换配色会重建界面，进度和日志容易错位。）",
+                "任务进行中",
+                f"请在{self._busy_reason()}结束后更改配色。",
             )
             self.sync_theme_selector()
             return
         self.switch_theme(chosen)
 
-    # ---------- 界面搭建 ----------
-
     def _scaled_window_size(self, width: int, height: int) -> tuple[int, int]:
-        """把窗口尺寸按当前界面字号比例放大，但不许大过屏幕。
-
-        字号调大后控件跟着变大，窗口不放大就会满屏滚动条；可窗口比屏幕还大又
-        根本没法用（1366x768 的笔记本很常见）。所以放大之后跟屏幕比一次，
-        取小的那个 —— 宁可滚动，也不给一个点不到的窗口。
-        """
+        """按字号和 DPI 缩放窗口，能获取屏幕尺寸时为窗口边框和任务栏预留空间。"""
         scale = theme.font_scale() * theme.dpi_scale()
         scaled = (int(round(width * scale)), int(round(height * scale)))
         try:
@@ -172,15 +165,9 @@ class WindowView:
         return min(scaled[0], max_width), min(scaled[1], max_height)
 
     def switch_font_scale(self, scale, *, persist: bool = True) -> bool:
-        """换界面字号比例并立刻重画界面。返回是否真的换了。
+        """按新字号重建主界面。字号未改变时返回 False。
 
-        需要重建整个界面：Tk 的全局 scaling 只对**之后**新建的控件生效，
-        已经建好的控件不会重新排版（2026-10-16 实测：把 ``tk scaling`` 调到
-        2.0，原控件的请求尺寸一个像素都没变）。所以换字号和换配色是同一件事 ——
-        改全局比例 → 销毁旧控件 → 按新尺寸重画一遍。
-
-        注意：**已经打开的对话框不会跟着变**（它们的控件也是旧尺寸），换完字号
-        再打开一次就对了 —— 和换配色时的处理一致。
+        已打开的对话框需重新打开才能应用新布局。
         """
         from .. import gui
 
@@ -194,40 +181,16 @@ class WindowView:
         if persist:
             self.persist_prefs()
 
-        keep_log = ""
-        keep_tags = {}
-        keep_urls = ""
-        try:
-            keep_log = self.log_text.get("1.0", "end-1c")
-            keep_tags = self._log_color_ranges()
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
-            pass
-        try:
-            keep_urls = self.urls_text.get("1.0", "end-1c")
-        except (AttributeError, tk.TclError):  # pragma: no cover - 没建起来过
-            pass
-
-        # 字体别名（模块级）→ ttk 样式 → 重建控件，顺序与启动时一致。
+        # ttk 样式依赖字体别名，须先更新字体。
         gui.refresh_fonts(self.root)
         self.style = gui.apply_theme(self.root, theme.palette(self._theme_name))
-        # 窗口下限跟着字号走：字大了窗口却卡在旧下限，内容会被挤成滚动条。
         self.root.minsize(*self._scaled_window_size(940, 680))
 
-        for widget in self._widget_roots:
-            try:
-                widget.destroy()
-            except tk.TclError:  # pragma: no cover - 已被销毁
-                pass
-        self._widget_roots.clear()
-
-        self._build_ui(keep_log, keep_tags)
-        if keep_urls:
-            self.urls_text.insert("1.0", keep_urls)
-        self.log(f"界面字号已切换为「{theme.font_scale_label()}」。")
+        self._rebuild_ui(f"界面字号已切换为「{theme.font_scale_label()}」。")
         return True
 
     def sync_font_selector(self) -> None:
-        """把字号下拉框的显示值对齐当前比例（切换后要回写，否则显示不同步）。"""
+        """同步字号下拉框的显示名称。"""
         var = getattr(self, "_font_scale_var", None)
         label = theme.font_scale_label()
         if var is not None and var.get() != label:
@@ -242,74 +205,68 @@ class WindowView:
             return
         if self.is_busy():
             messagebox.showinfo(
-                "正在忙",
-                "导出或监控正在跑，等它结束再换字号吧。\n"
-                "（中途换字号会重建界面，进度和日志容易错位。）",
+                "任务进行中",
+                f"请在{self._busy_reason()}结束后更改字号。",
             )
             self.sync_font_selector()
             return
         self.switch_font_scale(theme.font_scale_for_label(chosen))
 
     def _build_header(self, parent: ttk.Frame) -> None:
-        """顶栏：标题 + 一句话说明 + 状态胶囊 + 三个入口按钮。"""
         from .. import gui
 
         header = ttk.Frame(parent)
-        # 顶栏与下方两栏之间留 8px，与两栏之间、卡片之间的间距同一档。
-        # 别再加大：1028x728（1366x768 屏幕把窗口夹小后的尺寸）下左栏只剩几像素余量。
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, theme.gap(2)))
         header.columnconfigure(0, weight=1)
 
         title_box = ttk.Frame(header)
         title_box.grid(row=0, column=0, sticky="w")
-        ttk.Label(title_box, text=WINDOW_TITLE, style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            title_box,
-            text="串文导出、断点续传与更新监控",
-            style="Faint.TLabel",
-        ).pack(anchor="w", pady=(theme.gap(0.25), 0))
+        ttk.Label(title_box, text=WINDOW_TITLE, style="Title.TLabel").pack(side="left")
+        self.status_var = tk.StringVar(master=self.root)
+        self.status_pill = StatusPill(title_box)
+        self.show_login_state()
+        self.status_pill.pack(side="left", padx=(theme.gap(2), 0))
 
         actions = ttk.Frame(header)
         actions.grid(row=0, column=1, sticky="e")
-        ttk.Button(
-            actions, text="登录 / 设置饼干", style="Ghost.TButton", command=self.open_login
-        ).pack(side="left")
+        login = ttk.Button(actions, text="登录 / 设置饼干", style="Ghost.TButton", command=self.open_login)
+        login.pack(side="left")
         ttk.Button(actions, text="设置", style="Ghost.TButton", command=self.open_settings).pack(
             side="left", padx=(theme.gap(0.5), 0)
         )
         ttk.Button(
-            actions, text="监控串更新", style="Secondary.TButton", command=self.open_watch
+            actions, text="监控更新", style="Secondary.TButton", command=self.open_watch
         ).pack(side="left", padx=(theme.gap(1), 0))
-        # 入口按钮与两个外观开关之间留一道竖线，分开「做事」与「看起来怎样」两组。
-        Divider(actions, orient="vertical").pack(
+        # 顶栏宽度不足时，配色和字号控件可整体移到第二行。
+        appearance = ttk.Frame(header)
+        appearance.grid(row=0, column=2, sticky="e")
+        Divider(appearance, orient="vertical").pack(
             side="left", fill="y", padx=(theme.gap(2.5), theme.gap(1)), pady=theme.gap(1)
         )
 
-        # 配色开关：立即生效（重建界面），不忙的时候才允许切。
-        # 显示中文名，``_theme_var`` 里仍是 light / dark（切换逻辑与配置都认它）。
-        ttk.Label(actions, text="配色", style="Faint.TLabel").pack(
+        ttk.Label(appearance, text="配色", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(1.5), theme.gap(1))
         )
-        self._theme_var = tk.StringVar(value=self._theme_name)
-        self._theme_label_var = tk.StringVar(value=gui.THEME_LABELS.get(self._theme_name, self._theme_name))
+        self._theme_var = tk.StringVar(master=self.root, value=self._theme_name)
+        self._theme_label_var = tk.StringVar(master=self.root, value=gui.THEME_LABELS.get(self._theme_name, self._theme_name))
         theme_box = ttk.Combobox(
-            actions,
+            appearance,
+            font=gui.SMALL_FONT,
             textvariable=self._theme_label_var,
             values=[gui.THEME_LABELS.get(theme.palette(key).name, key) for key in theme.PALETTES],
             state="readonly",
-            width=5,
+            width=4,
         )
         theme_box.pack(side="left")
         theme_box.bind("<<ComboboxSelected>>", self._on_theme_label_selected)
 
-        # 字号开关：和配色一样是"改了立刻重建界面"，忙的时候不让切。
-        # 档位存在 theme.FONT_SCALE_CHOICES —— 那里是界面字号的唯一真源。
-        ttk.Label(actions, text="字号", style="Faint.TLabel").pack(
+        ttk.Label(appearance, text="字号", style="Faint.TLabel").pack(
             side="left", padx=(theme.gap(2), theme.gap(1))
         )
-        self._font_scale_var = tk.StringVar(value=theme.font_scale_label())
+        self._font_scale_var = tk.StringVar(master=self.root, value=theme.font_scale_label())
         font_box = ttk.Combobox(
-            actions,
+            appearance,
+            font=gui.SMALL_FONT,
             textvariable=self._font_scale_var,
             values=[label for label, _ in theme.FONT_SCALE_CHOICES],
             state="readonly",
@@ -317,28 +274,38 @@ class WindowView:
         )
         font_box.pack(side="left")
         font_box.bind("<<ComboboxSelected>>", self._on_font_scale_selected)
-        # 存一份：重建界面后用例（tests/test_gui_entry.py）要核对档位表本身，
-        # 而不只是核对那个 StringVar 的当前值。
         self._font_scale_box = font_box
+        # 阻止滚轮误改配色或字号，避免意外重建主界面。
+        for box in (theme_box, font_box):
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                box.bind(sequence, lambda _e: "break")
 
         status_row = ttk.Frame(header)
-        status_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(theme.gap(1.25), 0))
-        self.status_var = tk.StringVar(value="已登录" if self.settings.userhash else "未登录")
-        self.status_pill = StatusPill(
-            status_row,
-            self.status_var.get(),
-            tone="ok" if self.settings.userhash else "muted",
-        )
-        self.status_pill.pack(side="left")
-        # 登录状态在弹窗里改，这里不重复造按钮，只留提示
-        ttk.Label(
-            status_row,
-            text="登录后才能在受限版块里看帖；只看公开串可以不登录。",
-            style="Faint.TLabel",
-        ).pack(side="left", padx=(theme.gap(2), 0))
-
-        self.watch_status_var = tk.StringVar(value="")
-        self.watch_pill = StatusPill(status_row, "", tone="accent")
+        status_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(theme.gap(0.5), 0))
+        self._login_hint = ttk.Label(status_row, style="Muted.TLabel")
+        self._login_hint.pack(side="left")
+        self.watch_status_var = tk.StringVar(master=self.root, value="")
         ttk.Label(status_row, textvariable=self.watch_status_var, style="Faint.TLabel").pack(
             side="right"
         )
+
+        status_row.bind("<Configure>", lambda _event: self.refresh_watch_status())
+
+        full_actions = 0
+
+        def fit_header(_event: tk.Event) -> None:
+            nonlocal full_actions
+            # 始终按完整按钮文字判断，避免缩短后又立即切换回来。
+            full_actions = max(full_actions, actions.winfo_reqwidth())
+            room = header.winfo_width() - title_box.winfo_reqwidth() - full_actions - theme.gap(1)
+            text = "登录 / 设置饼干" if room >= 0 else "登录 / 饼干"
+            if login.cget("text") != text:
+                login.configure(text=text)
+            compact = room < appearance.winfo_reqwidth()
+            if int(appearance.grid_info()["row"]) != int(compact):
+                appearance.grid_configure(row=int(compact))
+                actions.grid_configure(columnspan=2 if compact else 1)
+                status_row.grid_configure(columnspan=2 if compact else 3)
+
+        header.bind("<Configure>", fit_header)
+        self.status_pill.bind("<Configure>", fit_header, add="+")

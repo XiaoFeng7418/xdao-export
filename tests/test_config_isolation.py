@@ -132,12 +132,15 @@ def test_leftover_tk_widgets_are_destroyed_before_the_interpreter_goes_away():
 def test_silence_tk_variables_replaces_the_destructor():
     """兜底：即便还剩几个变量，也别让它们在收尾阶段去调 Tcl。"""
     tkinter, root = _tk_or_skip()
-    variable = tkinter.StringVar(master=root, value="x")
-    assert variable is not None
+    try:
+        variable = tkinter.StringVar(master=root, value="x")
+        assert variable is not None
 
-    conftest._silence_tk_variables()
+        conftest._silence_tk_variables()
 
-    assert tkinter.Variable.__del__(variable) is None, "兜底实现不该调 Tcl"
+        assert tkinter.Variable.__del__(variable) is None, "兜底实现不该调 Tcl"
+    finally:
+        root.destroy()
 
 
 # ---------------------------------------------------------------- display probe

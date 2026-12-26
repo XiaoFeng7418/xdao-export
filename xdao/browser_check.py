@@ -1,14 +1,7 @@
-# -*- coding: utf-8 -*-
-"""查一查浏览器实际能不能起来（不是「找不找得到」，是「起不起得来」）。
+"""使用临时资料目录测试浏览器能否启动并响应本地调试请求。
 
-独立设置该模块的原因是：``--selftest`` 里的浏览器那一项只检查**找得到**可执行文件，
-于是「装了安全软件、浏览器一起来就被拦下」这种情况在自检里显示为「可以」，
-而用户点「用浏览器登录」却永远失败（实际运行中量到 Edge 退出码 21，排查花了好几轮）。
-这个模块真的把浏览器以调试模式启一次、等它把调试端口写出来，然后立刻关掉，
-把「起不来」当场变成一条带退出码的结论。
-
-**会真的启动浏览器进程**（写一个临时资料目录，结束就删），所以它是命令行里
-一条单独的命令（``--check-browser``），不塞进「不改任何东西」的 ``--selftest``。
+命令行 --check-browser 和自检窗口的「测试浏览器」使用此模块。
+默认本机自检只查找浏览器，不创建浏览器进程。
 """
 
 from __future__ import annotations
@@ -29,19 +22,15 @@ from .browser_login import (
     find_browser,
 )
 
-#: 每个浏览器最多等多久（实际运行中端口文件通常 0.5～1.2 秒就出现，20 秒是登录那条路的余量）。
+# 每个浏览器的启动超时（秒）和每轮最多测试的浏览器数量。
 DEFAULT_TIMEOUT = 12.0
-
-#: 「起来了但立刻又退出」时记进 :attr:`BrowserCheck.detail` 的说法（调用方靠它判断）。
-EXITED_EARLY = "刚起来就退出了"
-
-#: 一条命令最多挨个试几个浏览器：默认那个 + 备用一两个就够了，别把机器上所有 Chromium 都启动一遍。
 DEFAULT_LIMIT = 3
+EXITED_EARLY = "浏览器启动后立即退出"
 
 
 @dataclass
 class BrowserCheck:
-    """一个浏览器「能不能真的起来」的结论。"""
+    """单个浏览器的启动和响应测试结果。"""
 
     name: str
     path: str
@@ -52,17 +41,18 @@ class BrowserCheck:
     exit_code: int | None = None
     found: bool = True
 
-    def line(self) -> str:
-        """给命令行看的一行。"""
+    def description(self) -> str:
+        """供独立测试和综合自检共用，避免重复显示状态和浏览器名称。"""
         if not self.found:
-            return f"[找不到] {self.name}：没装，或不在常见安装位置。"
-        if self.ok:
-            who = f"，{self.detail}" if self.detail else ""
-            return (
-                f"[可以] {self.name}：能起来{who}，调试端口 {self.port} 答得上话"
-                f"（{self.seconds:.1f} 秒）。"
-            )
-        return f"[不行] {self.name}：{self.detail}"
+            return self.detail or "未找到浏览器，请检查安装位置。"
+        if not self.ok:
+            return self.detail
+        version = f"（{self.detail}）" if self.detail else ""
+        return f"启动成功{version}，调试端口 {self.port} 响应正常，启动耗时 {self.seconds:.1f} 秒。"
+
+    def line(self) -> str:
+        label = "通过" if self.ok else "失败"
+        return f"[{label}] {self.name}：{self.description()}"
 
     def to_dict(self) -> dict:
         return {
@@ -79,13 +69,13 @@ class BrowserCheck:
 
 @dataclass
 class BrowserReport:
-    """挨个试过之后的总结论。"""
+    """按测试顺序保存各浏览器的结果。"""
 
     checks: list[BrowserCheck]
 
     @property
     def ok(self) -> bool:
-        """只要有**一个**浏览器真能起来，就算通过。"""
+        """至少一个浏览器启动并响应即通过独立测试。"""
         return any(check.ok for check in self.checks)
 
     @property
@@ -103,20 +93,19 @@ class BrowserReport:
         lines.append("")
         good = self.first_ok()
         if good is not None:
-            lines.append(f"结论：可以用 {good.name} 打开浏览器登录（{good.path}）。")
+            lines.append(f"{good.name} 已通过启动和响应测试（{good.path}）。本次测试未验证登录状态。")
             for check in self.failures:
                 if check.found:
                     lines.append(
-                        f"注意：{check.name} 起不来 —— 安装时若选了某个浏览器，"
-                        "请改用它，或在设置面板的「PDF 浏览器」里填上面那个能用的路径。"
+                        f"[注意] {check.name} 未通过测试。可在「设置 → 导出 → PDF 浏览器」中指定 {good.name} 的路径。"
                     )
                     break
         else:
-            lines.append(
-                "结论：本机这些浏览器都起不来，所以「用浏览器登录」暂时用不了。"
-                "常见原因：安全软件（火绒、360 之类）拦下浏览器进程或本地调试端口。"
-            )
-            lines.append("可以先关掉拦截软件再跑一次；也可以改用「直接粘贴饼干登录」。")
+            if any(check.found for check in self.checks):
+                lines.append("没有浏览器通过测试。请检查浏览器能否正常启动，以及本地调试端口是否可用。")
+            else:
+                lines.append("请安装 Edge 或 Chrome，或在「设置 → 导出 → PDF 浏览器」中指定浏览器路径。")
+            lines.append("也可选择「直接粘贴饼干登录」。")
         return "\n".join(lines)
 
     def to_json(self) -> str:
@@ -132,7 +121,7 @@ class BrowserReport:
 
 
 def _short_reason(exc: BaseException) -> str:
-    """把 :class:`CdpError` 的长文案压成一句结论（第一句到句号为止）。"""
+    """保留错误说明的首句或首行。"""
     text = str(exc).strip() or type(exc).__name__
     for mark in ("。", "\n"):
         head, sep, _ = text.partition(mark)
@@ -142,7 +131,7 @@ def _short_reason(exc: BaseException) -> str:
 
 
 def _exit_code_from(message: str) -> int | None:
-    """从「刚起来就退出了（退出码 21）」里把 21 抠出来。"""
+    """从错误信息中提取进程退出码，保留负号。"""
     import re
 
     match = re.search(r"退出码\s*(-?\d+)", message)
@@ -150,12 +139,7 @@ def _exit_code_from(message: str) -> int | None:
 
 
 def _browser_signature(port: int, timeout: float = 3.0) -> str:
-    """问一下调试端口的 ``/json/version``，返回「名字/版本」；问不到就返回空串。
-
-    这一步不能省：端口文件出来**不等于**调试服务能连（v0.13.2 修的就是这段时差）。
-    实测把 ``cmd.exe`` 当浏览器传进来时，它被 Chromium 那串参数当命令跑，退得比主线程
-    第一次 ``poll()`` 还快 —— 只看 ``poll()`` 会把它判成「可以」。
-    """
+    """读取浏览器版本，确认本地调试服务可用。仅生成端口文件不足以判断启动成功。"""
     from .cdp import CdpError, _http_json
 
     try:
@@ -173,16 +157,7 @@ def check_one(
     *,
     root: Path | None = None,
 ) -> BrowserCheck:
-    """真的把 ``info`` 这个浏览器启一次，看它能不能把调试端口写出来、并且接口答得上话。
-
-    ``root`` 只在测试里用（指定临时资料目录的父目录），正常情况下交给系统临时目录。
-
-    **这里故意不换备用资料目录**（和「用浏览器登录」那条路不一样）：那条路要的是
-    「想尽办法让用户登进去」，而这条路要的是**如实回答这一个浏览器行不行**。
-    换目录会连着换浏览器，最后报出来的「可以」可能是另一个浏览器 —— 而且测试中曾出现：
-    假浏览器起不来时会退到用户真正的 ``browser-profile``，那里的旧端口文件让一个
-    根本不是它的浏览器答了话，于是判成「可以」。
-    """
+    """仅测试指定浏览器，禁用备用资料目录，以免误用其他进程的调试端口。"""
     started = time.monotonic()
     profile = Path(
         tempfile.mkdtemp(prefix="xdao-browser-check-", dir=str(root) if root else None)
@@ -193,10 +168,7 @@ def check_one(
     try:
         browser.start()
         elapsed = time.monotonic() - started
-        # 端口写出来了也可能当场就死（比如读到的是上一次留下的旧端口文件、或者
-        # 来的根本不是浏览器），所以再看一眼进程还在不在、接口答不答话 ——
-        # 「端口在、口不通」正是「用浏览器登录」失败的那个形态。
-        # 必须在 stop() **之前**看：stop() 会把它 terminate 掉。
+        # 读取到端口后进程仍可能退出。关闭前检查进程和调试服务的实际状态。
         code = browser.process.poll() if browser.process is not None else None
         signature = _browser_signature(browser.port) if code is None and browser.port else ""
         if code is not None:
@@ -204,7 +176,7 @@ def check_one(
                 name=info.name,
                 path=str(info.path),
                 ok=False,
-                detail=f"{EXITED_EARLY}（退出码 {code}），端口写出来了进程却没留住。",
+                detail=f"{EXITED_EARLY}（退出码 {code}）。",
                 port=browser.port,
                 seconds=elapsed,
                 exit_code=code,
@@ -214,10 +186,7 @@ def check_one(
                 name=info.name,
                 path=str(info.path),
                 ok=False,
-                detail=(
-                    f"调试端口 {browser.port} 写出来了，但连不上它"
-                    "（进程还在，接口不答话）。"
-                ),
+                detail=f"调试端口 {browser.port} 未返回有效的浏览器版本信息。",
                 port=browser.port,
                 seconds=elapsed,
             )
@@ -230,7 +199,7 @@ def check_one(
                 port=browser.port,
                 seconds=elapsed,
             )
-    except BaseException as exc:  # noqa: BLE001 —— 起不来的原因全都要如实报出来
+    except BaseException as exc:  # noqa: BLE001
         elapsed = time.monotonic() - started
         text = f"{type(exc).__name__}: {exc}" if not isinstance(exc, CdpError) else str(exc)
         result = BrowserCheck(
@@ -254,14 +223,7 @@ def check_all(
     env: dict | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> BrowserReport:
-    """挨个试候选浏览器，直到有一个能起来（或候选试完）。
-
-    碰到起不来的**不**收手，继续试下一个：现场就是「默认那个（Edge）一起来就被
-    拦下，但 Chrome 能用」，只报告第一个失败会让人以为整条路都废了。第一个候选是
-    用户在设置里指定的那个 / 系统默认浏览器（和「用浏览器登录」同一套挑选逻辑），
-    所以这份结论能直接回答浏览器登录按钮启动失败的原因。CLI 的 ``--check-browser``、界面上的
-    「试浏览器」按钮与自检都走这一个入口（v0.13.49 起不再有 ``check_browsers`` 别名）。
-    """
+    """从指定或默认浏览器开始，按顺序测试，首次通过或达到上限时停止。"""
     head = find_browser(explicit or None, env)
     if head is None:
         return BrowserReport(
@@ -271,7 +233,7 @@ def check_all(
                     path=explicit,
                     ok=False,
                     found=False,
-                    detail="没找到 Edge、Chrome、Chromium 或 Brave。",
+                    detail="未找到 Edge、Chrome、Chromium 或 Brave。",
                 )
             ]
         )
@@ -282,9 +244,9 @@ def check_all(
     checks: list[BrowserCheck] = []
     for info in candidates[: max(1, limit)]:
         if progress is not None:
-            progress(f"正在试 {info.name}（{info.path}）…")
+            progress(f"正在测试 {info.name}（{info.path}）…")
         check = check_one(info, timeout)
         checks.append(check)
         if check.ok:
-            break  # 有一个能起来就够了，剩下的不必挨个启动一遍
+            break
     return BrowserReport(checks)

@@ -25,9 +25,9 @@ from xdao.exporters.pdf import (
     render_html_to_pdf,
 )
 
-ARTIFACTS = Path(__file__).resolve().parent.parent / ".test-artifacts"
-
 IS_WINDOWS = os.name == "nt"
+PDF_BYTES = b"%PDF-1.4\n%test\nstartxref\n9\n%%EOF\n"
+TRUNCATED_PDF = b"%PDF-1.7\n1 0 obj\n"
 
 
 def _console_code_page() -> int:
@@ -58,12 +58,9 @@ def _batch_bytes(text: str) -> bytes:
 
 
 @pytest.fixture
-def out_dir() -> Path:
-    import shutil
-
-    path = ARTIFACTS / "pdf"
-    shutil.rmtree(path, ignore_errors=True)
-    path.mkdir(parents=True, exist_ok=True)
+def out_dir(artifacts_dir: Path) -> Path:
+    path = artifacts_dir / "pdf"
+    path.mkdir()
     return path
 
 
@@ -87,7 +84,8 @@ def make_fake_browser(
     artifacts_dir: Path,
     *,
     write_pdf: bool = True,
-    content: bytes = b"%PDF-1.4 fake",
+    content: bytes = PDF_BYTES,
+    returncode: int = 0,
     is_windows: bool | None = None,
     python_exe: str | None = None,
     shell_stem: str = "sh",
@@ -125,7 +123,7 @@ def make_fake_browser(
         f"CONTENT = {content!r}\n"
         "if WRITE and target:\n"
         "    pathlib.Path(target).write_bytes(CONTENT)\n"
-        "sys.exit(0)\n",
+        f"sys.exit({returncode!r})\n",
         encoding="utf-8",
     )
     if is_windows:
@@ -315,6 +313,50 @@ def test_render_rejects_non_pdf_output(out_dir, artifacts_dir):
         render_html_to_pdf("<html></html>", out_dir / "x.pdf", browser_path=browser)
 
 
+@pytest.mark.parametrize(
+    ("content", "returncode", "message"),
+    [
+        (PDF_BYTES, 7, "退出码 7"),
+        (TRUNCATED_PDF, 0, "不完整"),
+        (PDF_BYTES + b"1 0 obj\n", 0, "不完整"),
+        (TRUNCATED_PDF + b"stream%%EOF", 0, "不完整"),
+    ],
+)
+def test_render_preserves_old_pdf_on_browser_failure(
+    out_dir, artifacts_dir, content, returncode, message
+):
+    browser = make_fake_browser(artifacts_dir, content=content, returncode=returncode)
+    target = out_dir / "原件.pdf"
+    target.write_bytes(b"old pdf")
+    messages = []
+    with pytest.raises(PdfError, match=message):
+        render_html_to_pdf("<html></html>", target, browser_path=browser, progress=messages.append)
+    assert target.read_bytes() == b"old pdf"
+    assert not any("PDF 完成" in message for message in messages)
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+
+
+def test_render_cancellation_at_browser_exit_skips_fallback(out_dir, artifacts_dir, monkeypatch):
+    browser = make_fake_browser(artifacts_dir, returncode=7)
+    stop = threading.Event()
+    builder = PdfBuilder(FakeClient(), browser_path=str(browser), stop=stop)
+    thread = sample_thread()
+    target = builder.target_path(thread, out_dir)
+    target.write_bytes(b"old pdf")
+    communicate = subprocess.Popen.communicate
+
+    def cancel_on_exit(process, *args, **kwargs):
+        result = communicate(process, *args, **kwargs)
+        stop.set()
+        return result
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", cancel_on_exit)
+    with pytest.raises(ExportCancelled):
+        builder.save(thread, output_dir=out_dir)
+    assert target.read_bytes() == b"old pdf"
+    assert list(out_dir.iterdir()) == [target]
+
+
 class _HangingBrowser:
     """假 Popen：没被 kill 之前永远不结束（拿来试超时与取消）。"""
 
@@ -471,22 +513,28 @@ def test_save_falls_back_to_html_when_browser_fails(out_dir, monkeypatch):
 
 
 @pytest.mark.parametrize("merged", [False, True])
-def test_fallback_reuses_rendered_html_even_when_images_disappear(out_dir, artifacts_dir, merged):
+@pytest.mark.parametrize("browser_options", [{"write_pdf": False}, {"content": TRUNCATED_PDF}, {"returncode": 7}])
+def test_fallback_reuses_rendered_html_even_when_images_disappear(
+    out_dir, artifacts_dir, merged, browser_options
+):
     class OnceClient(FakeClient):
         def download_image(self, url):
             if url in self.downloaded:
                 self.fail_urls.add(url)
             return super().download_image(url)
 
-    browser = make_fake_browser(artifacts_dir, write_pdf=False)
+    browser = make_fake_browser(artifacts_dir, **browser_options)
     client = OnceClient()
     builder = PdfBuilder(client, browser_path=str(browser))
     thread = sample_thread()
+    pdf = builder.merged_path([thread, thread], out_dir) if merged else builder.target_path(thread, out_dir)
+    pdf.write_bytes(b"old pdf")
     if merged:
         path = builder.save_many([thread, thread], output_dir=out_dir)
     else:
         path = builder.save(thread, output_dir=out_dir)
-    assert path.suffix == ".html"
+    assert pdf.read_bytes() == b"old pdf"
+    assert path == pdf.with_suffix(".html")
     assert len(client.downloaded) == 2
     assert path.read_bytes().count(b"data:image/jpeg;base64,") == (4 if merged else 2)
     assert not builder._html.missing_images
@@ -503,7 +551,7 @@ def test_cross_device_pdf_replaces_only_after_copy(tmp_path, monkeypatch, interr
     from xdao.exporters.pdf import _check_and_move
 
     target = tmp_path / "rendered.pdf"
-    target.write_bytes(b"%PDF-new")
+    target.write_bytes(PDF_BYTES)
     output = tmp_path / "old.pdf"
     output.write_bytes(b"%PDF-old")
     replace = os.replace
@@ -525,7 +573,7 @@ def test_cross_device_pdf_replaces_only_after_copy(tmp_path, monkeypatch, interr
         assert output.read_bytes() == b"%PDF-old"
     else:
         _check_and_move(target, output)
-        assert output.read_bytes() == b"%PDF-new"
+        assert output.read_bytes() == PDF_BYTES
     assert not list(tmp_path.glob("*.part"))
 
 
@@ -666,12 +714,9 @@ def test_custom_options_go_through_cdp(out_dir, artifacts_dir, monkeypatch):
     assert seen == [options]
 
 
-def test_page_ranges_alone_also_go_through_cdp(out_dir, monkeypatch):
-    """只填页码也必须走 CDP。
-
-    ``is_default`` 不看 ``page_ranges``，用它判断的话「用户填了 1-3 页」会被
-    当成没改过而走命令行，页码被静默丢掉 —— 这条用例钉的就是这个。
-    """
+@pytest.mark.parametrize("params", [{"page_ranges": "1-3"}, {"background": False}])
+def test_non_layout_options_also_go_through_cdp(out_dir, monkeypatch, params):
+    """仅指定页码或关闭背景时，仍需传入浏览器打印参数。"""
     import xdao.exporters.pdf as pdf_module
     from xdao.pdf_opts import PdfOptions
 
@@ -686,14 +731,46 @@ def test_page_ranges_alone_also_go_through_cdp(out_dir, monkeypatch):
         "<html></html>",
         out_dir / "页码.pdf",
         browser_path="C:/随便.exe",
-        options=PdfOptions(page_ranges="1-3"),
+        options=PdfOptions(**params),
     )
 
-    assert len(seen) == 1, "只填页码时也必须走 CDP"
+    assert seen == [PdfOptions(**params)]
+
+
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("params", [{"margin": "none"}, {"margin": "wide"}, {"margin_mm": 34}])
+def test_pdf_template_leaves_explicit_margins_to_the_browser(merged, params):
+    from xdao.pdf_opts import PdfOptions
+
+    template = PdfBuilder(FakeClient(), pdf_options=PdfOptions(**params))._html
+    doc = template.build_many([sample_thread()]) if merged else template.build(sample_thread())
+    assert "@page" not in doc
+    assert "print-color-adjust: exact" in doc
+
+
+def test_pdf_without_background_keeps_badges_readable():
+    from xdao.pdf_opts import PdfOptions
+
+    template = PdfBuilder(FakeClient(), pdf_options=PdfOptions(background=False))._html
+    style = template.build(sample_thread()).split("@media print")[1].split("</style>")[0]
+    assert "print-color-adjust: economy" in style
+    assert ".badge-po, .badge-admin, .badge-sage { color: var(--text)" in style
+    assert "@page { margin: 16mm; }" in style
+
+
+def test_default_html_and_pdf_keep_the_same_print_style():
+    from xdao.exporters.html import HtmlBuilder
+    from xdao.pdf_opts import PdfOptions
+
+    template = PdfBuilder(FakeClient(), pdf_options=PdfOptions())._html
+    for builder in (HtmlBuilder(FakeClient()), template):
+        style = builder.build(sample_thread()).split("@media print")[1].split("</style>")[0]
+        assert "@page { margin: 16mm; }" in style
+        assert "print-color-adjust: exact" in style
 
 
 def test_builder_passes_pdf_options_to_the_renderer(monkeypatch):
-    """PdfBuilder 必须把它拿到的选项交给渲染层，不然界面上改了也白改。"""
+    """渲染器应收到界面传给 PdfBuilder 的选项。"""
     import xdao.exporters.pdf as pdf_module
     from xdao.pdf_opts import PdfOptions
 
@@ -798,10 +875,22 @@ def test_check_and_move_rejects_non_pdf(out_dir):
         _check_and_move(target, out_dir / "结果.pdf")
 
 
-# ---------- 超时预算：整趟共用一个截止时刻（v0.17.1） ----------
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n", b" \t\r\n"])
+def test_check_and_move_accepts_pdf_line_endings(out_dir, ending):
+    from xdao.exporters.pdf import _check_and_move
+
+    target = out_dir / "临时.pdf"
+    data = PDF_BYTES.rstrip().replace(b"\n", b"\r\n") + ending
+    target.write_bytes(data)
+    output = out_dir / "结果.pdf"
+    _check_and_move(target, output)
+    assert output.read_bytes() == data
+
+
+# 自定义打印选项的加载、超时和取消
 
 class _FakeLoginBrowserForBudget:
-    """假浏览器句柄：只记下起它时拿到了多少秒预算、以及收没收到 headless。"""
+    """记录浏览器的启动超时和窗口选项。"""
 
     def __init__(self) -> None:
         self.granted: list[float] = []
@@ -824,11 +913,14 @@ class _FakeLoginBrowserForBudget:
 
 
 class _FakeSessionForBudget:
-    """假 CDP 会话：记下连上时与打印时各自拿到多少秒预算。"""
+    """模拟文档加载过程，分别记录连接和打印超时。"""
 
     def __init__(self) -> None:
         self.granted: list[float] = []
         self.call_granted: list[float] = []
+        self.pdf_bytes = PDF_BYTES
+        self.states: list[bool | Exception] = [True]
+        self.probes: list[str] = []
 
     def __call__(self, ws_url, *, timeout, site_urls=None):
         self.granted.append(timeout)
@@ -843,18 +935,22 @@ class _FakeSessionForBudget:
     def connect(self) -> None:
         pass
 
-    def evaluate(self, expression: str):
-        return "complete"
-
     def call(self, method: str, params=None, *, timeout=None):
         import base64
 
+        if method == "Runtime.evaluate":
+            self.probes.append(params["expression"])
+            state = self.states.pop(0)
+            if isinstance(state, Exception):
+                raise state
+            return {"result": {"value": state}}
+        assert method == "Page.printToPDF"
         self.call_granted.append(timeout)
-        return {"data": base64.b64encode(b"%PDF-1.4 fake").decode("ascii")}
+        return {"data": base64.b64encode(self.pdf_bytes).decode("ascii")}
 
 
 class _FakeClock:
-    """把 ``time.monotonic()`` 变成一串写好的读数，让「预算还剩多少」可控。"""
+    """按给定顺序返回单调时钟读数。"""
 
     def __init__(self, readings: list[float]) -> None:
         self._readings = readings
@@ -866,7 +962,7 @@ class _FakeClock:
         return self._readings[index]
 
     def sleep(self, seconds: float) -> None:
-        """真睡会把用例拖成 30 秒，这里直接跳过（读数自己会往前走）。"""
+        """测试由预设读数推进。"""
 
 
 def _prepare_budget_fakes(monkeypatch, readings: list[float]):
@@ -885,30 +981,100 @@ def _prepare_budget_fakes(monkeypatch, readings: list[float]):
     return login_browser, session
 
 
-def test_cdp_render_grants_each_phase_from_one_budget(out_dir, monkeypatch):
-    """起浏览器/连会话/等加载/打印四段都从同一个截止时刻里扣。
+def test_pdf_handles_relative_temp_directories(out_dir, monkeypatch):
+    """Python 3.10 和 3.11 在 dir 为相对路径时也会返回相对路径。"""
+    import xdao.exporters.pdf as pdf_module
 
-    以前每段各给一份 ``timeout``（60/60/30/全部），最坏能拖到设定值的近三倍。
-    这里用假时钟把剩余预算一步步压下去，钉住「拿到的秒数＝剩余且不超过该段上限」。
-    """
+    _prepare_budget_fakes(monkeypatch, [0.0])
+    monkeypatch.chdir(out_dir)
+    create = pdf_module.tempfile.mkdtemp
+
+    def relative_directory(*, dir, prefix):
+        return os.path.relpath(create(dir=dir, prefix=prefix))
+
+    monkeypatch.setattr(pdf_module.tempfile, "mkdtemp", relative_directory)
+    target = Path("串存档") / "成品.pdf"
+    pdf_module.print_html_to_pdf("<p>正文</p>", target)
+    assert target.read_bytes() == PDF_BYTES
+    assert not list(target.parent.glob(".xdao-pdf-*"))
+
+
+def test_cdp_waits_for_the_export_document_before_printing(out_dir, monkeypatch):
+    from xdao.cdp import CdpError
     from xdao.exporters.pdf import print_html_to_pdf
 
-    # 起点 0；之后每次问时间依次是 880 / 885 / 890 / 895 —— 900 秒的预算快用完了。
+    _, session = _prepare_budget_fakes(monkeypatch, [0.0])
+    session.states = [False, CdpError("页面切换"), False, True]
+    target = out_dir / "含空格 # 中文 %" / "结果.pdf"
+    print_html_to_pdf("<p>正文</p>", target)
+
+    assert len(session.probes) == 4
+    assert all("source.html" in expr and "document.documentURI" in expr for expr in session.probes)
+    assert all("document.readyState" in expr for expr in session.probes)
+    assert len(session.call_granted) == 1
+    assert target.read_bytes() == PDF_BYTES
+
+
+def test_cdp_unready_document_never_replaces_an_existing_pdf(out_dir, monkeypatch):
+    from xdao.exporters.pdf import print_html_to_pdf
+
+    _, session = _prepare_budget_fakes(monkeypatch, [0.0] * 7 + [31.0])
+    session.states = [False] * 5
+    target = out_dir / "旧成品.pdf"
+    target.write_bytes(b"original")
+    with pytest.raises(PdfError, match="加载.*超时"):
+        print_html_to_pdf("<p>正文</p>", target)
+    assert session.probes and not session.call_granted
+    assert target.read_bytes() == b"original"
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+
+
+def test_cdp_cancellation_while_waiting_skips_print_and_fallback(out_dir, monkeypatch):
+    import xdao.exporters.pdf as pdf_module
+
+    _, session = _prepare_budget_fakes(monkeypatch, [0.0])
+    session.states = [False, True]
+    stop = threading.Event()
+    monkeypatch.setattr(pdf_module.time, "sleep", lambda seconds: stop.set())
+    builder = PdfBuilder(FakeClient(), stop=stop, pdf_options=pdf_module.PdfOptions(paper="a4"))
+    with pytest.raises(ExportCancelled):
+        builder.save(sample_thread(), output_dir=out_dir)
+    assert len(session.probes) == 1 and not session.call_granted
+    assert not list(out_dir.iterdir())
+
+
+def test_cdp_render_rejects_truncated_pdf(out_dir, monkeypatch):
+    from xdao.exporters.pdf import print_html_to_pdf
+
+    _, session = _prepare_budget_fakes(monkeypatch, [0.0])
+    session.pdf_bytes = TRUNCATED_PDF
+    target = out_dir / "自定义纸张.pdf"
+    target.write_bytes(b"old pdf")
+    with pytest.raises(PdfError, match="不完整"):
+        print_html_to_pdf("<html></html>", target)
+    assert target.read_bytes() == b"old pdf"
+    assert not list(out_dir.glob(".xdao-pdf-*"))
+
+
+def test_cdp_render_grants_each_phase_from_one_budget(out_dir, monkeypatch):
+    """启动、连接、加载和打印共用同一个超时期限。"""
+    from xdao.exporters.pdf import print_html_to_pdf
+
     login_browser, session = _prepare_budget_fakes(monkeypatch, [0.0, 880.0, 885.0, 890.0, 895.0])
     target = out_dir / "预算.pdf"
 
     print_html_to_pdf("<html></html>", target, timeout=900)
 
     assert login_browser.granted == [pytest.approx(20.0)]
-    assert login_browser.headless == [True], "PDF 渲染不许在人眼前弹窗（v0.17.3）"
-    assert login_browser.attach_live == [False], "PDF 不许蹭用户开着的窗（v0.17.3）"
+    assert login_browser.headless == [True], "PDF 渲染应使用无头浏览器"
+    assert login_browser.attach_live == [False], "PDF 渲染应使用独立浏览器"
     assert session.granted == [pytest.approx(15.0)]
     assert session.call_granted == [pytest.approx(5.0)]
     assert target.read_bytes().startswith(b"%PDF")
 
 
 def test_cdp_render_stops_as_soon_as_the_budget_runs_out(out_dir, monkeypatch):
-    """预算已经用完时，下一步必须立刻报超时，而不是再给一段完整等待。"""
+    """到期后不再启动浏览器。"""
     from xdao.exporters.pdf import print_html_to_pdf
 
     login_browser, _ = _prepare_budget_fakes(monkeypatch, [0.0, 901.0])
@@ -917,28 +1083,26 @@ def test_cdp_render_stops_as_soon_as_the_budget_runs_out(out_dir, monkeypatch):
     with pytest.raises(PdfError, match="超时"):
         print_html_to_pdf("<html></html>", target, timeout=900)
 
-    # 连浏览器都不该被拉起来：先查预算再动手。
     assert login_browser.granted == []
 
 
 def test_cdp_render_caps_the_wait_for_load_at_thirty_seconds(out_dir, monkeypatch):
-    """等加载那一段的上限是 30 秒，但预算不足时按预算走（不能两者取大的）。"""
+    """加载时限取剩余时间和 30 秒中的较小值。"""
     import xdao.exporters.pdf as pdf_module
     from xdao.exporters.pdf import print_html_to_pdf
 
     seen: list[float] = []
     real_wait = pdf_module._wait_for_load
 
-    def fake_wait(session, timeout):
+    def fake_wait(session, timeout, source_url, stop):
         seen.append(timeout)
-        real_wait(session, timeout)
+        real_wait(session, timeout, source_url, stop)
 
     monkeypatch.setattr(pdf_module, "_wait_for_load", fake_wait)
     _prepare_budget_fakes(monkeypatch, [0.0, 800.0, 800.0, 860.0, 860.0])
 
     print_html_to_pdf("<html></html>", out_dir / "等加载.pdf", timeout=900)
 
-    # 读到 800 时剩 100 秒，上限 30 秒 —— 取小的那个。
     assert seen == [pytest.approx(30.0)]
 
 # ---------- 书签目录（v0.21.17） ----------
@@ -982,11 +1146,13 @@ class _OutlineRejectingSession(_FakeSessionForBudget):
 
         from xdao.cdp import CdpError
 
+        if method == "Runtime.evaluate":
+            return super().call(method, params, timeout=timeout)
         self.call_granted.append(timeout)
         self.params_seen.append(dict(params or {}))
         if "generateDocumentOutline" in (params or {}) or self.always:
             raise CdpError("Invalid parameters: generateDocumentOutline")
-        return {"data": base64.b64encode(b"%PDF-1.4 fake").decode("ascii")}
+        return {"data": base64.b64encode(self.pdf_bytes).decode("ascii")}
 
 
 def _prepare_outline_fakes(monkeypatch, session):

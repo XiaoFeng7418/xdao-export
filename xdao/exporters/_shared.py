@@ -1,12 +1,4 @@
-"""导出器公共基础：文本处理、文件名推导、图片解析。
-
-所有导出器（HTML / TXT / EPUB / Markdown）都复用这里的函数，
-避免同一套逻辑在多处实现后渐渐走样。
-
-目录与写权限那部分（``ensure_writable`` / ``can_write_dir`` /
-``choose_writable_dir`` 等）**不在这里实现**，而是住在 :mod:`xdao.paths`——
-它是基础设施，缓存层与自检层也要用；文件末尾只做同名转发，兼容既有导入写法。
-"""
+"""导出器共用的楼层筛选、文件命名、正文渲染和图片处理。"""
 
 from __future__ import annotations
 
@@ -22,62 +14,53 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from ..client import Post, XdaoClient
-from ._inline import InlineImage, InlineLink, InlinePart, _TAG_RE, external_href, inline_parts
+from ..client import Post, XdaoClient, XdaoError
+from ._inline import InlineImage, InlineLink, InlinePart, _BODY_START, _TAG_RE, external_href, inline_parts
 
 # 先筛出可能含图的楼层，不为长正文和内嵌图片创建整份小写副本。
 _IMAGE_START = re.compile(r"<img", re.IGNORECASE | re.ASCII)
 
-# 文件名里 Windows 不允许出现的字符。
+MAX_STEM_LENGTH = 80
 _ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|]')
-# 控制字符（含 \x00）也不能进文件名：NTFS 会拒，或者在不同工具里表现不一。
 _CONTROL_FILENAME_CHARS = re.compile(r"[\x00-\x1f\x7f]")
-# Windows 的设备名：叫这些名字的文件（无论有没有扩展名）都写不出来。
-# 标题恰好是「PRN」「COM1」这类时，导出会以 FileNotFoundError / FileExistsError
-# 收场且提示莫名其妙，所以在后面补一个下划线绕开。
+# Windows 也将上标数字 ¹、²、³ 识别为设备编号。
 _RESERVED_FILENAMES = {
     "CON", "PRN", "AUX", "NUL", "CLOCK$",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
     *(f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "¹²³"),
 }
-# 一句话的结束符，中英文都要覆盖。
 _SENTENCE_SPLIT = re.compile(r"[\n。！？!?]")
-# 兼容接口 markdown_images_to_xhtml 识别独立的 Markdown 图片行。
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((?:<([^<>\n]+)>|([^)]+))\)")
 
 
 def plain_text(value: str) -> str:
-    """去掉真实 HTML 标记，保留字面尖括号；``<br>`` 视为换行。"""
+    """移除 HTML 标签，保留正文中的尖括号，将 <br> 转为换行。"""
+    if "<" in value and _BODY_START.search(value):
+        return "".join(part for part in inline_parts(value, links=False) if isinstance(part, str)).strip()
     value = _TAG_RE.sub(lambda match: "\n" if match["tag"].lower() == "br" else "", value)
     value = html_lib.unescape(value)
     return value.strip()
 
 
 def sanitize_filename(name: str, fallback: str = "xdao-thread") -> str:
-    """把任意字符串规整成安全的 Windows 文件名（不含扩展名）。
-
-    除了替换 ``\\ / : * ? " < > |``，还挡掉控制字符（``\\x00`` 会让 ``open()``
-    直接抛 ``ValueError``）和 ``CON`` / ``PRN`` / ``COM1`` 这类设备名（标题恰好
-    叫这些时文件写不出来）。改名只在真的撞上时才发生，普通标题逐字不变。
-    """
+    """按 Windows 文件名规则清理并截短名称，结果为空时使用 fallback。"""
     cleaned = _ILLEGAL_FILENAME_CHARS.sub("_", _CONTROL_FILENAME_CHARS.sub("_", name)).strip()
     cleaned = cleaned.strip(" .")
-    if len(cleaned) > 80:
-        cleaned = cleaned[:80].strip(" .")
-    # Windows 会把 NUL.txt / NUL.tar.gz 同样解析成 NUL 设备；下划线必须
-    # 放在第一个点之前，附加到整个名字末尾（NUL.txt_）仍会写进设备。
+    if len(cleaned) > MAX_STEM_LENGTH:
+        cleaned = cleaned[:MAX_STEM_LENGTH].strip(" .")
+    # Windows 仍将 NUL.tar.gz 识别为设备名，须在第一个点之前加下划线。
     stem, dot, suffix = cleaned.partition(".")
     if stem.rstrip(" ").upper() in _RESERVED_FILENAMES:
-        cleaned = (stem.rstrip(" ") + "_" + dot + suffix)[:80].rstrip(" .")
+        cleaned = (stem.rstrip(" ") + "_" + dot + suffix)[:MAX_STEM_LENGTH].rstrip(" .")
     return cleaned or fallback
 
 
 def render_filename(template: str | None, thread: "ThreadData", fallback: str) -> str:
-    """按模板渲染文件名主体（不含扩展名）。
+    """按模板生成文件名主体，模板缺失或格式有误时使用默认名称。
 
-    可用占位符：``{title}`` 标题、``{id}`` 串号、``{date}`` 导出日期（YYYYMMDD）、
-    ``{po}`` PO 饼干、``{count}`` 楼层数。模板为空或渲染失败时回退到默认标题推导。
+    {title} 为默认名称，{id} 为串号，{date} 为导出日期（YYYYMMDD），
+    {po} 为 PO 饼干，{count} 为筛选前的楼层数。
     """
     if not template:
         return fallback
@@ -92,20 +75,21 @@ def render_filename(template: str | None, thread: "ThreadData", fallback: str) -
             count=len(thread.posts),
         )
     except (KeyError, IndexError, ValueError):
-        # 模板写错不该导致导出失败，静默回退。
         return fallback
     return sanitize_filename(rendered) or fallback
 
 
 @dataclass
 class ThreadData:
-    """一个串的完整数据。"""
+    """一个串的元数据和已抓取的楼层。"""
 
     thread_id: int
     title: str
     po_hash: str
     posts: list[Post]
     site: str = "xdao"
+    # 缺页或提前结束时另存。用户指定的范围已全部抓完时沿用正常文件名。
+    has_failed_pages: bool = False
 
     @property
     def reply_count(self) -> int:
@@ -113,7 +97,7 @@ class ThreadData:
         return max(0, len(self.posts) - 1)
 
     def is_po_post(self, post: Post) -> bool:
-        """主帖本身，或与发串人同一饼干，都算 PO。"""
+        """主帖和使用同一 PO 饼干的回复均视为 PO 发言。"""
         return bool(post.is_po or (self.po_hash and post.user_hash == self.po_hash))
 
     def filter_posts(
@@ -121,12 +105,7 @@ class ThreadData:
         scope: str = "all",
         include_hashes: list[str] | None = None,
     ) -> list[Post]:
-        """按范围筛选楼层。
-
-        - ``scope="all"``：全部楼层；``scope="po"``：仅 PO（主帖始终保留）。
-        - ``include_hashes``：非空时只保留这些饼干的楼层；此时主帖也遵守该筛选，
-          因为它同样属于某个饼干。
-        """
+        """指定饼干时只保留匹配的楼层，主帖也参与筛选。未指定时按 scope 选择全部或仅 PO。"""
         wanted = {h.strip() for h in include_hashes or [] if h and h.strip()}
         selected: list[Post] = []
         for post in self.posts:
@@ -139,7 +118,7 @@ class ThreadData:
 
 
 def derive_filename(thread: ThreadData) -> str:
-    """默认文件名推导：优先标题，无标题时取第一楼正文的第一句话。"""
+    """优先使用标题。无标题时依次尝试各楼首句，均为空则使用串号。"""
     title = plain_text(thread.title)
     if title and title not in ("无标题",):
         return title
@@ -177,7 +156,7 @@ def resolve_image_url(client: XdaoClient, src: str) -> str:
 
 
 def iter_post_image_urls(client: XdaoClient, post: Post, *, include_data: bool = True) -> list[str]:
-    """按出现顺序去重。下载队列排除已有数据的图片，TXT 仍保留全部地址。"""
+    """先列附件再列正文图片，按地址去重。预取时可排除已内嵌的图片。"""
     urls: list[str] = []
     urls.extend(attachment_image_urls(client, post))
     content = post.content or ""
@@ -198,7 +177,7 @@ def iter_post_image_urls(client: XdaoClient, post: Post, *, include_data: bool =
 
 
 def attachment_image_urls(client: XdaoClient, post: Post) -> list[str]:
-    """Return normalized attachment URLs, with the legacy single-image fallback."""
+    """按顺序返回附件地址。没有图片列表时使用单图字段 img 和 ext。"""
     normalized = getattr(post, "images", None) or []
     if normalized:
         urls = [image.url for image in normalized if image.url]
@@ -213,7 +192,7 @@ def attachment_image_urls(client: XdaoClient, post: Post) -> list[str]:
 
 
 def attachment_image_url(client: XdaoClient, post: Post) -> str:
-    """Compatibility helper returning the first attachment, or an empty string."""
+    """返回首个附件地址，无附件时返回空字符串。"""
     urls = attachment_image_urls(client, post)
     return urls[0] if urls else ""
 
@@ -233,12 +212,12 @@ def merged_prefixes(threads: list[ThreadData]) -> list[str]:
     return prefixes
 
 
-# 超过常规串号长度的数字按正文保留，不只取前几位拼成另一个楼层。
+# 超过 20 位的数字保留为正文，避免截取前缀后链接到其他楼层。
 _REFERENCE_RE = re.compile(r">>(?:No|Po)\.([0-9]{1,20})(?![0-9])")
 
 
 def render_reference_html(text: str, href_for_id) -> str:
-    """Escape text while turning normalized references into local links."""
+    """转义 HTML 正文，为有目标地址的楼层引用添加链接。"""
     result: list[str] = []
     previous = 0
     for match in _REFERENCE_RE.finditer(text):
@@ -255,7 +234,7 @@ def render_reference_html(text: str, href_for_id) -> str:
 
 
 def render_reference_markdown(text: str, href_for_id=None) -> str:
-    """Link normalized references when their target is present in the export."""
+    """将楼层引用转为 Markdown 链接，未指定地址解析函数时使用本地锚点。"""
 
     if href_for_id is None:
         def href_for_id(post_id):
@@ -275,7 +254,7 @@ def render_reference_markdown(text: str, href_for_id=None) -> str:
 
 
 def fetch_image(client: XdaoClient, url: str) -> bytes | None:
-    """下载图片，失败返回 None（导出流程绝不因单张图片中断）。"""
+    """下载外部图片。地址为空、图片已内嵌或下载失败时返回 None。"""
     if not url or is_data_uri(url):
         return None
     try:
@@ -284,7 +263,7 @@ def fetch_image(client: XdaoClient, url: str) -> bytes | None:
         return None
 
 
-#: 并发下载图片的线程数。图片是「慢、可重试、互不依赖」的，串行下会慢好几倍。
+#: 默认图片下载线程数。
 IMAGE_WORKERS = 6
 
 
@@ -298,26 +277,17 @@ def download_images(
     batch_size: int | None = None,
     after_batch=None,
 ) -> None:
-    """并发下载一批图片，附带进度与取消检查。
+    """分批并发下载图片，在每次调用 fetch 前检查取消请求。
 
-    HTML / EPUB / Markdown 目录模式原来各写了一份同样的循环（线程池 + 每 10%
-    报一句 + 取消检查），一处改了三处得跟着改。这里收成一份：
-
-    - ``fetch(url)`` 在下载线程里跑，自己负责把结果存进各自的缓存；
-    - ``check_cancel()`` 也在下载线程里调，抛出的异常由 ``executor.map``
-      带回调用方（取消能立刻生效，不必等主线程走到下一个检查点）；
-    - 进度按「已下好的张数」报，顺序无关，所以日志可能比串行时乱一点，
-      但成品不受影响（落盘仍由各调用方按正文顺序决定）。
+    工作线程调用 fetch 保存下载结果，并按完成数报告进度。
+    每批完成后，调用线程按输入顺序将这批地址交给 after_batch。
     """
-    # 签名写的是 Iterable，实现要用 len() 与 executor.map，所以先落地成列表：
-    # 生成器进来也不会在 len() 上炸掉（三个调用方目前都传列表，这是兜底）。
     queue = list(urls)
     total = len(queue)
     if not total:
         return
     notify(f"正在下载 {total} 张图片…")
-    # 每完成约 10% 报一次：从「正在下载 N 张」到结束之间原来一句话都没有，
-    # 图多的串看着像卡住了。步长取整且至少 1，短列表也不会刷屏。
+    # 图片较多时约每完成 10% 报告一次进度。
     step = max(1, total // 10)
     lock = threading.Lock()
     done = 0
@@ -343,7 +313,7 @@ def download_images(
 
 
 def guess_mime(url: str, data: bytes | None = None) -> str:
-    """判断图片 MIME：优先看魔数，其次看扩展名。"""
+    """按文件头、扩展名的顺序判断图片类型，无法识别时默认按 JPEG 处理。"""
     if data:
         if data[:3] == b"\xff\xd8\xff":
             return "image/jpeg"
@@ -375,13 +345,13 @@ _MIME_EXT = {
 
 
 def mime_to_ext(mime: str) -> str:
-    """MIME 对应的文件扩展名。"""
+    """返回 MIME 类型对应的扩展名，未知类型默认使用 .jpg。"""
     return _MIME_EXT.get(mime, ".jpg")
 
 
 @dataclass
 class _ImageCandidates:
-    """同词根、格式、长度的图片。只有撞名时才为旧文件分块计算摘要。"""
+    """按文件名主体、扩展名和字节数分组的图片候选。"""
 
     pending: list[Path] = field(default_factory=list)
     indexed: dict[bytes, Path] = field(default_factory=dict)
@@ -390,7 +360,7 @@ class _ImageCandidates:
         if len(self.pending) == 1 and not self.indexed:
             candidate = self.pending[0]
         else:
-            # 批量同名 URL 时每个旧文件只建一次索引，避免每张图都重读所有候选。
+            # 多个候选共用摘要索引，避免每次查找都重读全部文件。
             while self.pending:
                 path = self.pending.pop()
                 try:
@@ -402,7 +372,7 @@ class _ImageCandidates:
                 except OSError:
                     continue
             candidate = self.indexed.get(hashlib.sha256(data).digest())
-        # 即使摘要命中也要复核当前文件，不能让离线文档引用被替换的图片。
+        # 索引建立后文件可能已被替换，复用前需逐字节核对。
         return candidate if candidate and _same_file_bytes(candidate, data) else None
 
 
@@ -422,34 +392,46 @@ def _same_file_bytes(path: Path, data: bytes) -> bool:
         return False
 
 
+def image_folder_available(folder: Path) -> bool:
+    """HTML 和 Markdown 可以共用目录，但不能沿链接写进其他位置。"""
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return True
+    # Windows 的目录联接可能同时带有普通目录属性。
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 class ImageFolderWriter:
-    """把图片写进成品旁边的同名目录（「存到同名目录」模式）。
+    """为 HTML 和 Markdown 写入同名图片目录，失败时保留外链并记录地址。"""
 
-    HTML 与 Markdown 共用这一份：文件名规则、重名处理、相对路径转义都相同，
-    分成两份实现迟早走样。写盘失败不抛异常（导出不能因为一张图中断），
-    只记进 :attr:`missing`，调用方收尾时汇总一句。
-    """
-
-    #: 日志里逐张列出失败图片的上限，超过就只报总数。
+    #: 超出逐张记录的上限后，汇总失败总数和前三个地址。
     MAX_MISSING_LOGS = 10
 
     def __init__(self, notify) -> None:
         self._notify = notify
         self.directory: Path | None = None
+        self._monitored = False
         self.relative = ""
         self._names: set[str] = set()
         self._files_by_stem: dict[tuple[str, str, int], _ImageCandidates] = {}
         self._serial = 0
-        #: url -> 图片字节；``None`` 表示下不到（预取试过一次就不再重试）。
+        #: 按地址暂存下载结果，None 表示下载失败。
         self._data: dict[str, bytes | None] = {}
-        #: url -> 正文里要写的相对路径：同一张图出现多次只落一个文件。
+        #: 同一文档内复用图片相对路径，空字符串表示本次保存失败。
         self._paths: dict[str, str] = {}
-        #: 没写成功的图片地址（下载失败或写盘失败），按出现顺序。
+        #: 按首次记录的顺序保存下载或写入失败的地址。
         self.missing: list[str] = []
+        self.saved_files: dict[str, tuple[int, int]] = {}
 
-    def prepare(self, path: Path) -> None:
-        """按成品路径定下图片目录：``成品.md`` → ``成品.files/``。"""
-        folder = path.with_name(path.stem + ".files")
+    def prepare(self, path: Path, *, watch_path: Path | None = None) -> None:
+        """根据最终文档路径确定同名 .files 目录，索引已有图片。"""
+        self._monitored = watch_path is not None
+        folder = (watch_path or path).with_suffix(".files")
+        if self._monitored and not image_folder_available(folder):
+            raise XdaoError("配图目录已变更，本次未导出。请检查目录后重试。")
         self.directory = folder
         self.relative = folder.name
         self._names.clear()
@@ -458,6 +440,7 @@ class ImageFolderWriter:
         self._data.clear()
         self._paths.clear()
         self.missing.clear()
+        self.saved_files.clear()
         try:
             for item in folder.iterdir():
                 self._names.add(item.name.casefold())
@@ -470,7 +453,7 @@ class ImageFolderWriter:
         except FileNotFoundError:
             pass
         except OSError:
-            # exclusive create in write() remains the final guard if listing fails.
+            # 目录读取失败时仍以独占创建防止覆盖。
             pass
 
     def finish(self) -> None:
@@ -491,12 +474,7 @@ class ImageFolderWriter:
         check_cancel=None,
         workers: int = 6,
     ) -> None:
-        """按有界批次并发下载并落盘，带进度与取消检查。
-
-        HTML 与 EPUB 早就这么下了；Markdown 的「存到同名目录」原先在渲染正文时
-        一张一张串行下，图多的串看起来像卡住，中途点取消也要等当前那张下完。
-        每批下载完成后按正文顺序落盘并释放字节，限制峰值内存且保持文件名顺序。
-        """
+        """按批次并发下载，按正文顺序写入并释放图片数据。"""
         wanted: list[str] = []
         seen: set[str] = set()
         for url in urls:
@@ -524,7 +502,7 @@ class ImageFolderWriter:
 
     @property
     def enabled(self) -> bool:
-        """有没有落盘位置（PDF 内存渲染、纯文本导出时是 False）。"""
+        """当前文档是否已指定图片目录。"""
         return self.directory is not None
 
     def _image_stem_suffix(self, url: str, data: bytes) -> tuple[str, str]:
@@ -542,15 +520,14 @@ class ImageFolderWriter:
 
     def _index_file(self, path: Path, size: int) -> None:
         stem, suffix = path.stem.casefold(), path.suffix.casefold()
-        # pic-7 可能是原名，也可能是 pic 撞名后的副本。只回溯最后一层，
-        # 兼容旧版跳号和原图自带编号的情况，如 pic-7-9。
+        # pic-7 可能是原名，也可能是 pic 的重名副本。保留两种索引，只去掉末尾一组序号。
         base, _, serial = stem.rpartition("-")
         numbered = base and serial.isascii() and serial.isdecimal() and not serial.startswith("0")
         for key in (stem, base) if numbered else (stem,):
             self._files_by_stem.setdefault((key, suffix, size), _ImageCandidates()).pending.append(path)
 
     def _next_name(self, stem: str, suffix: str) -> str:
-        """保留原名词根，按出现顺序分配不重名的文件名。"""
+        """优先使用原名，重名时在扩展名前追加序号。"""
         name = f"{stem}{suffix}"
         while name.casefold() in self._names:
             self._serial += 1
@@ -559,11 +536,10 @@ class ImageFolderWriter:
         return name
 
     def write(self, client: XdaoClient, url: str) -> str:
-        """下载并写盘，返回正文里该用的相对路径；失败返回空串。"""
+        """保存或复用图片并返回相对路径，失败时返回空字符串。"""
         if not url or self.directory is None:
             return ""
-        # 同一张图在多个楼层出现时只写一个文件、返回同一个相对路径：
-        # HTML 的图片缓存本来就是这么做的，Markdown 以前会写出「同名-1.jpg」这种副本。
+        # 同一地址在多个楼层出现时复用相对路径。
         if url in self._paths:
             return self._paths[url]
         data = self.fetch(client, url)
@@ -575,31 +551,43 @@ class ImageFolderWriter:
         stem, suffix = self._image_stem_suffix(url, data)
         try:
             target = self._store(stem, suffix, data)
+            if self._monitored:
+                self.saved_files[target.name] = (len(data), target.lstat().st_mtime_ns)
         except OSError:
             self._paths[url] = ""
             self.remember_missing(url, "图片存不进目录")
             return ""
         finally:
             self._data.pop(url, None)
-        # 相对地址一律用正斜杠；空格/中文按 URL 规则转义（Markdown 与浏览器都认）。
+        # HTML 和 Markdown 共用相对 URL，保留路径分隔符并转义文件名。
         value = urllib.parse.quote(f"{self.relative}/{target.name}", safe="/")
         self._paths[url] = value
         return value
 
     def _store(self, stem: str, suffix: str, data: bytes) -> Path:
         assert self.directory is not None
-        candidates = self._files_by_stem.get((stem.casefold(), suffix.casefold(), len(data)))
-        if candidates:
-            identical = candidates.find(data)
-            if identical is not None:
-                return identical
+        stems = [stem]
+        if self._monitored:
+            if not image_folder_available(self.directory):
+                raise XdaoError("配图目录已变更，本次未导出。请检查目录后重试。")
+            # 目录可能由多份文档共用，补图顺序改变时不能借用另一张缺图的文件名。
+            # 已存在的旧版图片仍可按原名匹配，复用前逐字节验证。
+            digest = hashlib.sha256(data).hexdigest()[:24]
+            stem = f"{stem[:MAX_STEM_LENGTH - 25]}-{digest}"
+            stems.insert(0, stem)
+        for name in stems:
+            candidates = self._files_by_stem.get((name.casefold(), suffix.casefold(), len(data)))
+            if candidates:
+                identical = candidates.find(data)
+                if identical is not None:
+                    return identical
         self.directory.mkdir(parents=True, exist_ok=True)
         while True:
             target = self.directory / self._next_name(stem, suffix)
             try:
                 handle = target.open("xb")
             except FileExistsError:
-                # prepare() 之后别的导出任务可能刚好写了同名文件。
+                # 扫描目录后，其他任务可能已写入同名文件。
                 if _same_file_bytes(target, data):
                     self._index_file(target, len(data))
                     return target
@@ -608,7 +596,7 @@ class ImageFolderWriter:
                 with handle:
                     handle.write(data)
             except OSError:
-                # 仅清理本次独占创建、未完整写入的文件，不能删掉撞名的旧文件。
+                # 只删除本次独占创建且未写完的文件。
                 with suppress(OSError):
                     target.unlink()
                 raise
@@ -616,7 +604,7 @@ class ImageFolderWriter:
             return target
 
     def fetch(self, client: XdaoClient, url: str) -> bytes | None:
-        """取图片字节：预取过的直接用缓存，没预取过的现下（失败也记下来不重试）。"""
+        """优先复用尚未写入的下载结果，包括失败记录。"""
         if url in self._data:
             return self._data[url]
         data = fetch_image(client, url)
@@ -631,7 +619,7 @@ class ImageFolderWriter:
             self._notify(f"{reason}，已保留链接：{url}")
 
     def report(self, *, embedded: bool = False) -> None:
-        """失败超过上限时收尾汇总一句，免得日志里刷满逐条记录。"""
+        """缺图数超过逐张记录的上限时补充汇总。"""
         count = len(self.missing)
         if count <= self.MAX_MISSING_LOGS:
             return
@@ -644,7 +632,7 @@ class ImageFolderWriter:
 
 
 def collapse_blank_lines(text: str) -> str:
-    """把 3 个以上连续空行折叠成 2 个，并去掉首尾空白。"""
+    """连续换行最多保留两个，并去掉首尾空白。"""
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -691,7 +679,7 @@ def render_inline_content(
     reference_link=None,
     external_links: bool | None = None,
 ) -> str:
-    """把一楼正文渲染为 Markdown。站内引用按实际导出的楼层生成。"""
+    """将楼层正文渲染为 Markdown。提供 reference_link 时为楼层引用添加链接。"""
     parts: list[str] = []
     if external_links is None:
         external_links = reference_link is None
@@ -766,7 +754,7 @@ def render_xhtml_parts(parts: Iterable[InlinePart], image_attr, reference_link=N
 
 
 def markdown_images_to_xhtml(text: str, image_attr, reference_link=None) -> str:
-    """兼容已有调用方，显式转换独占一行的 Markdown 图片。"""
+    """将独占一行的 Markdown 图片转换为 XHTML 图片，其他行按正文处理。"""
     parts: list[InlinePart] = []
     for line in text.split("\n"):
         match = _MD_IMAGE_RE.fullmatch(line.strip())
@@ -779,18 +767,12 @@ def markdown_images_to_xhtml(text: str, image_attr, reference_link=None) -> str:
 
 
 def output_path(output_dir: Path, name: str, suffix: str) -> Path:
-    """拼出导出文件路径，文件名安全化后加上扩展名。"""
+    """清理文件名并追加扩展名，返回导出路径。"""
     return Path(output_dir) / (sanitize_filename(name) + suffix)
 
 
-# ---------------------------------------------------------------------------
-# 目录与写权限（能不能写、写不进去怎么兜底）已搬到 ``xdao/paths.py``。
-# 2026-10-07 架构评审：缓存层与自检层不该为了探一次目录去依赖「导出格式」子包，
-# ``cache.py`` 与 ``preflight.py`` 现在直接 ``from ..paths import …``；
-# 这里保留同名转发，只为兼容既有的导入写法（测试与文档里仍有
-# ``xdao.exporters._shared.PROBE_NAME`` 这类引用）。
-# ---------------------------------------------------------------------------
-from ..paths import (  # noqa: E402, F401  （转发，真源在 xdao/paths.py）
+# 兼容从本模块导入目录检查工具的调用方。
+from ..paths import (  # noqa: E402, F401
     CLASSIC_BLOCK_HINT,
     PROBE_ALT_NAME,
     PROBE_NAME,

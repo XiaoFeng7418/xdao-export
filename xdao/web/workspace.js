@@ -1,10 +1,17 @@
-// Only a small set of named commands ever crosses the native boundary.
 async function request(action, data = {}) {
   const reply = await window.pywebview.api.desktop(action, data);
-  if (reply.error) throw Error(reply.error);
+  if (reply.error) {
+    const cutoff = $("#export").elements.until_thread_id;
+    if (reply.field === "until_thread_id" && cutoff.value === data.options?.until_thread_id) {
+      cutoff.setCustomValidity(reply.error);
+      showActiveOptions();
+      focusRange(cutoff);
+    }
+    throw Error(reply.error);
+  }
   return reply.result;
 }
-const report = error => notify(error.message || "桌面操作未完成。");
+const report = error => notify(error.message || "操作未完成，请重试。");
 function bind(id, handler) {
   $("#" + id).onclick = async event => {
     event.preventDefault();
@@ -16,6 +23,7 @@ function values(form) {
   for (const input of $(form).elements) {
     if (!input.name || input.type === "radio" && !input.checked) continue;
     if (input.type === "checkbox") result[input.name] = input.checked;
+    else if (input.name === "max_pages") result[input.name] = pageLimit(input);
     else if (input.type === "number" && !input.name.startsWith("pdf_")) result[input.name] = Number(input.value);
     else result[input.name] = input.value;
   }
@@ -77,39 +85,108 @@ function appendLog(events) {
   while (list.children.length > 500) list.firstChild.remove();
   if (pinned) list.scrollTop = list.scrollHeight;
 }
-function lock(active) {
-  for (const id of ["start","import","preview","watch","folder","settings","account","open"]) {
+function disableControls(active) {
+  for (const id of ["start","import","preview","watch","folder","settings","account","open","login","relogin","classic","save","cacheFolder"]) {
     $("#"+id).disabled = active;
   }
-  $("#cancel").hidden = !active;
-  $("#cancel").disabled = false;
+}
+function lock(active) {
+  disableControls(active);
+  $("#cancel").hidden = $("#cancel").disabled = true;
   $("progress").hidden = !active;
 }
 let prefs;
 let revision = 0;
+let retry = null;
+let pendingCancel = null;
+function checkRetryTarget() {
+  if (!retry) return;
+  if (retry.text === $("#thread").value && retry.cutoff === $("#export").elements.until_thread_id.value) return;
+  $("#relogin").hidden = true;
+  $("output").textContent = "上次导出 · " + retry.message;
+  retry = null;
+}
+function showAccount() {
+  const label = prefs.temporary_login ? "本次登录" : prefs.signed_in ? "已配置登录" : "登录 X 岛";
+  $("#account").replaceChildren(icon("person"),label);
+  $("#account").title = prefs.signed_in ? "重新登录 X 岛" : "打开 X 岛登录窗口";
+  $("#login").replaceChildren(icon("person"),prefs.signed_in ? "重新登录 X 岛" : "登录 X 岛");
+}
+async function login() {
+  if ($("#account").disabled) return;
+  disableControls(true);
+  $("#theme").disabled = true;
+  try {
+    const status = await request("login");
+    if (!status) return;
+    Object.assign(prefs,status);
+    showAccount();
+    invalidate();
+    if (!$("#relogin").hidden) {
+      $("#relogin").hidden = true;
+      focusReader(false);
+      $("output").textContent = retry.message + "。请核对选项，在同一窗口点「开始导出」重试。";
+    }
+    notify(status.temporary_login ? "本次登录仅在当前窗口有效" : "饼干已用明文保存在本机");
+  } finally {
+    disableControls(false);
+    $("#theme").disabled = false;
+  }
+}
 function invalidate() {
   revision++;
+  checkRetryTarget();
   if (reading) showPreview(null);
 }
 function payload() {
+  showActiveOptions();
+  const invalid = $("#advanced input:invalid");
+  if (invalid) {
+    focusRange(invalid);
+    throw Error(invalid.validationMessage);
+  }
   return {text:$("#thread").value,options:values("#export")};
+}
+async function beginTask(kind, data) {
+  dismissNotice();
+  const status = $("#status"), output = $("output"), relogin = $("#relogin");
+  const previous = {hidden:status.hidden, message:output.textContent, level:output.dataset.level,
+    reloginHidden:relogin.hidden, retry};
+  retry = null;
+  relogin.hidden = true;
+  status.hidden = false;
+  delete output.dataset.level;
+  output.textContent = "正在准备…";
+  $("progress").removeAttribute("value");
+  try {
+    const result = await request(kind,data);
+    if (!result?.started) throw Error("任务未启动，请重试。");
+  } catch (error) {
+    status.hidden = previous.hidden;
+    output.textContent = previous.message;
+    if (previous.level) output.dataset.level = previous.level;
+    relogin.hidden = previous.reloginHidden;
+    retry = previous.retry;
+    checkRetryTarget();
+    throw error;
+  }
 }
 async function start(kind) {
   if ($("#start").disabled) return;
   const watching = kind === "once" || kind === "watch";
+  const data = watching
+    ? {options:{...values("#watches"),use_cache:$("[name=use_cache]").checked}}
+    : payload();
   if (!$(watching ? "#watches" : "#export").reportValidity()) return;
-  const data = watching ? {options:values("#watches")} : payload();
   const version = revision;
   lock(true);
   try {
-    await request(kind,data);
+    await beginTask(kind,data);
     $("#monitor").close();
     tab(kind !== "preview");
     if (kind === "preview") showPreview(null);
-    $("#status").hidden = false;
-    $("output").textContent = "正在准备…";
     $("#cancel").textContent = kind === "watch" ? "停止监控" : "取消";
-    $("progress").removeAttribute("value");
+    $("#cancel").hidden = $("#cancel").disabled = false;
     let after = 0;
     for (;;) {
       const state = await request("poll", {after});
@@ -123,20 +200,35 @@ async function start(kind) {
         $("[name=page_workers]").value = state.workers;
       }
       $("output").textContent = state.running && $("#cancel").disabled
-        ? "正在停止，请等待当前操作结束…" : state.message;
+        ? "正在停止…" : state.message;
       if (state.total) {
         $("progress").max = state.total;
         $("progress").value = state.done;
       }
       if (!state.running) {
-        if (state.preview && !state.cancelled && revision === version) showPreview(state.preview);
-        if (kind === "preview" && !state.failed) $("#status").hidden = true;
+        if (kind === "export" && state.suggest_login && !state.cancelled && !state.failed) {
+          retry = {text:data.text,cutoff:data.options.until_thread_id,message:state.message};
+          $("#relogin").hidden = false;
+          checkRetryTarget();
+        }
+        if (state.failed) $("output").dataset.level = "error";
+        else if (state.incomplete || state.warning) $("output").dataset.level = "warn";
+        if (kind === "preview" && !state.failed && !state.cancelled) {
+          if (state.preview && revision === version) showPreview(state.preview);
+          $("#status").hidden = true;
+        }
         if (state.failed) tab(true);
         break;
       }
       await new Promise(resolve => setTimeout(resolve,kind === "watch" ? 900 : 220));
     }
   } finally {
+    // 取消命令作用于当前任务。等它返回后再开放启动入口，避免误停下一项。
+    if (pendingCancel) {
+      $("#cancel").hidden = $("progress").hidden = true;
+      await pendingCancel;
+      pendingCancel = null;
+    }
     lock(false);
   }
 }
@@ -148,8 +240,12 @@ async function connect() {
   formatChanged();
   destination(initial.directory);
   listTargets(initial.targets);
+  if (initial.note) {
+    appendLog([[0, new Date().toLocaleTimeString(), "warn", initial.note]]);
+    notify(initial.note);
+  }
   $("#version").textContent = `X岛串导出 · v${initial.version}`;
-  $("#account").replaceChildren(icon("person"),prefs.signed_in ? "已登录" : "未登录");
+  showAccount();
   $("#thread").oninput = invalidate;
   for (const name of ["scope","include_hashes","until_thread_id"]) $(`[name=${name}]`).oninput = invalidate;
   $("#preferences").onclose = () => populate("#prefs",{...prefs,appearance:mode});
@@ -171,7 +267,8 @@ async function connect() {
   });
   bind("folder",async () => destination(await request("folder")));
   bind("open",() => request("open"));
-  for (const id of ["classic","account"]) bind(id,() => request("classic"));
+  bind("classic",() => request("classic"));
+  for (const id of ["account","login","relogin"]) bind(id,login);
   bind("import",async () => {
     const text = await request("import");
     if (text) {
@@ -185,14 +282,16 @@ async function connect() {
   bind("add",() => editList("add",payload()));
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
-  bind("cancel",async () => {
-    $("#cancel").disabled = true;
-    try {
-      await request("cancel");
-    } catch (error) {
-      $("#cancel").disabled = false;
-      throw error;
-    }
+  bind("cancel",() => {
+    const button = $("#cancel");
+    if (button.hidden || button.disabled) return;
+    button.disabled = true;
+    pendingCancel = request("cancel").catch(error => {
+      if (button.hidden) return;
+      button.disabled = false;
+      report(error);
+    });
+    return pendingCancel;
   });
   lock(false);
 }

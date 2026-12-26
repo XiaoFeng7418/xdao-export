@@ -33,7 +33,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from make_release import ApiError, gh_token, parse_sidecar, request_json, request_text  # noqa: E402
 from push_via_api import find_pushed_prefix, local_commits, remote_chain  # noqa: E402
 from repo_info import expected_description, expected_topics  # noqa: E402
-# 附件名的后缀与 git 子进程封装的真源都在 xdao/ 下（后缀原先在本脚本里手抄了两遍）。
 from xdao.appinfo import SIDECAR_SUFFIX, asset_name, read_version  # noqa: E402
 from xdao.github_api import git_in  # noqa: E402
 
@@ -41,8 +40,7 @@ OK = "✓"
 WARN = "!"
 BAD = "✗"
 
-# `push_via_api.remote_chain()` 一次只往回取这么多条远端提交（每条一个 API 请求）。
-# 本地历史比它长时，远端链的窗口装不下最早的提交，靠比对链就判断不了同步状态。
+# 与 push_via_api.remote_chain() 的查询上限保持一致，每个远端提交需单独请求。
 REMOTE_CHAIN_LIMIT = 100
 
 
@@ -239,11 +237,8 @@ def main(argv: list[str]) -> int:
     report.add(OK if license_id else WARN, "设置", f"许可：{license_id or '未识别'}")
 
     # ---------- 2. 提交同步状态 ----------
-    #
-    # 别只靠 API 走远端历史：remote_chain 一次只取最近 100 条，本地提交数一超过它，
-    # 「最早的本地提交在不在远端链里」就永远找不到 → find_pushed_prefix 返回 0，
-    # 于是整份历史被报成「都没推送」（2026-10-01 本地到第 102 个提交时真的发生了）。
-    # 先比 HEAD，再用本地的 git 判断祖先关系；只有本地没有远端那个对象时才回退到 API。
+    # 先比较分支顶端，再用本地 Git 列出未推送的提交，查询失败时才读取远端历史。
+    # 若查询窗口已满且缺少本地最早的提交，无法仅凭前缀匹配判断同步状态。
     ref = request_json("GET", f"/repos/{args.repo}/git/ref/heads/{branch}", token)
     remote_head = ref["object"]["sha"]
     commits = local_commits()
@@ -288,7 +283,7 @@ def main(argv: list[str]) -> int:
     only_remote = sorted(set(theirs) - set(mine))
     changed = sorted(k for k in set(mine) & set(theirs) if mine[k] != theirs[k])
     if not mine:
-        # 空集合和「一致」是两回事：读不到本地树时必须说没查成，不能报「逐文件一致（0 个文件）」。
+        # 本地树为空时无法验证逐文件一致性。
         report.add(BAD, "文件", "本地树是空的（git ls-tree 没读到文件），这一项没查成")
     elif not (only_local or only_remote or changed):
         report.add(OK, "文件", f"本地与远端逐文件一致（{len(mine)} 个文件）")
@@ -324,7 +319,7 @@ def main(argv: list[str]) -> int:
     if latest:
         tag = latest["tag_name"].lstrip("v")
         if not version:
-            # 上面已经报过「读不到」，这里别再补一句「一致」——那会变成自相矛盾的假绿灯。
+            # 已报告本地版本读取失败，跳过版本比对。
             pass
         elif tag != version:
             report.add(WARN, "版本", f"代码里是 {version}，最新 Release 是 {latest['tag_name']}")
@@ -332,8 +327,7 @@ def main(argv: list[str]) -> int:
             report.add(OK, "版本", f"{version} 与最新 Release {latest['tag_name']} 一致")
 
         # ---------- 6. 附件检查 ----------
-        # v0.5.1 起只发免安装包：单文件版的启动器在中文路径下会直接打不开
-        # （Could not create temporary directory!），且这取决于用户把文件放哪儿。
+        # 单文件版启动器在中文路径下可能无法创建临时目录，因此要求发布免安装包。
         names = [a["name"] for a in latest.get("assets", [])]
         has_zip = any(n.endswith(".zip") for n in names)
         has_exe = any(n.endswith(".exe") for n in names)
@@ -343,9 +337,7 @@ def main(argv: list[str]) -> int:
             report.add(BAD, "发布", "最新 Release 没有免安装包，受限环境下用户会打不开")
         if has_exe:
             report.add(WARN, "发布", "还带着单文件版（exe）——它在中文路径下打不开，建议撤掉")
-        # 校验附件（v0.13.28 起）：用户拿到包只能靠它对一遍完整性。所以不只「有没有」，
-        # 还要把附件里那串跟 GitHub 记的 digest 对一遍 —— 挂着一份和 zip 不配套的
-        # .sha256，比不挂更坏：用户照它核对会以为下载坏了。
+        # 将 .sha256 中的校验值与 GitHub 为 ZIP 文件记录的 digest 比对，避免误用其他版本的校验文件。
         zip_asset = next((a for a in latest.get("assets", []) if a["name"].endswith(".zip")), None)
         sidecar = next(
             (a for a in latest.get("assets", []) if a["name"].endswith(SIDECAR_SUFFIX)), None

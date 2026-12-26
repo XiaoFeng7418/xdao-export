@@ -1,11 +1,10 @@
-"""Windows desktop host. Import pywebview only after the CLI dispatch is complete."""
+"""Windows 桌面入口。仅在确定要打开工作区后导入 pywebview。"""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
-import os
 import shutil
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from pathlib import Path
 
 from ..appinfo import WINDOW_TITLE
 from ..dwm import style_frame
+from . import probe_marker
 from .bridge import identify
 
 ASSETS = Path(__file__).resolve().parents[1] / "web"
@@ -27,8 +27,11 @@ PALETTES = {
 
 
 def document() -> str:
-    """Inline trusted, packaged assets only. NavigateToString needs no listening socket."""
+    """只内联随程序分发的资源，使用 NavigateToString 加载，无需监听端口。"""
+    from ..cache import SAFETY_MAX_PAGES
+
     html = (ASSETS / "index.html").read_text(encoding="utf-8")
+    html = html.replace("{{max_pages}}", str(SAFETY_MAX_PAGES))
 
     def hashed(content: str) -> str:
         return base64.b64encode(hashlib.sha256(content.encode()).digest()).decode("ascii")
@@ -47,7 +50,7 @@ def document() -> str:
 
 
 def geometry(width: int, height: int) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Logical pixels. WinForms applies the monitor scale once when creating the window."""
+    """窗口尺寸使用逻辑像素，WinForms 创建窗口时负责缩放。"""
     available = max(1, width - 40), max(1, height - 80)
     initial = min(1160, available[0]), min(780, available[1])
     minimum = min(940, initial[0]), min(680, initial[1])
@@ -63,7 +66,7 @@ def _screen() -> tuple[int, int]:
 
 
 def navigation_guard(html: str):
-    # NavigateToString reports a data URI in NavigationStarting, then about:blank in the DOM.
+    # NavigateToString 触发 NavigationStarting 时使用 data URI，加载后文档地址变为 about:blank。
     expected = "data:text/html;charset=utf-8;base64," + base64.b64encode(html.encode()).decode("ascii")
 
     def guard(_sender, args):
@@ -73,26 +76,42 @@ def navigation_guard(html: str):
     return guard
 
 
+def _clear_runtime(root: Path, delays: tuple[float, ...]) -> bool:
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        try:
+            # 先清理未被占用的文件，目录仍存在时重试。
+            shutil.rmtree(root, ignore_errors=True)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+        try:
+            root.stat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            continue
+    return False
+
+
 @contextmanager
 def _runtime_storage():
-    """Keep each private WebView2 session in its own temporary directory."""
+    """每次启动 WebView2 都使用单独的临时目录。"""
     root = Path(tempfile.mkdtemp(prefix="xdao-web-"))
     try:
         yield root / "runtime"
     finally:
-        # WebView2 can hold a cache file briefly after the window has closed.
-        # Retry only this session; never hide a renderer exception on cleanup.
-        for delay in (0, 0.05, 0.15, 0.35, 0.65, 0.8):
-            if delay:
-                time.sleep(delay)
+        # WebView2 关闭后可能继续占用统计文件。前台重试间隔共 0.55 秒，后续重试放到后台。
+        if not _clear_runtime(root, (0, 0.05, 0.15, 0.35)):
             try:
-                shutil.rmtree(root)
-                break
-            except FileNotFoundError:
-                if not root.exists():
-                    break
-            except OSError:
-                continue
+                threading.Thread(
+                    target=_clear_runtime, args=(root, (0.65, 0.8, 1.25, 1.75, 2, 3)), daemon=False,
+                ).start()
+            except RuntimeError:
+                # 解释器退出时可能无法创建线程。
+                _clear_runtime(root, (0,))
 
 
 def _open(webview, probe: str) -> bool:
@@ -122,17 +141,27 @@ def _open(webview, probe: str) -> bool:
     def choose(action):
         types = webview.FileDialog
         kind = {"folder": types.FOLDER, "saveWatch": types.SAVE}.get(action, types.OPEN)
-        file_types = ("Text (*.txt)", "All (*.*)") if action == "import" else ("JSON (*.json)",)
+        file_types = ("文本文件 (*.txt)", "所有文件 (*.*)") if action == "import" else ("JSON (*.json)",)
         result = window.create_file_dialog(kind, directory=str(Path.home()),
                                            file_types=() if action == "folder" else file_types,
                                            save_filename=suggested_filename() if action == "saveWatch" else "")
         return result[0] if result else None
 
-    service = Service(settings, choose)
+    palette = settings.theme_name
+
+    def login(client, preferences):
+        from .login import open_login
+
+        return open_login(window.native, client, preferences, palette)
+
+    service = Service(settings, choose, login=login)
 
     def desktop(action, data):
         if action == "classic":
-            if not window.create_confirmation_dialog(WINDOW_TITLE, "切换到经典界面？未提交的输入不会保留。"):
+            message = "切换到经典版？当前清单和未保存的设置不会保留。"
+            if service.temporary_login:
+                message += "\n本次临时登录将结束，经典版会使用之前保存的设置。"
+            if not window.create_confirmation_dialog(WINDOW_TITLE, message):
                 return {"result": None}
         reply = service.command(action, data)
         if action == "classic" and service.switch_to_classic:
@@ -146,7 +175,7 @@ def _open(webview, probe: str) -> bool:
             if not service.busy:
                 service.closing = True
                 return True
-            if not service.closing and window.create_confirmation_dialog(WINDOW_TITLE, "停止当前任务并在收尾后退出？"):
+            if not service.closing and window.create_confirmation_dialog(WINDOW_TITLE, "停止当前任务并退出程序？"):
                 service.closing = True
                 service.task.stop.set()
 
@@ -183,8 +212,10 @@ def _open(webview, probe: str) -> bool:
             window.native.Close()
 
     def set_theme(mode):
+        nonlocal palette
         if not hwnd or not isinstance(mode, str) or mode not in PALETTES:
             return False
+        palette = mode
         bg, text, border = PALETTES[mode]
         style_frame(hwnd, sys.getwindowsversion().build, is_dark=mode == "dark",
                     bg=bg, text=text, border=border)
@@ -197,7 +228,7 @@ def _open(webview, probe: str) -> bool:
 
     def watchdog():
         if not closed.wait(25) and not ready.is_set():
-            failures.append("WebView2 未能完成界面初始化。")
+            failures.append("WebView2 加载工作区超时。")
             window.destroy()
 
     window.events.initialized += initialized
@@ -216,15 +247,13 @@ def _open(webview, probe: str) -> bool:
     if failures:
         raise RuntimeError(failures[0])
     if probe and not ready.is_set():
-        raise RuntimeError("界面在完成桥接前已关闭。")
+        raise RuntimeError("工作区尚未加载完成，窗口已关闭。")
     return service.switch_to_classic
 
 
 def run_desktop(*, automatic: bool = False) -> int:
-    """Explicit WebView requests and diagnostic probes must never silently start Tk."""
-    probe = os.environ.get("XDAO_DESKTOP_PROBE", "")
-    if len(probe) != 32 or not probe.isalnum():
-        probe = ""
+    """指定 WebView2 或运行启动诊断时，启动失败须直接报错。"""
+    probe = probe_marker()
     try:
         if sys.platform != "win32" or sys.version_info < (3, 11):
             raise RuntimeError("WebView2 桌面端需要 Windows 和 Python 3.11 或更高版本。")
@@ -234,7 +263,7 @@ def run_desktop(*, automatic: bool = False) -> int:
     except Exception as exc:
         if not automatic or probe:
             message = (f"桌面端启动失败：{exc}\n请检查 WebView2 Runtime 和 requirements/desktop.txt。"
-                       "\n将 XDAO_UI 设为 tk 可使用经典界面。")
+                       "\n将 XDAO_UI 设为 tk 可打开经典版。")
             if sys.stderr is not None:
                 print(message, file=sys.stderr)
             elif not probe and sys.platform == "win32":
@@ -244,7 +273,7 @@ def run_desktop(*, automatic: bool = False) -> int:
             return 1
         classic = True
         if sys.stderr is not None and not isinstance(exc, ModuleNotFoundError):
-            print(f"WebView2 不可用，正在打开经典界面（{type(exc).__name__}）。", file=sys.stderr)
+            print(f"WebView2 不可用，正在打开经典版（{type(exc).__name__}）。", file=sys.stderr)
     if classic:
         from ..gui import run
 

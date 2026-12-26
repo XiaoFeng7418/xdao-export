@@ -1,19 +1,7 @@
-"""``tools/gui_shot.py`` 的用例。
+"""使用模拟窗口、GDI 接口和时钟验证截图流程。
 
-它是「改完界面怎么自查」那条流程里唯一的一步：抓一张图，人是照着这张图看界面的。
-所以这里钉死三件以前会骗人的事：
-
-1. **纯黑图也算「截图成功」**。旧写法只要 BitBlt 不报错就落盘、就报字节数，
-   窗口还没画出来（或被别的窗口挡住）时截出来的是一整片同色 —— 拿去当「界面正常」
-   的证据，等于什么都没验。现在只有抓到两种以上颜色才算数，一直同色就报「没截成」
-   并且**不落盘**。
-2. **像素数据不完整也照样写成 PNG**。``GetDIBits`` 少取几行、缓冲区长度不对，
-   旧写法会写出一张错位的图。现在这两个地方都会拦下来。
-3. **写出去就不管了**。现在落盘之后把 PNG 读回来核对宽高、颜色格式与结尾，
-   对不上也算没截成 —— 发过写请求不等于文件写对了。
-
-用例不碰真实桌面与真窗口：``win_libs`` 换成假的 GDI 对象，``build_window`` 换成
-假 root，时间与 sleep 都是假的（一秒都不用真等）。
+默认将少于四种像素值的画面视为空白，超时后不写文件。
+截图失败时仍需释放 GDI 资源。写入 PNG 后，读回核对尺寸、颜色格式和结束块。
 """
 
 from __future__ import annotations
@@ -22,6 +10,7 @@ import ctypes
 import struct
 import sys
 import zlib
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -36,12 +25,11 @@ COLORS = (b"\xff\xff\xff\xff", b"\x10\x20\x30\xff", b"\x00\xff\x00\xff", b"\xff\
 
 
 def raw_of(width: int, height: int, pixel: bytes = BASE) -> bytes:
-    """一整片同色的假像素。"""
     return pixel * (width * height)
 
 
 def picture(width: int, height: int) -> bytes:
-    """一张「画出来了」的假图：底色 + 四个不同像素，够 looks_blank 认出不是空的。"""
+    """构造达到非空白阈值的 BGRA 图像。"""
     raw = bytearray(raw_of(width, height))
     for index, color in enumerate(COLORS):
         offset = index * 4
@@ -71,7 +59,7 @@ class _FakeSleep:
 
 
 def _header(info):
-    """``ctypes.byref()`` 传给 Python 函数时是 CArgObject，不是指针 —— 两种都要认。"""
+    """兼容 ctypes.byref 返回的引用和指针两种参数。"""
     obj = getattr(info, "_obj", None)
     if obj is not None:
         return obj.bmiHeader
@@ -79,7 +67,7 @@ def _header(info):
 
 
 class _FakeLibs:
-    """假的 user32 + gdi32：记录调用，可让 BitBlt / GetDIBits / GetWindowDC 故意失败。"""
+    """模拟 user32 和 gdi32，记录调用顺序并支持指定失败条件。"""
 
     def __init__(
         self,
@@ -96,7 +84,7 @@ class _FakeLibs:
         self.window_dc = window_dc
         self.bitmap = bitmap
         self.paint = paint
-        # 想模拟「前几轮还没画出来、后来画好了」就排一张 paints 表，一轮用一个
+        # 按顺序返回各轮画面，最后一帧可重复读取。
         self.paints = list(paints) if paints is not None else None
         self.paint_calls = 0
         self.calls: list[tuple] = []
@@ -104,8 +92,7 @@ class _FakeLibs:
     def names(self) -> list[str]:
         return [call[0] for call in self.calls]
 
-    # ---- user32
-    def GetWindowDC(self, hwnd):  # noqa: N802 —— 就是 Win32 的名字
+    def GetWindowDC(self, hwnd):  # noqa: N802
         self.calls.append(("GetWindowDC", hwnd))
         return self.window_dc
 
@@ -113,7 +100,6 @@ class _FakeLibs:
         self.calls.append(("ReleaseDC", hwnd, hdc))
         return 1
 
-    # ---- gdi32
     def CreateCompatibleDC(self, hdc):  # noqa: N802
         self.calls.append(("CreateCompatibleDC", hdc))
         return 5678
@@ -191,9 +177,6 @@ def run_main(monkeypatch, capsys, argv: list[str]) -> tuple[int, str]:
     return code, capsys.readouterr().out
 
 
-# ---------------------------------------------------------------- 参数
-
-
 def test_defaults_are_the_documented_ones() -> None:
     assert gui_shot.parse_args([]) == (gui_shot.DEFAULT_OUTPUT, 1060, 760)
 
@@ -262,9 +245,6 @@ def test_extra_positional_is_refused(monkeypatch, capsys) -> None:
     assert "输出文件只能给一个" in out
 
 
-# ---------------------------------------------------------------- 空白判定
-
-
 @pytest.mark.parametrize("pixel", [b"\x00\x00\x00\x00", b"\xff\xff\xff\xff", b"\x20\x20\x20\xff"])
 def test_one_color_means_not_painted_yet(pixel) -> None:
     assert gui_shot.looks_blank(raw_of(6, 4, pixel)) is True
@@ -278,15 +258,16 @@ def test_two_and_three_colors_are_still_blank() -> None:
     assert gui_shot.looks_blank(bytes(raw)) is True
 
 
+def test_four_colors_meet_the_default_threshold() -> None:
+    assert gui_shot.looks_blank(b"".join(COLORS)) is False
+
+
 def test_a_real_picture_is_not_blank() -> None:
     assert gui_shot.looks_blank(picture(6, 4)) is False
 
 
 def test_empty_buffer_counts_as_blank() -> None:
     assert gui_shot.looks_blank(b"") is True
-
-
-# ---------------------------------------------------------------- PNG 写入与读回
 
 
 def _read_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
@@ -310,7 +291,7 @@ def test_written_png_has_the_right_header_and_ending(artifacts_dir: Path) -> Non
     chunks = _read_chunks(data)
     assert [kind for kind, _ in chunks] == [b"IHDR", b"IDAT", b"IEND"]
     assert struct.unpack(">IIBB", chunks[0][1][:10]) == (width, height, 8, 2)
-    # 每行前面一个 filter 字节（这里恒 0），每像素 3 字节（BGRA 丢掉 alpha）
+    # 每个扫描行包含一个滤波字节和每像素三个 RGB 字节。
     assert len(zlib.decompress(chunks[1][1])) == height * (1 + width * 3)
     assert chunks[2][1] == b""
 
@@ -366,9 +347,6 @@ def test_verify_png_reports_a_missing_file(artifacts_dir: Path) -> None:
         gui_shot.verify_png(artifacts_dir / "nope.png", 4, 3)
 
 
-# ---------------------------------------------------------------- 抓像素
-
-
 def test_grab_returns_the_whole_buffer() -> None:
     fake = _FakeLibs()
     raw = gui_shot.grab(77, 6, 8, libs=(fake, fake))
@@ -411,11 +389,8 @@ def test_grab_reports_when_gdi_cannot_build_a_bitmap() -> None:
     assert "ReleaseDC" in fake.names()
 
 
-# ---------------------------------------------------------------- 等窗口画出来
-
-
 def _wire(sizes):
-    """假窗口尺寸：每轮取下一个，取完就一直是最后一个（模拟系统兜住尺寸）。"""
+    """逐轮更新窗口尺寸，序列耗尽后保持最后一次尺寸。"""
     size_iter = iter(sizes)
     last = {"size": sizes[-1]}
     pumps = {"count": 0}
@@ -491,8 +466,9 @@ def test_it_gives_up_with_a_clear_message() -> None:
             interval=0.5,
         )
     message = str(info.value)
-    assert "一整片同色" in message
-    assert "别拿这张图当证据" in message
+    assert "等待 2.0 秒后" in message
+    assert "画面仍接近空白" in message
+    assert "请确认窗口已显示且未被遮挡" in message
 
 
 def test_the_size_is_read_again_every_round() -> None:
@@ -534,9 +510,6 @@ def test_sleep_never_runs_past_the_deadline() -> None:
     assert clock.now == 1.0
 
 
-# ---------------------------------------------------------------- 开窗口 / 收尾
-
-
 def test_capture_closes_the_window_when_grabbing_fails(monkeypatch) -> None:
     root = use_root(monkeypatch, _FakeRoot())
     fake = _FakeLibs(bitblt=0)
@@ -562,9 +535,6 @@ def test_capture_survives_a_window_that_dies_on_close(monkeypatch) -> None:
     assert gui_shot.looks_blank(raw) is False
 
 
-# ---------------------------------------------------------------- main
-
-
 def test_main_saves_a_checked_png(monkeypatch, capsys, artifacts_dir: Path) -> None:
     out = artifacts_dir / "shot.png"
     monkeypatch.setattr(gui_shot, "capture", lambda width, height, **kwargs: (picture(8, 6), 8, 6))
@@ -585,14 +555,15 @@ def test_main_says_when_the_window_came_out_smaller(monkeypatch, capsys, artifac
 
 def test_main_reports_a_failed_capture(monkeypatch, capsys, artifacts_dir: Path) -> None:
     out = artifacts_dir / "shot.png"
-
-    def boom(width, height, **kwargs):
-        raise gui_shot.ShotError("等了 6.0 秒，抓到的画面还是一整片同色")
-
-    monkeypatch.setattr(gui_shot, "capture", boom)
+    use_root(monkeypatch, _FakeRoot())
+    fake = _FakeLibs(paint=raw_of)
+    clock = _FakeClock()
+    capture_blank = partial(gui_shot.capture, libs=(fake, fake), clock=clock, sleep=_FakeSleep(clock))
+    monkeypatch.setattr(gui_shot, "capture", capture_blank)
     code, text = run_main(monkeypatch, capsys, [str(out)])
     assert code == 1
-    assert "一整片同色" in text
+    assert f"等待 {gui_shot.PAINT_TIMEOUT:.1f} 秒后" in text
+    assert "请确认窗口已显示且未被遮挡" in text
     assert "结论：没截成" in text
     assert not out.exists()
 
@@ -611,7 +582,7 @@ def test_main_catches_a_write_that_came_out_wrong(monkeypatch, capsys, artifacts
     real_write = gui_shot.write_png
 
     def wrong_write(path, raw, width, height):
-        # 写出一张「看着像 PNG、尺寸却不对」的图：main 必须自己读回来才发现
+        # 写入尺寸不符的有效 PNG，验证 main 会读回文件核对。
         real_write(path, raw_of(8, 4), 8, 4)
 
     monkeypatch.setattr(gui_shot, "capture", lambda width, height, **kwargs: (picture(8, 6), 8, 6))

@@ -1,4 +1,4 @@
-"""Desktop task orchestration. All network and export operations run off the UI thread."""
+"""在后台线程中执行预览、导出和监控。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,13 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
-from ..export_report import ReportEntry, finish_merged_report, take_missing_images, write_report
-from ..exporters import ThreadData, create_exporter
+from ..export_report import (
+    ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
+    take_missing_images, thread_label, write_report,
+)
+from ..exporters import ExportBatch, ThreadData, create_exporter
 from ..exporters._shared import plain_text
+from ..exporters.base import NoMatchingPosts
 from ..notifications import Notifier
 from ..paths import choose_writable_dir, ensure_writable
 from ..settings import AppSettings
@@ -25,13 +29,21 @@ def make_client(settings: AppSettings) -> XdaoClient:
     return client
 
 
-def preview(settings: AppSettings, entry: str) -> dict:
-    """Read page one only. Never request attachments or return HTML or image URLs."""
+def _task_client(settings: AppSettings, client: XdaoClient | None) -> XdaoClient:
+    """设置变更后，沿用当前窗口登录时的客户端。"""
+    if client is None:
+        return make_client(settings)
+    client.apply_config(settings)
+    return client
+
+
+def preview(settings: AppSettings, entry: str, *, client: XdaoClient | None = None) -> dict:
+    """预览只读第一页，不下载附件，也不向界面传递 HTML 或图片地址。"""
     ref = resolve_thread_ref(entry)
     if not ref:
         raise ValueError("无法识别串号。")
     adapter = get_site_adapter(ref.site)
-    client = make_client(settings)
+    client = _task_client(settings, client)
     payload = adapter.fetch_page(client, ref.thread_id, 1)
     adapter.raise_for_error(payload, ref.thread_id)
     page = normalized_page(payload)
@@ -75,12 +87,32 @@ def in_range(settings: AppSettings, entries: list[str], task) -> list[str]:
     return entries
 
 
+def _page_warning(last: int, missing: list[int] | None, limit: int) -> str:
+    """缺页时按实际保存的页码提示，设置的页数上限可能更大。"""
+    from ..cache import SAFETY_MAX_PAGES
+
+    if missing:
+        first = min(missing)
+        warning = f"已保存的文件不完整，缺第 {first} 页"
+        if first > last:
+            warning += f"，只保存到第 {last} 页"
+        return warning
+    if limit and last == limit:
+        reason = "已达到设置的页数上限"
+    elif not limit and last == SAFETY_MAX_PAGES:
+        reason = "已达到默认安全上限"
+    else:
+        reason = "未导出全部内容"
+    return f"{reason}，已保存到第 {last} 页"
+
+
 def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
+    batch = ExportBatch.for_entries(entries, getattr(task, "batch", None))
     entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
-        task.log("未登录，X 岛每串只能读取前 100 页。", "warn")
+        task.log("未登录时，X 岛长串的后续页面可能受限。如遇重复或缺页，请在程序内登录后重试。", "warn")
     output, cache = destinations(settings, output, pinned, task)
-    client = make_client(settings)
+    client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
     fetcher = CachedThreadFetcher(client, cache_dir=cache, progress=task.log, use_cache=settings.use_cache,
                                  page_workers=settings.page_workers, stop=task.stop)
@@ -89,17 +121,46 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         image_mode=settings.image_mode, browser_path=settings.pdf_browser or None,
         pdf_options=pdf_opts.from_settings(settings), font_size=settings.export_font_size,
         stop=task.stop, skip_existing=settings.skip_existing,
-        batch=len(entries) > 1,
+        batch=batch,
     )
+    task.batch = batch
     merge = settings.merge_export and getattr(exporter, "supports_merge", False)
     if settings.merge_export and not merge:
-        task.log("此格式不支持合并，将按每串一份保存。", "warn")
+        task.log("此格式不支持合并，每个串将单独保存。", "warn")
     hashes = settings.parse_hashes()
     reports: list[ReportEntry] = []
     pending: list[ThreadData] = []
-    errors = 0
+    failed: list[str] = []
+    omitted: tuple[str, ...] = ()
     reused = 0
+    html_saved = html_skipped = 0
     total = len(entries)
+    page_warning = ""
+    filter_warning = ""
+    limited = False
+    suggest_login = False
+
+    def record_output(path: Path, incomplete: bool, *, merged: bool = False) -> bool:
+        """跳过的内容按串计，PDF 改存或跳过的 HTML 按实际文件计。"""
+        nonlocal reused, html_saved, html_skipped
+        fallback = bool(getattr(exporter, "fallback_note", ""))
+        if getattr(exporter, "last_skipped", False):
+            reused += len(pending) if merged else 1
+            if fallback:
+                html_skipped += 1
+                task.log(f"PDF 渲染失败，跳过已有 HTML · {path.name}", "warn")
+            return False
+        if fallback:
+            html_saved += 1
+            task.log(f"PDF 渲染失败，改存 HTML · {path.name}", "warn")
+        if incomplete:
+            label = "合并文件不完整" if merged else "已保存不完整文件"
+            task.log(f"{label} · {path.name}", "warn")
+        elif not fallback:
+            label = "合并完成" if merged else "已保存"
+            task.log(f"{label} · {path.name}", "ok")
+        return True
+
     task.log(f"导出 {total} 个串 · {settings.format_key.upper()} · {output}")
     try:
         for index, entry in enumerate(entries, 1):
@@ -108,85 +169,172 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             try:
                 result = fetcher.fetch(entry, max_pages=settings.max_pages)
                 meta = result.meta
-                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site)
-                task.log(f"[{index}/{total}] No.{thread.thread_id} · {len(thread.posts)} 楼 · {result.reason}")
-                for note in (result.retry_note, result.cache_warning):
-                    if note:
-                        task.log(note, "warn")
-                report = ReportEntry(label=f"No.{thread.thread_id}", title=thread.title,
-                                     posts=len(thread.posts), note=result.retry_note or "")
+                missing = getattr(result, "failed_pages", None)
+                limited = reached_requested_limit(result, settings.max_pages)
+                note = "" if limited else incomplete_note(result)
+                thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
+                                    has_failed_pages=bool(note))
+                report = ReportEntry.for_thread(
+                    thread, settings.scope, hashes, label=thread_label(thread.thread_id, thread.site), note=note,
+                )
+                task.log(f"[{index}/{total}] No.{thread.thread_id} · {report.post_summary} · {result.reason}")
+                if limited:
+                    task.log(f"已按设置读取前 {settings.max_pages} 页。")
+                elif note:
+                    if total == 1:
+                        page_warning = _page_warning(meta.pages, missing, settings.max_pages)
+                        suggest_login = bool(missing and getattr(result, "suggest_login", False))
+                    task.log(note, "warn")
+                elif result.retry_note:
+                    task.log(result.retry_note)
+                if result.cache_warning:
+                    task.log(result.cache_warning, "warn")
                 cancel.check(task.stop)
                 if merge:
                     pending.append(thread)
                 else:
                     path = exporter.save(thread, settings.scope, output, include_hashes=hashes)
-                    if getattr(exporter, "last_skipped", False):
-                        reused += 1
-                        continue
                     report.output = path.name
                     report.missing_images = take_missing_images(exporter)
-                    task.log(f"已保存 · {path.name}", "ok")
+                    if not record_output(path, report.has_problem):
+                        continue
                 reports.append(report)
             except cancel.ExportCancelled:
                 raise
             except Exception as exc:
-                errors += 1
+                failed.append(entry)
+                if isinstance(exc, NoMatchingPosts):
+                    filter_warning = str(exc)
                 take_missing_images(exporter)
-                task.log(f"第 {index} 项失败 · {exc}", "error")
+                task.log(f"第 {index} 项失败 · {thread_label(entry)} · {exc}", "error")
         if pending:
             cancel.check(task.stop)
             task.update(message="正在写入合并文件")
-            path = exporter.save_many(pending, settings.scope, output, include_hashes=hashes)
-            finish_merged_report(reports, exporter, path)
-            if getattr(exporter, "last_skipped", False):
-                reused = len(pending)
+            try:
+                path = exporter.save_many(
+                    prepare_merge(pending, reports, failed), settings.scope, output, include_hashes=hashes,
+                )
+            except NoMatchingPosts as exc:
+                # 合并文件未写入，所有待合并的串也计入失败。
+                failed = entries
+                filter_warning = str(exc)
             else:
-                task.log(f"合并完成 · {path.name}", "ok")
+                omitted = finish_merged_report(reports, exporter, path)
+                record_output(path, any(item.has_problem for item in reports), merged=True)
     finally:
+        # 取消任务或报告写入失败时仍要提示缺页和缺图，只统计已写入的文件。
+        affected = [item for item in reports if item.output and item.has_problem]
+        partial = sum(not item.merged_file for item in affected)
+        merged_images = any(item.merged_file and item.missing_images for item in affected)
+        summary = ""
+        if affected:
+            if total == 1:
+                summary = page_warning or "已保存的文件不完整"
+                if any(item.missing_images for item in affected):
+                    summary += "，部分图片未下载"
+            elif merged_images or omitted:
+                summary = "合并文件不完整"
+                if omitted:
+                    summary += "，未收录 " + "、".join(omitted[:3]) + ("等" if len(omitted) > 3 else "")
+                if merged_images:
+                    summary += "，部分图片未下载"
+                if partial:
+                    summary += f"，{partial} 个串未导出全部页面"
+            else:
+                summary = f"已保存的内容中有 {partial} 个串不完整"
+        fallback_notes = []
+        if html_saved:
+            fallback_notes.append(f"改存 HTML {html_saved} 份")
+        if html_skipped:
+            fallback_notes.append(f"跳过已有 HTML {html_skipped} 份")
+        fallback_note = "PDF 渲染失败，" + "，".join(fallback_notes) if fallback_notes else ""
+        # 在写报告前保留结果，后续取消或异常时仍可看到已写出的文件和失败项。
+        errors = len(failed)
+        warning = bool(affected or errors or fallback_note)
+        if warning:
+            notes = (summary, f"失败 {errors} 个" if errors else "", fallback_note, filter_warning)
+            task.update(incomplete=bool(affected), warning=True, message="，".join(filter(None, notes)),
+                        suggest_login=bool(affected) and suggest_login)
         if fetcher.page_workers < settings.page_workers:
             task.update(workers=fetcher.page_workers)
-        if not merge or (reports and reports[0].output):
+        if affected:
             try:
-                report_path = write_report(output, reports)
+                report_path = write_report(output, affected)
+            except Exception as exc:
+                task.log(f"报告写入失败，首个不完整文件：{affected[0].output} · {exc}", "warn")
+            else:
                 if report_path:
-                    task.log(f"缺页或缺图清单 · {report_path.name}", "warn")
-            except OSError as exc:
-                task.log(f"报告写入失败 · {exc}", "warn")
-    summary = f"成功 {total - errors - reused} 个串，失败 {errors} 个"
+                    if batch is not None:
+                        batch.reserve_report(report_path)
+                    label = "合并导出报告" if omitted else "缺页或缺图清单"
+                    task.log(f"{label} · {report_path.name}", "warn")
+    if not warning and 0 < reused == total:
+        summary = f"全部跳过，{reused} 个串的同名文件未更新。要重导，请先备份，再到「高级选项」取消「跳过已有」。"
+        task.update(done=total, message=summary, incomplete=False, failed=False, warning=False)
+        task.log(summary)
+        return
+    incomplete = bool(affected)
+    if total == 1 and incomplete:
+        # 下载图片时可能超出日志条数上限，结束时再次显示缺页提示。
+        if reports[0].note:
+            task.log(reports[0].note, "warn")
+    elif total == 1 and limited and not (errors or reused):
+        summary = f"已按设置的页数上限导出到第 {settings.max_pages} 页"
+    elif merged_images or omitted:
+        summary += f"，失败 {errors} 个"
+    elif filter_warning and errors == total:
+        summary = f"失败 {errors} 个"
+    else:
+        summary = f"成功 {total - errors - reused - partial} 个串，失败 {errors} 个"
+        if partial:
+            summary += f"，不完整 {partial} 个"
     if reused:
         summary += f"，跳过已有成品 {reused} 个串"
-    if any(item.has_problem for item in reports):
-        summary += "，部分内容不完整"
-    task.update(done=total, message=summary)
-    task.log(summary, "error" if errors else "warn" if "不完整" in summary else "ok")
+    if fallback_note:
+        summary += f"。{fallback_note}"
+    if filter_warning:
+        summary += f"。{filter_warning}"
+    task.update(done=total, message=summary, incomplete=incomplete, failed=errors == total, warning=warning)
+    task.log(summary, "error" if errors else "warn" if warning else "ok")
 
 
 def monitor(settings: AppSettings, targets, output: Path, pinned: bool, task) -> None:
     output, cache = destinations(settings, output, pinned, task)
-    client = make_client(settings)
+    client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
-    options = dict(cache_dir=cache, verify_cached=settings.verify_cached,
+    options = dict(cache_dir=cache, use_cache=settings.use_cache, verify_cached=settings.verify_cached,
                    browser_path=settings.pdf_browser or None, pdf_options=pdf_opts.from_settings(settings),
                    font_size=settings.export_font_size, page_workers=settings.page_workers)
     notifier = Notifier(min_interval=settings.notify_interval) if settings.notify else None
     if notifier and not notifier.available():
-        task.log("此环境无法发送桌面通知，更新会写入日志。", "warn")
-    errors = 0
+        task.log("桌面通知不可用，请在任务日志中查看更新。", "warn")
 
     def on_result(result):
-        nonlocal errors
-        errors += int(not result.ok)
-        task.log(f"{result.target.label} · {result.error or result.target.state}", "error" if result.error else "ok")
+        level = "error" if result.error else "warn" if result.image_note else "ok"
+        task.log(f"{result.target.rule_label} · {result.error or result.target.state}", level)
 
     if task.kind == "watch":
         task.update(message=f"监控 {len(targets)} 个串 · 每 {settings.watch_interval:g} 秒检查")
         watcher.watch_forever(client, targets, output, settings.watch_interval, stop_event=task.stop,
                               on_result=on_result, notifier=notifier, **options)
-    else:
+        return
+
+    total = len(targets)
+    checked = errors = missing_images = 0
+    try:
         for i, target in enumerate(targets):
             cancel.check(task.stop)
-            task.update(done=i, total=len(targets), message=f"正在检查 {i + 1} / {len(targets)}")
+            task.update(done=i, total=total, message=f"正在检查 {i + 1} / {total}")
             result = watcher.check_once(client, target, output, progress=task.log, stop_event=task.stop, **options)
+            checked += 1
+            errors += int(not result.ok)
+            missing_images += int(bool(result.image_note))
             on_result(result)
             watcher.notify_result(notifier, result)
-        task.update(done=len(targets), message=f"已检查 {len(targets)} 个串，失败 {errors} 个")
+    finally:
+        # 取消后仍显示已检查条目的问题，未检查的条目不计入失败。
+        if checked:
+            summary = f"已检查 {checked} 个串，失败 {errors} 个"
+            if missing_images:
+                summary += f"，{missing_images} 个串缺图"
+            task.update(done=checked, message=summary, failed=errors == total, warning=bool(errors or missing_images))

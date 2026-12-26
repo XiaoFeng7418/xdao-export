@@ -1,4 +1,4 @@
-"""Small, explicitly exposed desktop operations. No GUI imports or network activity."""
+"""供桌面工作区调用的本地解析接口。"""
 
 from __future__ import annotations
 
@@ -6,13 +6,10 @@ from ..sites import resolve_thread_ref
 
 
 def identify(value: str) -> dict | None:
-    """Resolve only a station and numeric ID. Never echo an input URL to the document."""
+    """仅返回站点和串号，避免将输入网址传回页面。"""
     if not isinstance(value, str) or len(value) > 2048:
         return None
-    try:
-        ref = resolve_thread_ref(value)
-    except ValueError:  # Some Unicode digits pass isdigit() but not int().
-        return None
+    ref = resolve_thread_ref(value)
     if not ref:
         return None
     return {"site": ref.site, "id": str(ref.thread_id)}

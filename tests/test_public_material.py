@@ -1,9 +1,7 @@
-"""Check tracked public text for private identifiers and conversational residue.
+"""Check tracked files for private identifiers and references to private conversations.
 
-The checks cover personal paths, credentials, email addresses, chat references,
-and language that attributes project decisions to private conversations. Narrative
-scans are limited to documentation and source comments/docstrings so normal GUI,
-CLI, and log messages remain available to users.
+In Python files, wording checks cover comments, docstrings, and assertion messages.
+Other Python string literals can contain prompts for the GUI or CLI.
 """
 
 from __future__ import annotations
@@ -30,8 +28,7 @@ ALLOWED_EMAIL_DOMAINS = frozenset(
     {"users.noreply.github.com", "example.com", "example.org", "example.net", "example.invalid"}
 )
 
-# Keep private names out of source (including fixtures) and failure reports.
-# A local release check may supply additional literal terms, one per line.
+# Supply private search terms locally, one per line. Reports show only file names and line numbers.
 POSIX_USER_DIR = re.compile(r"(?<![\w/.:])/(?:home|Users)/[^/\s]+/")
 _OWNER = GITHUB_REPO.split("/", 1)[0]
 _OWNER_PREFIX = _OWNER.rstrip("0123456789")
@@ -126,7 +123,7 @@ def _tracked_text_files() -> list[tuple[str, str]]:
 
 
 def _narrative_surfaces(relative: str, text: str) -> list[tuple[int, str]]:
-    """Return documentation prose and non-runtime source commentary."""
+    """Return line numbers and text for wording checks, using each file type's syntax."""
     suffix = Path(relative).suffix.lower()
     if suffix in DOC_EXTENSIONS:
         surfaces = []
@@ -138,8 +135,7 @@ def _narrative_surfaces(relative: str, text: str) -> list[tuple[int, str]]:
                 surfaces.append((number, line))
         return surfaces
     if suffix in {".js", ".css"}:
-        # JS optional chaining and conditional operators are not prose. Keep comments,
-        # including multiline ones, under the same checks as Python source commentary.
+        # Restrict scans to comments so JavaScript operators cannot trigger the question check.
         pattern = r"/\*.*?\*/|(?<!:)//[^\n]*" if suffix == ".js" else r"/\*.*?\*/"
         return [(text.count("\n", 0, m.start()) + 1, m.group())
                 for m in re.finditer(pattern, text, re.S)]

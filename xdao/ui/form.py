@@ -3,81 +3,148 @@
 from __future__ import annotations
 
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import ttk
 
 from .. import theme
 from ..exporters import EXPORTERS
 from ..widgets import Card, Divider, FlatText, SectionHeading
+from .scrolling import bind_form_text, bind_scroll_area
+
+
+def _pair_fields(first: tk.Widget, second: tk.Widget, *, spacing: float = 2) -> Callable[[], None]:
+    """同一行的两组表单项放不下时，整体换行，避免裁掉下拉框和单位。"""
+    row = first.master
+    gap = theme.gap(spacing)
+    row.columnconfigure(0, weight=1)
+    row.columnconfigure(1, weight=1)
+    first.grid(row=0, column=0, sticky="ew")
+    second.grid(row=0, column=1, sticky="ew", padx=(gap, 0))
+
+    def fit(_event: tk.Event | None = None) -> None:
+        if not first.winfo_manager():
+            return  # 同一位置已改为显示另一组控件。
+        info = second.grid_info()
+        if not info:
+            row.columnconfigure(1, weight=0)
+            return
+        stacked = row.winfo_width() < first.winfo_reqwidth() + second.winfo_reqwidth() + gap
+        row.columnconfigure(1, weight=0 if stacked else 1)
+        if int(info["row"]) != int(stacked):
+            second.grid_configure(
+                row=int(stacked), column=0 if stacked else 1,
+                padx=0 if stacked else (gap, 0), pady=(theme.gap(1), 0) if stacked else 0,
+            )
+
+    row.bind("<Configure>", fit, add="+")
+    second.bind("<Map>", fit, add="+")
+    second.bind("<Unmap>", fit, add="+")
+    return fit
 
 
 class ExportForm:
     """输入与格式选择、筛选条件和滚动布局。"""
 
     def _build_settings_column(self, parent: ttk.Frame) -> None:
-        """左栏：输入串 → 抓取选项 → 导出目录 → 开始按钮 → 进度。
-
-        窗口太矮时左栏可以滚动（小屏笔记本上 1366x768 很常见），
-        所以内容放在 :meth:`_scroll_area` 里，而不是直接挂在 ``parent`` 上。
-        """
+        """创建左栏的滚动表单和固定操作栏。"""
         from .. import gui
 
-        column = ttk.Frame(parent, width=theme.settings_column_width())
+        preferred = theme.settings_column_width()
+        column = ttk.Frame(parent, width=preferred)
         column.grid(row=1, column=0, sticky="nsew", padx=(0, theme.gap(2)))
-        column.pack_propagate(False)  # 见 theme.SETTINGS_COLUMN_WIDTH 的注释
+        column.grid_propagate(False)
         column.columnconfigure(0, weight=1)
         column.rowconfigure(0, weight=1)
+
+        def fit_columns(event: tk.Event) -> None:
+            # 两侧内边距和中间间隔共 10 档。小屏大字时仍给日志留出至少 44%。
+            available = max(1, event.width - theme.gap(10))
+            width = min(preferred, round(available * 0.56))
+            if width != int(column.cget("width")):
+                column.configure(width=width)
+
+        parent.bind("<Configure>", fit_columns, add="+")
 
         inner = self._scroll_area(column)
         inner.columnconfigure(0, weight=1)
 
         # 输入和抓取范围
-        input_card = Card(inner, padding=theme.gap(2.5))
+        input_card = Card(inner, padding=theme.gap(3))
         input_card.grid(row=0, column=0, sticky="ew")
-        SectionHeading(input_card.body, "输入与导出选项", "每行输入一个串网址或串号").pack(
-            fill="x"
-        )
-        # 文本框旁边带一个「从文件…」：一次要导几十个串时粘贴很别扭（清单常常是
-        # 攒了好几天的）。跟文本框放同一行只是为了省高度——左栏在最小窗口
-        # （940x680）下没有多余的一行可用。
-        urls_row = ttk.Frame(input_card.body, style="Card.TFrame")
-        urls_row.pack(fill="x", pady=(theme.gap(1.25), 0))
+        # 文件导入与数量提示归到标题行，长网址可以用满卡片宽度。
+        heading = ttk.Frame(input_card.body, style="Card.TFrame")
+        heading.pack(fill="x")
         self.load_list_button = ttk.Button(
-            urls_row,
+            heading,
             text="从文件…",
             style="Secondary.TButton",
             command=self.load_thread_list,
         )
-        self.load_list_button.pack(side="right", anchor="n", padx=(theme.gap(1.25), 0))
-        urls_field = FlatText(urls_row, height=4, font=gui.BODY_FONT)
-        urls_field.pack(side="left", fill="both", expand=True)
+        self.load_list_button.pack(side="right")
+        SectionHeading(heading, "输入串").pack(side="left")
+        self._input_count = 0
+        self._input_hint = tk.StringVar(master=self.root, value="每行一个网址或串号")
+        hint = ttk.Label(heading, textvariable=self._input_hint, style="CardMuted.TLabel")
+        hint.pack(side="left", fill="x", expand=True, padx=theme.gap(2))
+        self._input_label = hint
+        hint.bind("<Configure>", self._fit_input_hint)
+        urls_field = FlatText(input_card.body, height=4, font=gui.BODY_FONT)
+        urls_field.pack(fill="x", pady=(theme.gap(1.5), 0))
         self.urls_text = urls_field.text
+        self.urls_text.bind("<<Modified>>", self._update_input_hint)
+        bind_form_text(self.urls_text, self._start_from_input)
         self._add_context_menu(self.urls_text)
 
-        # 高频选择留在首屏；指定饼干与精细范围收进可展开区域。
         fields = ttk.Frame(input_card.body, style="Card.TFrame")
-        fields.pack(fill="x", pady=(theme.gap(1.5), 0))
+        fields.pack(fill="x", pady=(theme.gap(2.5), 0))
         fields.columnconfigure(1, weight=1)
 
         def field(parent: ttk.Frame, row: int, text: str) -> ttk.Frame:
             pady = (theme.gap(1), 0) if row else (0, 0)
-            ttk.Label(parent, text=text, style="Card.TLabel").grid(
-                row=row, column=0, sticky="w", padx=(0, theme.gap(2)), pady=pady
-            )
+            label = ttk.Label(parent, text=text, style="Card.TLabel")
+            label.grid(row=row, column=0, sticky="w", padx=(0, theme.gap(2)), pady=pady)
             holder = ttk.Frame(parent, style="Card.TFrame")
             holder.grid(row=row, column=1, sticky="ew", pady=pady)
+
+            def align_label(_event: tk.Event) -> None:
+                # 右边的控件换行时，标签仍对齐第一个输入框。
+                first = holder.grid_slaves(row=0, column=0)
+                if first and holder.grid_size()[1] > 1:
+                    offset = max(0, (first[0].winfo_reqheight() - label.winfo_reqheight()) // 2)
+                    label.grid_configure(sticky="nw", pady=(pady[0] + offset, 0))
+                else:
+                    label.grid_configure(sticky="w", pady=pady)
+
+            holder.bind("<Configure>", align_label)
             return holder
 
         scope_row = field(fields, 0, "抓取范围")
-        self.scope_var = tk.StringVar(value=self.settings.scope or "all")
-        ttk.Radiobutton(
+        if not hasattr(self, "scope_var"):
+            self.scope_var = tk.StringVar(master=self.root, value=self.settings.scope or "all")
+        everyone = ttk.Radiobutton(
             scope_row, text="所有人发言", variable=self.scope_var, value="all",
             style="Segment.TRadiobutton",
-        ).pack(side="left", padx=(0, theme.gap(0.5)))
-        ttk.Radiobutton(
-            scope_row, text="只抓 PO 发言", variable=self.scope_var, value="po",
+        )
+        author = ttk.Radiobutton(
+            scope_row, text="仅 PO 发言", variable=self.scope_var, value="po",
             style="Segment.TRadiobutton",
-        ).pack(side="left")
+        )
+        _pair_fields(everyone, author, spacing=0.5)
+        self._scope_buttons = (everyone, author)
+
+        def clear_authors() -> None:
+            self.hashes_var.set("")
+            selected = author if self.scope_var.get() == "po" else everyone
+            selected.after_idle(selected.focus_set)
+
+        self._selected_authors = ttk.Label(scope_row, style="CardAccent.TLabel")
+        self.clear_authors_button = ttk.Button(
+            scope_row, text="清空作者", style="Card.Ghost.TButton", command=clear_authors,
+        )
+        self._fit_authors = _pair_fields(self._selected_authors, self.clear_authors_button, spacing=1)
+        self._selected_authors.grid_remove()
+        self.clear_authors_button.grid_remove()
 
         Divider(fields).grid(
             row=1, column=0, columnspan=2, sticky="ew",
@@ -88,10 +155,10 @@ class ExportForm:
         self.format_box = ttk.Combobox(
             format_row,
             state="readonly",
+            font=gui.SMALL_FONT,
             width=14,
             values=[name for name, _, _ in EXPORTERS.values()],
         )
-        self.format_box.pack(side="left", padx=(0, theme.gap(1)))
         self.format_box.current(
             self._format_keys.index(self.settings.format_key)
             if self.settings.format_key in self._format_keys
@@ -99,44 +166,45 @@ class ExportForm:
         )
         self.format_box.bind("<<ComboboxSelected>>", lambda _e: self._sync_image_mode())
 
-        # 图片处理方式（HTML / PDF / EPUB 都认）。和格式放在同一行不挤占主动线。
+        # 图片处理方式优先与导出格式并列，系统缩放和字号叠加时自动换行。
         self.image_mode_frame = ttk.Frame(format_row, style="Card.TFrame")
         ttk.Label(self.image_mode_frame, text="图片", style="Card.TLabel").pack(side="left")
         self._image_mode_keys = ["embed", "url", "drop", "folder"]
         self.image_mode_box = ttk.Combobox(
             self.image_mode_frame,
             state="readonly",
-            width=12,
+            font=gui.SMALL_FONT,
+            width=11,
             values=list(gui.IMAGE_MODE_LABELS),
         )
-        self.image_mode_box.pack(side="left", padx=(theme.gap(1), 0))
+        self.image_mode_box.pack(side="left", fill="x", expand=True, padx=(theme.gap(1), 0))
         self.image_mode_box.current(
             self._image_mode_keys.index(self.settings.image_mode)
             if self.settings.image_mode in self._image_mode_keys
             else 0
         )
-        if self.current_format() in gui.IMAGE_MODE_FORMATS:
-            self.image_mode_frame.pack(side="left", padx=(theme.gap(2), 0))
+        _pair_fields(self.format_box, self.image_mode_frame)
         self._sync_image_mode()
 
         option_row = ttk.Frame(input_card.body, style="Card.TFrame")
         option_row.pack(fill="x", pady=(theme.gap(1), 0))
-        self.use_cache_var = tk.BooleanVar(value=self.settings.use_cache)
-        ttk.Checkbutton(
+        self.use_cache_var = tk.BooleanVar(master=self.root, value=self.settings.use_cache)
+        cache_checkbox = ttk.Checkbutton(
             option_row,
             text="本地缓存（断点续传）",
             variable=self.use_cache_var,
             style="Card.TCheckbutton",
-        ).pack(side="left")
-        self.notify_var = tk.BooleanVar(value=self.settings.notify)
-        ttk.Checkbutton(
+        )
+        self.notify_var = tk.BooleanVar(master=self.root, value=self.settings.notify)
+        notify_checkbox = ttk.Checkbutton(
             option_row,
-            text="监控时弹通知",
+            text="监控通知",
             variable=self.notify_var,
             style="Card.TCheckbutton",
-        ).pack(side="left", padx=(theme.gap(2), 0))
+        )
+        _pair_fields(cache_checkbox, notify_checkbox)
 
-        self._advanced_toggle_var = tk.StringVar()
+        self._advanced_toggle_var = tk.StringVar(master=self.root)
         self._advanced_toggle = ttk.Button(
             fields,
             textvariable=self._advanced_toggle_var,
@@ -144,37 +212,39 @@ class ExportForm:
             command=self.toggle_advanced_options,
         )
         self._advanced_toggle.grid(row=3, column=0, columnspan=2, sticky="w", pady=(theme.gap(0.5), 0))
+        fields.bind("<Configure>", self._update_filter_label)
         advanced = ttk.Frame(fields, style="Card.TFrame")
         advanced.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(theme.gap(0.5), 0))
         advanced.columnconfigure(1, weight=1)
 
+        # 切换字号或配色时保留尚未通过校验的输入。
+        if not hasattr(self, "max_pages_var"):
+            self.hashes_var = tk.StringVar(master=self.root, value=self.settings.include_hashes)
+            self.max_pages_var = tk.StringVar(master=self.root, value=str(self.settings.max_pages or ""))
+            self.until_thread_var = tk.StringVar(master=self.root, value=self.settings.until_thread_id or "")
+            for var in (self.hashes_var, self.max_pages_var, self.until_thread_var):
+                var.trace_add("write", self._update_filter_label)
+
         cookie_row = field(advanced, 0, "指定饼干")
-        self.hashes_var = tk.StringVar(value=self.settings.include_hashes)
-        ttk.Entry(cookie_row, textvariable=self.hashes_var, width=12).pack(
-            side="left", padx=(0, theme.gap(1))
-        )
+        cookie_entry = ttk.Entry(cookie_row, textvariable=self.hashes_var, font=gui.SMALL_FONT, width=10)
         self.pick_cookie_button = ttk.Button(
             cookie_row,
             text="从串中挑选…",
             style="Secondary.TButton",
             command=self.pick_cookies,
         )
-        self.pick_cookie_button.pack(side="left")
+        _pair_fields(cookie_entry, self.pick_cookie_button, spacing=1)
 
         range_row = field(advanced, 1, "最多页数")
-        self.max_pages_var = tk.StringVar(value=str(self.settings.max_pages or ""))
-        ttk.Entry(range_row, textvariable=self.max_pages_var, width=6).pack(
-            side="left", padx=(0, theme.gap(0.5))
-        )
-        ttk.Label(range_row, text=gui.MAX_PAGES_UNIT, style="Card.TLabel").pack(side="left")
-        ttk.Label(range_row, text="串号截止", style="Card.TLabel").pack(
-            side="left", padx=(theme.gap(2), theme.gap(0.5))
-        )
-        self.until_thread_var = tk.StringVar(value=self.settings.until_thread_id or "")
-        ttk.Entry(range_row, textvariable=self.until_thread_var, width=14).pack(side="left")
-        ttk.Label(range_row, text=gui.UNTIL_THREAD_ID_UNIT, style="CardFaint.TLabel").pack(
-            side="left", padx=(theme.gap(0.5), 0)
-        )
+        page_group = ttk.Frame(range_row, style="Card.TFrame")
+        until_group = ttk.Frame(range_row, style="Card.TFrame")
+        self.max_pages_entry = ttk.Entry(page_group, textvariable=self.max_pages_var, font=gui.SMALL_FONT, width=5)
+        self.max_pages_entry.pack(side="left", fill="x", expand=True, padx=(0, theme.gap(0.5)))
+        ttk.Label(page_group, text=gui.MAX_PAGES_UNIT, style="Card.TLabel").pack(side="left")
+        until_label = ttk.Label(until_group, text="截止串号" + gui.UNTIL_THREAD_ID_UNIT, style="Card.TLabel")
+        self.until_thread_entry = ttk.Entry(until_group, textvariable=self.until_thread_var, font=gui.SMALL_FONT, width=9)
+        _pair_fields(until_label, self.until_thread_entry, spacing=0.5)
+        _pair_fields(page_group, until_group)
         self.range_hint = ttk.Label(
             advanced,
             text=gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT,
@@ -182,34 +252,41 @@ class ExportForm:
             justify="left",
         )
         self.range_hint.grid(row=2, column=1, sticky="ew", pady=(theme.gap(0.5), 0))
-        gui.wrap_to_width(self.range_hint, minimum=200)
+
+        def fit_range(event: tk.Event) -> None:
+            width = max(1, event.width - theme.gap(1))
+            both = gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT
+            if int(self.root.tk.call("font", "measure", gui.SMALL_FONT, both)) > width:
+                both = f"{gui.MAX_PAGES_HINT}\n{gui.UNTIL_THREAD_ID_HINT}"
+            self.range_hint.configure(text=both, wraplength=width)
+
+        self.range_hint.bind("<Configure>", fit_range)
         self._advanced_panel = advanced
-        for var in (self.hashes_var, self.max_pages_var, self.until_thread_var):
-            var.trace_add("write", self._update_filter_label)
         self._sync_advanced_options()
 
         # 输出目录和缓存操作
-        folder_card = Card(inner, padding=theme.gap(2.5))
-        folder_card.grid(row=1, column=0, sticky="ew", pady=(theme.gap(2), 0))
-        SectionHeading(folder_card.body, "导出目录", "选择成品的保存位置").pack(fill="x")
-        self.output_var = tk.StringVar(
-            value=self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
-        )
+        card_gap = theme.gap(2)
+        folder_card = Card(inner, padding=theme.gap(3))
+        folder_card.grid(row=1, column=0, sticky="ew", pady=(card_gap, 0))
+        SectionHeading(folder_card.body, "导出目录").pack(fill="x")
+        if not hasattr(self, "output_var"):
+            default = self.settings.output_dir or str(Path.home() / "Documents" / "X岛备份")
+            self.output_var = tk.StringVar(master=self.root, value=default)
         folder_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         folder_row.pack(fill="x", pady=(theme.gap(1.25), 0))
-        ttk.Entry(folder_row, textvariable=self.output_var).pack(
-            side="left", fill="x", expand=True
-        )
+        self._output_entry = ttk.Entry(folder_row, textvariable=self.output_var, font=gui.SMALL_FONT)
+        self._output_entry.bind("<FocusOut>", self._on_output_edited)
+        self._output_entry.bind("<Return>", self._on_output_edited)
         ttk.Button(
             folder_row, text="更改…", style="Secondary.TButton", command=self.choose_folder
-        ).pack(side="left", padx=(theme.gap(1), 0))
+        ).pack(side="right", padx=(theme.gap(1), 0))
+        self._output_entry.pack(side="left", fill="x", expand=True)
 
         cache_row = ttk.Frame(folder_card.body, style="Card.TFrame")
         cache_row.pack(fill="x", pady=(theme.gap(1), 0))
-        self.cache_info_var = tk.StringVar(value=self.cache_info_var.get() if hasattr(self, "cache_info_var") else "")
-        # 按钮先 pack：右边那块位置先占住。这一行在窄窗口里放不下「整句缓存信息
-        # + 两个按钮」，要是先放标签，它会吃掉整行，把两个按钮挤到卡片外面
-        # （实际运行环境 940 宽时就是这样，「打开目录」「清空缓存」都看不见、点不到）。
+        cache_info = self.cache_info_var.get() if hasattr(self, "cache_info_var") else ""
+        self.cache_info_var = tk.StringVar(master=self.root, value=cache_info)
+        # 优先为按钮预留空间，避免窄窗口中长路径将按钮挤出可视区域。
         cache_buttons = ttk.Frame(cache_row, style="Card.TFrame")
         cache_buttons.pack(side="right")
         ttk.Button(
@@ -221,8 +298,15 @@ class ExportForm:
             style="Card.Ghost.TButton",
             command=self.clear_cache,
         ).pack(side="right", padx=(0, theme.gap(1)))
-        # 剩下的宽度才是标签的：给它一个保守的初始换行宽度，再跟着实际宽度走，
-        # 缓存目录再长也能整个看到（换行，而不是被切掉）。
+
+        def fit_cache(event: tk.Event) -> None:
+            # 操作按钮占去一半以上宽度时放到下一行，给缓存路径留出空间。
+            stacked = event.width < cache_buttons.winfo_reqwidth() * 2
+            side = "bottom" if stacked else "right"
+            if cache_buttons.pack_info()["side"] != side:
+                cache_buttons.pack_configure(side=side, anchor="e", pady=(theme.gap(1), 0) if stacked else 0)
+
+        cache_row.bind("<Configure>", fit_cache)
         self.cache_label = ttk.Label(
             cache_row,
             textvariable=self.cache_info_var,
@@ -231,7 +315,21 @@ class ExportForm:
             wraplength=theme.gap(50),
         )
         self.cache_label.pack(side="left", fill="x", expand=True)
-        gui.wrap_to_width(self.cache_label, minimum=160)
+        gui.wrap_to_width(self.cache_label, minimum=80)
+
+        def fit_input(_event: tk.Event) -> None:
+            # 卡片画布和外层表单的高度会滞后几轮布局，不能用它们减去已更新的输入框高度。
+            if urls_field.winfo_height() != urls_field.winfo_reqheight():
+                return
+            # 排除筛选行及其外边距，展开时只增加滚动范围。卡片之间和底部各留一份间距。
+            extra = fields.grid_bbox(0, 4, 1, 4)[3]
+            rest = input_card.content_height() - urls_field.winfo_reqheight() - extra
+            available = inner.master.winfo_height() - rest - folder_card.content_height() - 2 * card_gap
+            urls_field.fit_height(available, max_lines=12)
+
+        inner.bind("<Configure>", fit_input, add="+")
+        inner.master.bind("<Configure>", fit_input, add="+")
+        bind_scroll_area(inner.master)
 
         # 固定操作栏独立于滚动区。
         footer = ttk.Frame(column)
@@ -249,19 +347,43 @@ class ExportForm:
         )
         self.retry_button.pack(side="left", padx=(theme.gap(1), 0))
 
+    def _update_input_hint(self, event: tk.Event) -> None:
+        """按非空行计数，串号的有效性在导出时检查。"""
+        if event.widget.edit_modified():
+            event.widget.edit_modified(False)
+            count = len(self._collect_urls())
+            if count == self._input_count:
+                return
+            self._input_count = count
+            self._fit_input_hint()
+            # 任务结束后仍保留上次结果，不能只看导出是否正在运行。
+            if self._activity_state[0] == "待命":
+                self._show_input_activity()
+
+    def _fit_input_hint(self, _event=None) -> None:
+        count = self._input_count
+        if count:
+            options = (f"{count} 行 · Ctrl+Enter 导出", f"{count} 行")
+        else:
+            options = ("每行一个网址或串号", "每行一串")
+        width = self._input_label.winfo_width() - theme.gap(1)
+        font = theme.font(theme.SIZE_SMALL)
+        text = next(
+            (value for value in options if int(self.root.tk.call("font", "measure", font, value)) <= width),
+            options[-1],
+        )
+        if self._input_hint.get() != text:
+            self._input_hint.set(text)
+
+    def _start_from_input(self) -> None:
+        if not self.is_busy() and self._collect_urls():
+            self.start()
+
     def _scroll_area(self, parent: ttk.Frame) -> ttk.Frame:
-        """造一个"装不下就滚动"的纵向容器，返回可往里塞内容的内层 Frame。
+        """返回可滚动的表单容器。
 
-        用法：``inner = self._scroll_area(column)``，然后往 ``inner`` 里 grid 内容。
-
-        画布高度写死（不跟着内容走）是关键：``tk.Canvas`` 的"请求高度"会跟着
-        内嵌窗口的实际高度跑，一旦跟着内容长高，父容器就会被撑成内容那么高，
-        左边栏不再滚动、右边日志栏还会被挤成一条缝。高度固定后行为才可预期。
-
-        用 ``grid`` 不用 ``pack``：调用方（左栏）的底部按钮区也是 ``grid`` 进来的，
-        同一个容器里两种布局管理器各画各的 —— 曾经因此在最小窗口下把
-        「开始导出」压在导出目录卡片上，缓存那一行永远看不到。``row=0`` 配
-        ``column.rowconfigure(0, weight=1)`` 才能让滚动区真的让出底部按钮的高度。
+        固定画布的请求高度，避免内容撑大窗口。滚动区与底部操作栏共用 grid，
+        高度不足时仅缩小滚动区。
         """
         from .. import gui
 
@@ -276,8 +398,13 @@ class ExportForm:
             width=theme.settings_column_width(),
             height=theme.SETTINGS_VIEWPORT_HEIGHT,
         )
-        canvas.pack(side="left", fill="both", expand=True)
+        self._settings_canvas = canvas
         scroll = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        # 预留滚动条宽度，避免换行引起布局反复变化。
+        holder.rowconfigure(0, weight=1)
+        holder.columnconfigure(0, weight=1)
+        holder.columnconfigure(1, minsize=scroll.winfo_reqwidth() + theme.gap(1))
+        canvas.grid(row=0, column=0, sticky="nsew")
         inner = ttk.Frame(canvas)
         window = canvas.create_window(0, 0, anchor="nw", window=inner)
         canvas.configure(yscrollcommand=scroll.set)
@@ -289,24 +416,20 @@ class ExportForm:
             content = inner.winfo_reqheight()
             if width > 1:
                 canvas.itemconfigure(window, width=width)
-            # 不给内容锁死高度，否则折叠区展开后 Tk 不会再发 Configure。
-            # 画布只负责视口，额外空白用 scrollregion 补齐。
+            # 内容高度保持自适应，确保展开筛选区时能收到 Configure 事件。
             canvas.configure(scrollregion=(0, 0, width, max(content, height)))
             needed = height > 1 and content > height + 1
             if needed != self._scroll_needed:
                 self._scroll_needed = needed
                 if needed:
-                    scroll.pack(side="right", fill="y", before=canvas, padx=(theme.gap(1), 0))
+                    scroll.grid(row=0, column=1, sticky="nse")
                 else:
-                    scroll.pack_forget()
-
-        def on_wheel(event: tk.Event) -> None:
-            if self._scroll_needed:
-                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                    scroll.grid_remove()
 
         inner.bind("<Configure>", sync)
         canvas.bind("<Configure>", sync)
-        canvas.bind("<MouseWheel>", on_wheel)
+        canvas.bind("<Map>", sync)
+
         return inner
 
     # ---------- 配置读写 ----------
@@ -324,19 +447,15 @@ class ExportForm:
         return "embed"
 
     def _log_image_mode_note(self) -> None:
-        """「存到同名目录」只有 HTML 与 Markdown 能真落盘：其它格式按内嵌处理，日志里说一句。
-
-        下拉框里四个选项对所有带图格式都露着（不按格式变来变去，好理解），
-        所以选错了不报错，只在开跑时告诉用户这一次实际是怎么处理的。
-        """
+        """旧设置中存在当前格式不支持的图片模式时，说明实际处理方式。"""
         if self.current_image_mode() == "folder" and self.current_format() not in (
             "html",
             "markdown",
         ):
-            self.log("「存到同名目录」只对 HTML 与 Markdown 生效，这次按内嵌处理。")
+            self.log("「存到同名目录」只对 HTML 与 Markdown 生效，本次将内嵌图片。")
 
     def _sync_advanced_options(self) -> None:
-        """同步精细筛选区的可见状态与可读展开提示。"""
+        """同步筛选区和按钮上的筛选摘要。"""
         panel = getattr(self, "_advanced_panel", None)
         if panel is None:
             return
@@ -347,27 +466,71 @@ class ExportForm:
             panel.grid_remove()
 
     def _update_filter_label(self, *_args) -> None:
-        if self._advanced_options_open:
-            label = "−  收起筛选与范围"
-        else:
-            active = [title for title, var in (
-                ("指定饼干", self.hashes_var), ("页数", self.max_pages_var), ("截止串号", self.until_thread_var),
-            ) if var.get().strip() not in ("", "0")]
-            hint = "已启用 " + "、".join(active) if active else "指定饼干、页数、截止串号"
-            label = f"+  筛选与范围  ·  {hint}"
-        self._advanced_toggle_var.set(label)
+        # 指定作者优先于范围单选。保留原范围和编辑中的分隔符，仅切换可见控件。
+        count = len(self.parse_hashes())
+        if count:
+            text = f"已选 {count} 位作者"
+            if text != self._selected_authors.cget("text"):
+                self._selected_authors.configure(text=text)
+                self._fit_authors()
+        if bool(count) != bool(self._selected_authors.winfo_manager()):
+            authors = (self._selected_authors, self.clear_authors_button)
+            hide, show = (self._scope_buttons, authors) if count else (authors, self._scope_buttons)
+            for widget in hide:
+                widget.grid_remove()
+            for widget in show:
+                widget.grid()
+        label = "−  收起筛选与范围" if self._advanced_options_open else self._filter_summary(count)
+        if label != self._advanced_toggle_var.get():
+            self._advanced_toggle_var.set(label)
+
+    def _filter_summary(self, authors: int) -> str:
+        """空间不足时优先保留输入错误和页数上限，选中作者数在范围行始终可见。"""
+        invalid = []
+        try:
+            pages = self.max_pages_limit()
+        except ValueError:
+            pages = 0
+            invalid.append("最多页数")
+        try:
+            until = self.until_thread_id()
+        except ValueError:
+            until = None
+            invalid.append("截止串号")
+        error = "、".join(invalid) + "无效" if invalid else ""
+        limit = f"最多 {pages} 页" if pages else ""
+        cutoff = f"截止串号 {until}" if until else ""
+        selected = f"已选 {authors} 位作者" if authors else ""
+        bounds = " · ".join(filter(None, (error, limit, cutoff)))
+        hint = " · ".join(filter(None, (bounds, selected))) or "指定饼干、页数、截止串号"
+        title = "+  筛选与范围"
+        options = [f"{title}  ·  {hint}"]
+        if bounds:
+            options.extend((f"{title} · {bounds}", f"+ 筛选 · {bounds}"))
+        if invalid:
+            if limit:
+                options.append(f"+ 筛选 · 输入无效 · {limit}")
+            options.extend((f"+ 筛选 · {error}", f"{title} · 输入无效"))
+        elif limit:
+            options.extend((f"{title} · {limit}", f"+ 筛选 · {limit}", f"{title} · 已限页"))
+        elif cutoff:
+            options.append(f"{title} · 已设截止串号")
+        elif selected:
+            options.append(f"+ 筛选 · {selected}")
+        width = self._advanced_toggle.master.winfo_width()
+        for text in options:
+            needed = self.root.tk.call("font", "measure", theme.font(theme.SIZE_SMALL), text)
+            if width <= 1 or int(needed) + theme.gap(6) <= width:
+                return text
+        return title
 
     def toggle_advanced_options(self) -> None:
-        """展开或收起低频筛选项；换肤或字号重绘时保留用户当前选择。"""
+        """切换筛选区，重建窗口时保留展开状态。"""
         self._advanced_options_open = not self._advanced_options_open
         self._sync_advanced_options()
 
     def _sync_image_mode(self) -> None:
-        """图片模式对 HTML / PDF / EPUB 有意义：选它们时露出来，其它格式收起来。
-
-        「存到同名目录」只在 HTML 与 Markdown 下露出来（见 :func:`image_mode_options`）：
-        这两种格式真的能落盘同名目录，PDF 在内存里渲染、EPUB 是 zip，露出来也是白选。
-        """
+        """按导出格式更新图片选项，仅 HTML 与 Markdown 支持同名目录。"""
         from .. import gui
 
         format_key = self.current_format()
@@ -375,14 +538,14 @@ class ExportForm:
         keys, labels = gui.image_mode_options(format_key)
         current = self.current_image_mode()
         if current not in keys:
-            # 换到不认「同名目录」的格式时自动退回「内嵌图片」，别留一个选中却不生效的值。
+            # 切换格式后，原选择不可用时改为内嵌图片。
             current = "embed"
         self._image_mode_keys = keys
         self.image_mode_box.configure(values=labels, state="readonly" if enabled else "disabled")
         self.image_mode_box.current(keys.index(current))
         if not hasattr(self, "_scroll_needed"):
-            return  # 界面还没搭完（构造过程中会调用一次）
+            return  # 首次调用时控件可能尚未创建
         if enabled:
-            self.image_mode_frame.pack(side="left", padx=(theme.gap(2), 0))
+            self.image_mode_frame.grid()
         else:
-            self.image_mode_frame.pack_forget()
+            self.image_mode_frame.grid_remove()

@@ -41,7 +41,7 @@ class EmbeddedImages:
         self.remaining: Counter[str] = Counter()
 
     def scan(self, posts: list[Post]) -> list[list[str]]:
-        """合并时先扫描所有串，防止前一串写完就丢掉后一串还要用的图片。"""
+        """累计图片引用次数。合并导出时先扫描所有串，最后一次引用后再释放缓存。"""
         rows = []
         for post in posts:
             self.check_cancel()
@@ -69,7 +69,7 @@ class EmbeddedImages:
         )
 
     def write(self, rows: list[list[str]], write_post: Callable[[int], None]) -> None:
-        """记录每楼要等到第几张新图，下载一批后写出所有就绪楼层。"""
+        """按楼层记录所需的累计预取图片数，每批下载完成后依次写出已就绪的楼层。"""
         wanted: dict[str, None] = {}
         required: list[int] = []
         capacity = None if self.limit is None else self.limit - len(self.cache)

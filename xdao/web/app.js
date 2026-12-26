@@ -35,7 +35,7 @@ function icon(key) {
 }
 all("[data-icon]").forEach(item => item.prepend(icon(item.dataset.icon)));
 
-// Build in a detached document. The child has an opaque origin and no script or network permission.
+// 在独立文档中排版。预览框使用隔离源，禁止执行脚本和加载外部资源。
 const readerCSS = {{reader.css}};
 let reading = null;
 function showPreview(data) {
@@ -44,7 +44,7 @@ function showPreview(data) {
   $(".paper").dataset.empty = String(!data);
   frame.hidden = !data;
   const badge = $("#readerInfo");
-  badge.replaceChildren(icon("shield"), data ? "隔离预览 · 仅展示首页文字，版式以导出为准" : "隔离预览 · 仅加载文字");
+  badge.replaceChildren(icon("shield"), data ? "隔离预览 · 仅显示第一页文字，版式以导出文件为准" : "隔离预览 · 不加载图片或脚本");
   if (!data) { frame.removeAttribute("srcdoc"); return; }
   const doc = document.implementation.createHTMLDocument("");
   doc.documentElement.dataset.theme = palette();
@@ -66,7 +66,7 @@ function showPreview(data) {
   if (data.matched > data.posts.length) {
     append(doc.body, "p", `本页有 ${data.matched} 层符合条件，仅预览前 ${data.posts.length} 层。`);
   }
-  if (!data.posts.length) append(doc.body, "p", "本页没有符合筛选条件的楼层。");
+  if (!data.posts.length) append(doc.body, "p", "本页没有符合条件的楼层，请检查导出范围和作者筛选。");
   for (const post of data.posts) {
     const article = append(doc.body, "article");
     const head = append(article, "header");
@@ -91,6 +91,10 @@ function applyTheme() {
   return window.pywebview.api.set_theme(palette());
 }
 let noticeTimer;
+function dismissNotice() {
+  clearTimeout(noticeTimer);
+  $("#toast").hidden = true;
+}
 function notify(message) {
   clearTimeout(noticeTimer);
   const toast = $("#toast");
@@ -114,6 +118,53 @@ function tab(logs) {
   $("#logTab").setAttribute("aria-pressed",String(logs));
   if (innerWidth <= 710) $("aside").scrollIntoView();
 }
+function pageLimit(input) {
+  // 先校验原文，避免科学记数或小数被转成整数，甚至下溢为默认值 0。
+  const text = input.value.trim().replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xff10));
+  if (!/^\d*$/.test(text)) return null;
+  const pages = Number(text);
+  return pages <= Number(input.dataset.limit) ? pages : null;
+}
+function focusRange(input) {
+  $("#monitor").close();
+  focusReader(false);
+  $("#advanced").open = true;
+  input.focus();
+  input.select();
+}
+function showActiveOptions() {
+  const fields = $("#export").elements;
+  const filtered = /[^\s,]/.test(fields.include_hashes.value);
+  $("#scope").hidden = filtered;
+  $("#editAuthors").hidden = !filtered;
+  $("#scopeLabel").htmlFor = filtered ? "editAuthors" : "scope";
+  const labels = [], errors = [];
+  const pages = pageLimit(fields.max_pages);
+  fields.max_pages.setCustomValidity(pages === null
+    ? "每串最多页数请填 1 到 " + fields.max_pages.dataset.limit + " 之间的整数。留空或填 0 使用默认上限。" : "");
+  if (pages === null) errors.push("页数无效");
+  else if (pages > 0) labels.push("最多 " + pages + " 页");
+  if (!fields.until_thread_id.validity.valid) errors.push("截止串号无效");
+  else if (/[^0０]/.test(fields.until_thread_id.value.trim())) labels.push("已设截止串号");
+  if (fields.skip_existing.checked) labels.push("跳过已有");
+  if (!fields.use_cache.checked) labels.push("缓存已关");
+  if (fields.merge_export.checked) labels.push("合并导出");
+  $("#activeOptions").replaceChildren(...[...errors,...labels].map((label,index) => {
+    const tag = document.createElement("span");
+    if (index < errors.length) tag.dataset.level = "error";
+    tag.textContent = label;
+    return tag;
+  }));
+}
+$("#editAuthors").onclick = () => {
+  $("#advanced").open = true;
+  $("[name=include_hashes]").focus();
+};
+$("#advanced").addEventListener("input", event => {
+  if (event.target.name === "until_thread_id") event.target.setCustomValidity("");
+  showActiveOptions();
+}, true);
+let mergePreference = false;
 function formatChanged() {
   const format = $("#export").elements.format_key.value;
   const images = $("[name=image_mode]");
@@ -121,13 +172,26 @@ function formatChanged() {
   folder.hidden = folder.disabled = !["html","markdown"].includes(format);
   if (folder.disabled && images.value === "folder") images.value = "embed";
   images.disabled = format === "txt";
+  const merge = $("[name=merge_export]");
+  if (!merge.disabled) mergePreference = merge.checked;
+  merge.disabled = format === "epub";
+  merge.checked = !merge.disabled && mergePreference;
+  $("#mergeLabel").textContent = merge.disabled ? "EPUB 逐串保存" : "合并导出";
+  showActiveOptions();
 }
 $("#expand").onclick = () => focusReader(!document.body.classList.contains("focus"));
 $("#readTab").onclick = () => tab(false);
 $("#logTab").onclick = () => tab(true);
 $("#home").onclick = () => { tab(false); $("#thread").focus(); };
 $("#settings").onclick = () => $("#preferences").showModal();
-$("#watch").onclick = () => $("#monitor").showModal();
+$("#watch").onclick = () => {
+  const enabled = $("#export").elements.use_cache.checked;
+  const verify = $("#watches").elements.verify_cached;
+  verify.disabled = !enabled;
+  verify.closest("label").hidden = !enabled;
+  $("#watchNoCache").hidden = enabled;
+  $("#monitor").showModal();
+};
 all(".close").forEach(btn => btn.onclick = () => btn.closest("dialog").close());
 all("[name=format_key]").forEach(input => input.onchange = formatChanged);
 $("#advanced").ontoggle = event => {
@@ -166,6 +230,6 @@ window.addEventListener("pywebviewready", async () => {
     $("#theme").disabled = false;
     requestAnimationFrame(() => requestAnimationFrame(() => api.rendered()));
   } catch {
-    notify("无法连接桌面服务，请检查 WebView2。");
+    notify("工作区加载失败，请重启程序。");
   }
 }, {once:true});

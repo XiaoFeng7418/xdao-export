@@ -6,7 +6,7 @@ import json
 import pytest
 
 from xdao.cache import CachedThreadFetcher, ThreadCache, post_fingerprint
-from xdao.client import XdaoClient
+from xdao.client import XdaoClient, XdaoError
 from tests.test_cache import FakeApi, make_page, make_reply
 
 
@@ -125,9 +125,77 @@ def test_fingerprint_covers_second_image_and_emoji(artifacts_dir, monkeypatch):
 
 
 def test_bog_error_never_creates_a_valid_cache(artifacts_dir, monkeypatch):
-    from xdao.client import XdaoError
     client = XdaoClient(throttle=0)
     monkeypatch.setattr(client, "_request", lambda *a, **k: b'{"type":"error","code":4004,"info":"missing"}')
     with pytest.raises(XdaoError, match="missing"):
         CachedThreadFetcher(client, cache_dir=artifacts_dir).fetch("https://bog.ac/t/12345678")
     assert not (artifacts_dir / "threads/bog_12345678.json").exists()
+
+
+@pytest.mark.parametrize("action", ["preview", "meta", "fetch"])
+def test_bog_rejects_the_wrong_thread_on_the_first_page(artifacts_dir, monkeypatch, action):
+    from xdao.desktop.tasks import preview
+    from xdao.settings import AppSettings
+
+    wrong = bog_page(count=1)
+    wrong["info"].update(id=9002, title="标题 9002", content="正文 9002")
+    client = XdaoClient(throttle=0, retries=0)
+    monkeypatch.setattr(client, "_request", lambda url: json.dumps(wrong).encode())
+    fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir)
+    url = "https://bog.ac/t/1001"
+    with pytest.raises(XdaoError, match="串号.*1001"):
+        if action == "preview":
+            preview(AppSettings(_path=artifacts_dir / "config.json"), url, client=client)
+        elif action == "meta":
+            fetcher.fetch_meta(1001, site="bog")
+        else:
+            fetcher.fetch(url)
+    cache = ThreadCache.load(artifacts_dir, 1001, site="bog")
+    assert not cache.path.exists() and cache.load_page(1) is None
+
+
+def test_bog_retries_a_wrong_second_page_without_caching_it(artifacts_dir, monkeypatch):
+    calls = []
+    client = XdaoClient(throttle=0, retries=0)
+
+    def request(url):
+        page = int(url.rsplit("/", 1)[1])
+        calls.append(page)
+        data = bog_page(page)
+        data["info"]["id"] = "1001" if page == 1 else 9002
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(client, "_request", request)
+    fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir, retry_attempts=1, retry_delay=0)
+    result = fetcher.fetch("https://bog.ac/t/1001")
+    assert calls == [1, 2, 2] and result.failed_pages == [2] and result.truncated
+    assert "串号" in result.retry_note and [p.id for p in result.posts] == [1001, 7001235]
+    assert ThreadCache.load(artifacts_dir, 1001, site="bog").load_page(2) is None
+
+
+@pytest.mark.parametrize("mismatch", ["id", "main"])
+def test_bog_refetches_a_cached_page_with_the_wrong_thread(artifacts_dir, monkeypatch, mismatch):
+    client, calls = bog_client(monkeypatch)
+    fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir, retry_delay=0)
+    fetcher.fetch("12345678", site="bog")
+    cache = ThreadCache.load(artifacts_dir, 12345678, site="bog")
+    page = cache.load_page(2)
+    if mismatch == "id":
+        page["id"] = 9002
+    else:
+        page["posts"][0]["id"] = 9002
+    page["posts"][1]["content"] = "另一串的回复"
+    cache.store_page(2, page)
+    # 旧版保存错串时，末页指纹同样来自错误的页面。
+    cache.last_page_hash = cache.hash_payload(page)
+    cache.save()
+
+    calls.clear()
+    result = fetcher.fetch("12345678", site="bog")
+    assert calls == ["https://bog.ac/api/threads/12345678/1", "https://bog.ac/api/threads/12345678/2"]
+    assert not result.truncated and len(result.posts) == 3 and result.posts[-1].content == "回复"
+    fixed = cache.load_page(2)
+    assert fixed["id"] == fixed["posts"][0]["id"] == 12345678
+    calls.clear()
+    assert not fetcher.fetch("12345678", site="bog").changed
+    assert calls == ["https://bog.ac/api/threads/12345678/1"]
