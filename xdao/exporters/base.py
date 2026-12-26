@@ -50,6 +50,28 @@ class ImageRepairFailed(Exception):
     """仅补图时仍有图片缺失，保留原文档。"""
 
 
+class ExportBatch:
+    """保留同一批导出和后续重试的文件名归属，不缓存楼层或导出选项。"""
+
+    def __init__(self) -> None:
+        self._owners: dict[str, tuple[tuple[str, int], ...]] = {}
+
+    def available(self, targets: Iterator[Path], owner: tuple[tuple[str, int], ...], *, reserve: bool) -> bool:
+        from unicodedata import normalize
+
+        # 选择同一目录的不同写法（如 子目录/..）时，仍按同一批次避让。
+        keys = {
+            normalize("NFC", os.path.join(os.path.realpath(path.parent), path.name).casefold())
+            for path in targets
+        }
+        if any(self._owners.get(key, owner) != owner for key in keys):
+            return False
+        if reserve:
+            for key in keys:
+                self._owners[key] = owner
+        return True
+
+
 class Exporter:
     """导出格式定义及单串、合并导出的默认实现。"""
 
@@ -80,8 +102,8 @@ class Exporter:
         self.options: dict = dict(options)
         # 监控自行判断是否需要更新，不按文件名跳过。
         self.skip_existing = bool(options.get("skip_existing"))
-        # 同批次按站点和串号区分同名文件，无需保留已导出的楼层。
-        self._batch_owners: dict[str, tuple[str, int]] | None = {} if options.get("batch") else None
+        batch = options.get("batch")
+        self._batch = batch if isinstance(batch, ExportBatch) else (ExportBatch() if batch else None)
         #: 最近一次保存是否复用了已有文件。
         self.last_skipped = False
         self.missing_images: list[str] = []
@@ -147,18 +169,12 @@ class Exporter:
         """按模板生成不含扩展名的文件名，未设置模板时使用默认名称。"""
         return render_filename(self.filename_template, thread, derive_filename(thread))
 
-    @staticmethod
-    def _path_key(path: Path) -> str:
-        from unicodedata import normalize
-
-        return normalize("NFC", str(path.absolute()).casefold())
-
     def target_path(self, thread: ThreadData, output_dir: Path | str) -> Path:
         """查询输出路径，不在当前批次中预留文件名。"""
-        return self._thread_paths(thread, output_dir)[1]
+        return self._document_path([thread], output_dir, self.output_name(thread), reserve=False)
 
-    def _partial_targets(self, path: Path) -> Iterator[Path]:
-        """列出缺页导出会写入的位置，避免把旧配图目录当作新副本的一部分。"""
+    def _output_targets(self, path: Path) -> Iterator[Path]:
+        """文档和同名配图目录需要一起避让。"""
         yield path
         if getattr(self, "image_mode", None) == "folder":
             yield path.with_suffix(".files")
@@ -174,35 +190,35 @@ class Exporter:
             tail = merge_suffix + serial + _PARTIAL_MARK
             stem = title[:MAX_STEM_LENGTH - len(tail)]
             partial = path.with_name(stem + tail + self.suffix)
-            if partial != path and not any(os.path.lexists(item) for item in self._partial_targets(partial)):
+            if partial != path and not any(os.path.lexists(item) for item in self._output_targets(partial)):
                 return partial
 
-    def _thread_paths(self, thread: ThreadData, output_dir: Path | str) -> tuple[Path, Path]:
-        """返回原定路径和实际输出路径，两者都须避开同批其他串预留的文件名。"""
-        stem = sanitize_filename(self.output_name(thread))
-        path = Path(output_dir) / (stem + self.suffix)
-        owner = (thread.site, thread.thread_id)
-        number = 1
-        while True:
-            output = self._protect_output(path, thread.has_failed_pages)
-            if not self._batch_owners or all(
-                self._batch_owners.get(self._path_key(item), owner) == owner for item in {path, output}
-            ):
-                return path, output
+    def _document_path(
+        self, threads: list[ThreadData], output_dir: Path | str, name: str, *, reserve: bool, suffix: str = "",
+    ) -> Path:
+        """选取不与同批其他串冲突的路径。查询不占名，保存时同时保留原名和未完整副本名。"""
+        stem = sanitize_filename(name)
+        incomplete = any(thread.has_failed_pages for thread in threads)
+        owner = tuple((t.site, t.thread_id) for t in threads) if self._batch else ()
+        candidate = stem
+        for number in count(1):
+            if suffix and candidate != suffix.lstrip() and not candidate.endswith(suffix):
+                candidate = candidate[:MAX_STEM_LENGTH - len(suffix)] + suffix
+            path = Path(output_dir) / (candidate + self.suffix)
+            output = self._protect_output(path, incomplete, suffix)
+            if not self._batch or not threads:
+                return output
+            targets = (item for doc in {path, output} for item in self._output_targets(doc))
+            if self._batch.available(targets, owner, reserve=reserve):
+                return output
             # 串号放在开头，避免长标题截断时丢失。仍然重名时再加序号。
-            label = "B.No." if thread.site == "bog" else "No."
+            first = threads[0]
+            label = "B.No." if first.site == "bog" else "No."
             prefix = "" if number == 1 else f"({number}) "
-            name = sanitize_filename(f"{prefix}{label}{thread.thread_id} {stem}")
-            path = path.with_name(name + self.suffix)
-            number += 1
+            candidate = sanitize_filename(f"{prefix}{label}{first.thread_id} {stem}")
 
     def _save_path(self, thread: ThreadData, output_dir: Path) -> Path:
-        """为当前串预留文件名，即使跳过或写入失败也不让同批其他串占用。"""
-        normal, path = self._thread_paths(thread, output_dir)
-        if self._batch_owners is not None:
-            for item in {normal, path}:
-                self._batch_owners[self._path_key(item)] = (thread.site, thread.thread_id)
-        return path
+        return self._document_path([thread], output_dir, self.output_name(thread), reserve=True)
 
     @staticmethod
     def _merge_suffix(size: int) -> str:
@@ -214,15 +230,11 @@ class Exporter:
             return "合并导出"
         return derive_filename(threads[0]) + self._merge_suffix(len(threads))
 
-    def merged_path(self, threads: list[ThreadData], output_dir: Path | str) -> Path:
-        """计算合并文件的输出路径，保留文件名末尾的串数。"""
-        suffix = self._merge_suffix(len(threads))
-        name = sanitize_filename(self.merged_name(threads))
-        # 文件名过长时，只缩短标题部分。
-        if suffix and name != suffix.lstrip() and not name.endswith(suffix):
-            name = name[:MAX_STEM_LENGTH - len(suffix)] + suffix
-        path = Path(output_dir) / (name + self.suffix)
-        return self._protect_output(path, any(thread.has_failed_pages for thread in threads), suffix)
+    def merged_path(self, threads: list[ThreadData], output_dir: Path | str, *, reserve: bool = False) -> Path:
+        """合并文件按有序的站点和串号列表区分，长标题截断时保留串数。"""
+        return self._document_path(
+            threads, output_dir, self.merged_name(threads), reserve=reserve, suffix=self._merge_suffix(len(threads)),
+        )
 
     def prepare_output(self, path: Path) -> None:
         """生成内容前，子类可根据输出路径准备配图目录。"""
@@ -285,7 +297,7 @@ class Exporter:
         """合并保存多个串，返回新写入或复用的文件路径。"""
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        path = self.merged_path(threads, output_dir)
+        path = self.merged_path(threads, output_dir, reserve=True)
         if self._check_destination(path, threads, scope, include_hashes):
             return self.reuse_existing(path)
         if self.save_message:

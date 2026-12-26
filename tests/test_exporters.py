@@ -2196,6 +2196,59 @@ def test_batch_collision_pdf_fallback_uses_its_own_html(tmp_path, monkeypatch):
     assert not exporter.last_skipped and original.read_bytes() == b"keep"
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ("pdf", "html"), ("html", "pdf"), ("html", "markdown"), ("markdown", "html"),
+])
+@pytest.mark.parametrize("skip", [False, True])
+def test_retry_reserves_pdf_fallback_and_shared_image_folders(before, after, skip, tmp_path, monkeypatch):
+    from xdao.exporters import ExportBatch, PdfBuilder, PdfError
+
+    def cannot_print(*args, **kwargs):
+        raise PdfError("offline")
+
+    monkeypatch.setattr(PdfBuilder, "render_pdf", cannot_print)
+    batch = ExportBatch()
+    first, second = sample_thread("同名"), sample_thread("同名")
+    second.thread_id += 1
+    mode = "embed" if "pdf" in (before, after) else "folder"
+    original = create_exporter(before, FakeClient(), image_mode=mode, batch=batch).save(first, output_dir=tmp_path)
+    files = [original, *_folder_images(original)] if mode == "folder" else [original]
+    assert len(files) == (3 if mode == "folder" else 1)
+    saved = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
+
+    retry = create_exporter(after, FakeClient(), image_mode=mode, batch=batch, skip_existing=skip)
+    result = retry.save(second, output_dir=tmp_path)
+    assert result.stem == f"No.{second.thread_id} 同名" and not retry.last_skipped
+    if mode == "folder":
+        assert len(_folder_images(result)) == 2 and result.with_suffix(".files") != original.with_suffix(".files")
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in files} == saved
+
+
+def test_retry_recognizes_the_same_directory_via_parent_reference(tmp_path):
+    exporter = create_exporter("txt", FakeClient(), batch=True)
+    first, second = (ThreadData(i, "同名", "", []) for i in (1, 2))
+    original = exporter.save(first, output_dir=tmp_path)
+    before = original.read_bytes()
+    alias = tmp_path / "子目录" / ".."
+    saved = exporter.save(second, output_dir=alias)
+    assert original.read_bytes() == before and saved.name == "No.2 同名.txt"
+
+
+def test_merged_batch_uses_ordered_members_and_preserves_count(tmp_path):
+    exporter = create_exporter("txt", FakeClient(), batch=True)
+    first, second, third = (ThreadData(i, "长" * 90, "", []) for i in (1, 2, 3))
+    original = exporter.merged_path([first, third], tmp_path)
+    assert exporter.save_many([first, second], output_dir=tmp_path) == original
+    before = original.read_bytes()
+    for members in ([first, third], [second, first]):
+        candidate = exporter.merged_path(members, tmp_path)
+        assert candidate.stem.startswith(f"No.{members[0].thread_id} ")
+        assert candidate.stem.endswith(" 等 2 个串") and len(candidate.stem) <= 80
+        assert exporter.save_many(members, output_dir=tmp_path) == candidate
+    assert original.read_bytes() == before
+    assert exporter.save_many([first, second], output_dir=tmp_path) == original
+
+
 def test_batch_collision_protection_does_not_change_standalone_saves(tmp_path):
     exporter = create_exporter("txt", FakeClient())
     first, second = (ThreadData(i, "同名", "", []) for i in (1, 2))

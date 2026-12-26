@@ -661,7 +661,7 @@ class HtmlBuilder(Exporter):
     ) -> Path:
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        path = self.merged_path(threads, output_dir)
+        path = self.merged_path(threads, output_dir, reserve=True)
         if self._check_destination(path, threads, scope, include_hashes):
             return self.reuse_existing(path)
         if self.save_message:

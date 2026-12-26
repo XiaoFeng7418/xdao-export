@@ -24,7 +24,7 @@ from ._shared import (
     resolve_image_url,
     sanitize_filename,
 )
-from .base import Exporter
+from .base import ExportBatch, Exporter
 from .epub import EpubBuilder
 from .html import HtmlBuilder
 from .markdown import MarkdownBuilder
@@ -51,7 +51,7 @@ def create_exporter(
     font_size: int | None = None,
     stop=None,
     skip_existing: bool | None = None,
-    batch: bool | None = None,
+    batch: bool | ExportBatch | None = None,
 ):
     """按格式标识创建导出器，未知格式默认使用 HTML。"""
     _, _, cls = EXPORTERS.get(format_key, EXPORTERS["html"])
@@ -77,6 +77,7 @@ __all__ = [
     "EXPORTERS",
     "DirChoice",
     "EpubBuilder",
+    "ExportBatch",
     "Exporter",
     "HtmlBuilder",
     "MarkdownBuilder",

@@ -11,6 +11,7 @@ from xdao.cache import CachedThread, CachedThreadFetcher, ThreadMeta
 from xdao.client import Post
 from xdao.settings import AppSettings
 
+from . import make_post
 from .test_gui_entry import _SyncThread, _drain, _fake_app, _patch_gui_export_with_note
 
 
@@ -386,6 +387,118 @@ def test_classic_page_limit_keeps_the_missing_images_report(partial_export, arti
     assert app._activity_state[2:5] == ("warn", 0, 1)
     for value in [body, app.progress_var.get(), app._activity_state[1], "\n".join(app.logs)]:
         assert "缺图 1 张" in value and "成功 1 / 1" not in value
+
+
+def _retry_thread(number, title="同名", site="xdao"):
+    post = make_post(number, f"{site} 正文 {number}", user_hash=str(number), is_po=True)
+    return CachedThread(ThreadMeta(number, title, post.user_hash, 0, site=site), [post])
+
+
+@pytest.fixture
+def retry_export(partial_export):
+    app, _ = partial_export
+    app.start = lambda urls=None, **kwargs: gui.App.start(app, urls, **kwargs)
+    fetch = gui.CachedThreadFetcher.return_value.fetch
+
+    def run(*results, urls=None):
+        fetch.reset_mock()
+        fetch.side_effect = results
+        expected = list(app._last_failed) if urls is None else urls
+        if urls is None:
+            gui.App.retry_failed(app)
+        else:
+            app.start(urls)
+        gui.App._poll_export(app)
+        assert [call.args[0] for call in fetch.call_args_list] == expected
+
+    return app, run
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_retry_keeps_the_other_threads_file(retry_export, artifacts_dir, failed, skip):
+    app, run = retry_export
+    app.settings.skip_existing = skip
+    original = artifacts_dir / "同名.txt"
+    if skip:
+        original.write_bytes(b"keep")
+    urls = ["7001001", "7001002"]
+    results = [_retry_thread(int(url)) for url in urls]
+    retry, results[failed] = results[failed], OSError("抓取失败")
+    run(*results, urls=urls)
+    assert app._last_failed == [urls[failed]]
+    before = original.read_bytes()
+
+    run(retry)
+
+    assert original.read_bytes() == before and not app._last_failed
+    saved = artifacts_dir / f"No.{urls[failed]} 同名.txt"
+    assert retry.posts[0].content in saved.read_text(encoding="utf-8")
+
+
+def test_classic_retry_after_save_failure_keeps_the_reserved_name(retry_export, artifacts_dir):
+    app, run = retry_export
+    second = artifacts_dir / "No.7001002 同名.txt"
+    second.write_bytes(b"keep")
+    app.parse_hashes = lambda: ["7001001"]
+    run(_retry_thread(7001001), _retry_thread(7001002), urls=["7001001", "7001002"])
+    assert app._last_failed == ["7001002"] and second.read_bytes() == b"keep"
+    first = artifacts_dir / "同名.txt"
+    before = first.read_bytes()
+
+    app.parse_hashes = lambda: []
+    run(_retry_thread(7001002))
+
+    assert first.read_bytes() == before and not app._last_failed
+    assert "正文 7001002" in second.read_text(encoding="utf-8")
+
+
+def test_classic_retry_remembers_earlier_rounds_and_distinguishes_sites(retry_export, artifacts_dir):
+    app, run = retry_export
+    urls = ["7001001", "7001002", "https://bog.ac/t/7001001"]
+    run(_retry_thread(7001001), OSError(), OSError(), urls=urls)
+    assert app._last_failed == urls[1:]
+    run(_retry_thread(7001002), OSError())
+    assert app._last_failed == urls[2:]
+    run(_retry_thread(7001001, site="bog"))
+
+    assert not app._last_failed
+    assert "xdao 正文 7001001" in (artifacts_dir / "同名.txt").read_text(encoding="utf-8")
+    assert "正文 7001002" in (artifacts_dir / "No.7001002 同名.txt").read_text(encoding="utf-8")
+    assert "bog 正文 7001001" in (artifacts_dir / "B.No.7001001 同名.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("new_batch", [False, True])
+def test_classic_retry_names_are_local_to_the_batch_and_directory(retry_export, artifacts_dir, new_batch):
+    app, run = retry_export
+    run(_retry_thread(7001001), OSError(), urls=["7001001", "7001002"])
+    assert app._last_failed == ["7001002"]
+    if new_batch:
+        run(_retry_thread(7001002), urls=["7001002"])
+    else:
+        app._output = artifacts_dir / "另一目录"
+        run(_retry_thread(7001002))
+        assert "正文 7001001" in (artifacts_dir / "同名.txt").read_text(encoding="utf-8")
+    assert "正文 7001002" in (app._output / "同名.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("skip, title", [(False, "同名"), (False, "同名（未完整）"), (True, "同名")])
+def test_classic_retry_protects_both_merge_names(retry_export, artifacts_dir, skip, title):
+    app, run = retry_export
+    app.settings.merge_export = True
+    app.settings.skip_existing = skip
+    original = artifacts_dir / "同名.txt"
+    original.write_bytes(b"keep")
+    run(_retry_thread(7001001), OSError(), urls=["7001001", "7001002"])
+    assert app._last_failed == ["7001002"]
+    partial = artifacts_dir / "同名（未完整）.txt"
+    before = partial.read_bytes() if not skip else None
+
+    run(_retry_thread(7001002, title))
+
+    assert original.read_bytes() == b"keep" and not app._last_failed
+    assert (partial.read_bytes() if partial.exists() else None) == before
+    assert "正文 7001002" in (artifacts_dir / f"No.7001002 {title}.txt").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("merge", [False, True])

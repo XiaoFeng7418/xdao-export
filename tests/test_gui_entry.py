@@ -3662,15 +3662,15 @@ def test_retry_failed_hands_the_list_back_to_start(monkeypatch) -> None:
     started: list[object] = []
     logs: list[str] = []
     app = _bare_app(_last_failed=["50000001", "12345678"])
-    app.start = lambda urls=None: started.append(urls)  # noqa: E731
+    app.start = lambda urls=None, **kwargs: started.append((urls, kwargs))  # noqa: E731
     app.log = logs.append
 
     app.retry_failed()
 
-    assert started == [["50000001", "12345678"]]
+    assert started == [(["50000001", "12345678"], {"retry": True})]
     assert logs == ["重试 2 个失败项。"]
     # 传入副本，避免 start() 修改原失败清单。
-    assert started[0] is not app._last_failed
+    assert started[0][0] is not app._last_failed
 
 
 def test_poll_export_swallows_a_broken_log_and_keeps_polling() -> None:

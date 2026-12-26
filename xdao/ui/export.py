@@ -16,7 +16,7 @@ from ..export_report import (
     ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
     take_missing_images, thread_label, write_report,
 )
-from ..exporters import ThreadData
+from ..exporters import ExportBatch, ThreadData
 from ..exporters.base import NoMatchingPosts
 from ..human import duration as human_duration
 from ..paths import OutputDirNotWritable
@@ -107,7 +107,7 @@ class ExportController:
             )
         return output_dir
 
-    def start(self, urls: list[str] | None = None) -> None:
+    def start(self, urls: list[str] | None = None, *, retry: bool = False) -> None:
         # 导出和监控共用缓存及导出目录，不能同时运行。
         from .. import gui
 
@@ -172,6 +172,11 @@ class ExportController:
         pdf_options = pdf_opts.from_settings(self.settings)
         client = self.client
         send = self._export_queue.put
+        # 重试时仅处理失败项，仍须避开同批其他串的文件名。
+        batch = getattr(self, "_export_batch", None) if retry else None
+        if batch is None and len(urls) > 1:
+            batch = ExportBatch()
+        self._export_batch = batch
 
         self._exporting = True
         # 抓取器与导出器共用取消信号。
@@ -228,7 +233,7 @@ class ExportController:
                 font_size=font_size,
                 stop=stop_event,
                 skip_existing=skip_existing,
-                batch=len(urls) > 1,
+                batch=batch,
             )
             if merge_export and not getattr(exporter, "supports_merge", False):
                 queue_log(f"{format_key.upper()} 不支持合并导出，将分别保存。")
@@ -441,7 +446,7 @@ class ExportController:
             return
         urls = list(self._last_failed)
         self.log(f"重试 {len(urls)} 个失败项。")
-        self.start(urls)
+        self.start(urls, retry=True)
 
     def _poll_export(self) -> None:
         from .. import gui
@@ -505,6 +510,8 @@ class ExportController:
         self._exporting = False
         self._export_stop = None
         self._last_failed = list(failed)
+        if not failed:
+            self._export_batch = None
         output_dir = self._resolved_output_dir()
         notes = [line for line in (incomplete or []) if line]
         complete = succeeded - len(notes) - (images.image_only_threads if images else 0)

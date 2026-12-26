@@ -516,7 +516,7 @@ class PdfBuilder(Exporter):
         self.fallback_note = ""
         super()._reset_save_state()
 
-    def _partial_targets(self, path: Path) -> Iterator[Path]:
+    def _output_targets(self, path: Path) -> Iterator[Path]:
         # 选择文件名时一并检查备用 HTML，避免回退时覆盖或误用已有网页。
         yield path
         if self.fallback_html:
@@ -589,7 +589,7 @@ class PdfBuilder(Exporter):
         """将多个串合并为一份 PDF。启用 ``fallback_html`` 时，渲染失败后改存 HTML。"""
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
-        path = self.merged_path(threads, output_dir)
+        path = self.merged_path(threads, output_dir, reserve=True)
         return self._save_pdf(
             path, threads, scope, include_hashes,
             lambda target: self._html.write_merged(threads, scope, include_hashes, target)
