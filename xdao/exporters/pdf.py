@@ -548,10 +548,19 @@ class PdfBuilder(Exporter):
         )
         return self.render_pdf(None, output_pdf.parent, output_pdf, html_writer=writer)
 
-    def _save_pdf(self, path: Path, write_html: Callable[[Path], Path]) -> Path:
+    def _save_pdf(
+        self, path: Path, threads: list[ThreadData], scope: str, include_hashes: list[str] | None,
+        write_html: Callable[[Path], Path],
+    ) -> Path:
+        def check_destination(target: Path) -> bool:
+            return self._check_destination(target, threads, scope, include_hashes)
+
+        if check_destination(path):
+            return self.reuse_existing(path)
+        self._notify(self.save_message)
         if not self.fallback_html:
             return self.render_pdf(None, path.parent, path, html_writer=write_html)
-        fallback = _FallbackHtml(write_html, path.with_suffix(".html"), self._should_skip)
+        fallback = _FallbackHtml(write_html, path.with_suffix(".html"), check_destination)
         try:
             return self.render_pdf(None, path.parent, path, html_writer=fallback)
         except PdfError:
@@ -581,11 +590,9 @@ class PdfBuilder(Exporter):
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self.merged_path(threads, output_dir)
-        if self._should_skip(path):
-            return self.reuse_existing(path)
-        self._notify(self.save_message)
         return self._save_pdf(
-            path, lambda target: self._html.write_merged(threads, scope, include_hashes, target)
+            path, threads, scope, include_hashes,
+            lambda target: self._html.write_merged(threads, scope, include_hashes, target)
         )
 
     def save(
@@ -598,9 +605,7 @@ class PdfBuilder(Exporter):
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self._save_path(thread, output_dir)
-        if self._should_skip(path):
-            return self.reuse_existing(path)
-        self._notify(self.save_message)
         return self._save_pdf(
-            path, lambda target: self._html.write_document(thread, scope, include_hashes, target)
+            path, [thread], scope, include_hashes,
+            lambda target: self._html.write_document(thread, scope, include_hashes, target)
         )

@@ -9,10 +9,102 @@ import pytest
 from main import main
 from xdao import gui
 from xdao.exporters import PdfError, ThreadData, create_exporter
+from xdao.exporters.base import NoMatchingPosts
 
 from . import FakeClient, sample_thread
 from .test_cli import patch_offline
 from .test_gui_entry import _SyncThread, _fake_app
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "epub", "pdf"])
+def test_empty_filter_preserves_existing_output_and_images(fmt, artifacts_dir, monkeypatch):
+    builder = create_exporter(fmt, FakeClient(), image_mode="folder", batch=True)
+    if fmt == "pdf":
+        monkeypatch.setattr(builder, "render_pdf", lambda *a, **kw: pytest.fail("不应启动打印"))
+    thread = sample_thread()
+    original = builder.target_path(thread, artifacts_dir)
+    original.write_bytes(b"keep")
+    modified = original.stat().st_mtime_ns
+    folder = original.with_suffix(".files")
+    folder.mkdir()
+    (folder / "old.jpg").write_bytes(b"photo")
+    with pytest.raises(NoMatchingPosts, match="已保留同名文件"):
+        builder.save(thread, output_dir=artifacts_dir, include_hashes=["absent"])
+    assert not builder.last_skipped
+    assert original.read_bytes() == b"keep" and original.stat().st_mtime_ns == modified
+    assert [p.read_bytes() for p in folder.iterdir()] == [b"photo"]
+    assert builder.target_path(replace(thread, thread_id=2), artifacts_dir) != original
+    builder.skip_existing = True
+    assert builder.save(thread, output_dir=artifacts_dir, include_hashes=["absent"]) == original
+    assert builder.last_skipped
+
+
+@pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "pdf"])
+def test_merged_filter_checks_all_threads(fmt, artifacts_dir, monkeypatch):
+    builder = create_exporter(fmt, FakeClient(), image_mode="drop")
+    thread = sample_thread()
+    threads = [replace(thread, posts=thread.posts[:1]), replace(thread, thread_id=2, posts=thread.posts[1:])]
+    original = builder.merged_path(threads, artifacts_dir)
+    original.write_bytes(b"keep")
+    if fmt == "pdf":
+        def render(html, work, output, **kwargs):
+            output.write_bytes(b"%PDF-offline")
+            return output
+
+        monkeypatch.setattr(builder, "render_pdf", render)
+    with pytest.raises(NoMatchingPosts):
+        builder.save_many(threads, output_dir=artifacts_dir, include_hashes=["absent"])
+    assert original.read_bytes() == b"keep"
+    assert builder.save_many(threads, output_dir=artifacts_dir, include_hashes=["other999"]) == original
+    assert original.read_bytes() != b"keep" and not builder.last_skipped
+
+
+@pytest.mark.parametrize("merged", [False, True])
+@pytest.mark.parametrize("rendered", [False, True])
+def test_empty_filter_protects_pdf_fallback_only_if_needed(artifacts_dir, monkeypatch, merged, rendered):
+    builder = create_exporter("pdf", FakeClient(), fallback_html=True)
+    thread = sample_thread()
+    data = [thread, thread] if merged else thread
+    output = builder.merged_path(data, artifacts_dir) if merged else builder.target_path(data, artifacts_dir)
+    save = builder.save_many if merged else builder.save
+    fallback = output.with_suffix(".html")
+    fallback.write_bytes(b"old page")
+
+    def render(html, work, output, html_writer):
+        if rendered:
+            output.write_bytes(b"%PDF-offline")
+            return output
+        raise PdfError("offline")
+
+    monkeypatch.setattr(builder, "render_pdf", render)
+    if rendered:
+        assert save(data, output_dir=artifacts_dir, include_hashes=["absent"]) == output
+        assert output.is_file()
+    else:
+        with pytest.raises(NoMatchingPosts):
+            save(data, output_dir=artifacts_dir, include_hashes=["absent"])
+        assert not output.exists()
+        builder.skip_existing = True
+        assert save(data, output_dir=artifacts_dir, include_hashes=["absent"]) == fallback
+        assert builder.last_skipped
+    assert fallback.read_bytes() == b"old page"
+
+
+def test_po_filter_keeps_nonempty_file_but_allows_new_and_partial_files(artifacts_dir):
+    builder = create_exporter("txt", FakeClient())
+    thread = sample_thread()
+    thread.posts = thread.posts[1:]
+    original = builder.target_path(thread, artifacts_dir)
+    original.touch()
+    assert builder.save(thread, "po", artifacts_dir) == original
+    assert "楼层数：0" in original.read_text(encoding="utf-8")
+    original.write_bytes(b"keep")
+    with pytest.raises(NoMatchingPosts):
+        builder.save(thread, "po", artifacts_dir)
+    partial = builder.save(replace(thread, has_failed_pages=True), "po", artifacts_dir)
+    assert partial.stem.endswith("（未完整）") and original.read_bytes() == b"keep"
+    assert builder.save(thread, "all", artifacts_dir) == original
+    assert "回复正文" in original.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("fmt", ["html", "markdown", "txt", "epub", "pdf"])
@@ -241,6 +333,31 @@ def test_complete_requested_range_keeps_the_output_name(artifacts_dir, monkeypat
         assert saved.name in report.read_text(encoding="utf-8")
     else:
         assert not list(artifacts_dir.glob("导出报告-*.txt"))
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_cli_empty_filter_explains_why_the_file_was_kept(tmp_path, monkeypatch, capsys, merged):
+    _, cache = patch_offline(monkeypatch)
+
+    def fetch(self, url, **kw):
+        thread = sample_thread("作者测试")
+        return SimpleNamespace(meta=replace(thread, thread_id=int(url)), posts=thread.posts, reason="已读取全部页面")
+
+    monkeypatch.setattr(cache.CachedThreadFetcher, "fetch", fetch)
+    args = ["7001", "-o", str(tmp_path), "-f", "txt"]
+    if merged:
+        args[1:1] = ["7002", "--merge"]
+    assert main(args) == 0
+    original, = tmp_path.glob("*.txt")
+    before = original.read_bytes(), original.stat().st_mtime_ns
+    capsys.readouterr()
+    assert main([*args, "--hashes", "absent"]) == 1
+    for text in (capsys.readouterr().err, (tmp_path / "xdao-export.log").read_text(encoding="utf-8")):
+        assert "筛选后没有楼层，已保留同名文件" in text and "absent" not in text
+    assert (original.read_bytes(), original.stat().st_mtime_ns) == before
+    assert list(tmp_path.glob("*.txt")) == [original]
+    assert main([*args, "--no-hashes"]) == 0
+    assert original.read_bytes() == before[0]
 
 
 def test_cli_complete_requested_range_has_no_missing_page_report(artifacts_dir, monkeypatch, capsys):

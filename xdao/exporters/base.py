@@ -14,7 +14,7 @@ from itertools import count
 from pathlib import Path
 
 from ..cancel import check as check_cancel
-from ..client import XdaoClient
+from ..client import XdaoClient, XdaoError
 from ..paths import ensure_writable
 from ._shared import MAX_STEM_LENGTH, ThreadData, derive_filename, render_filename, sanitize_filename
 
@@ -37,6 +37,13 @@ def staged_output(path: Path, stop=None) -> Iterator[Path]:
         with suppress(OSError):
             part.unlink()
         raise
+
+
+class NoMatchingPosts(XdaoError):
+    """筛选结果为空，禁止覆盖已有内容。"""
+
+    def __init__(self) -> None:
+        super().__init__("筛选后没有楼层，已保留同名文件。请检查指定作者和抓取范围。")
 
 
 class ImageRepairFailed(Exception):
@@ -91,14 +98,27 @@ class Exporter:
         self.last_skipped = False
         self.missing_images.clear()
 
-    def _should_skip(self, path: Path) -> bool:
-        if not self.skip_existing:
-            return False
+    @staticmethod
+    def _nonempty_file(path: Path) -> bool:
         try:
             info = path.stat()
         except FileNotFoundError:
             return False
         return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+    def _should_skip(self, path: Path) -> bool:
+        return self.skip_existing and self._nonempty_file(path)
+
+    def _check_destination(
+        self, path: Path, threads: list[ThreadData], scope: str, include_hashes: list[str] | None,
+    ) -> bool:
+        """返回是否复用旧文件。筛选后整份文档为空时，拒绝覆盖已有内容。"""
+        if self.skip_existing:
+            return self._should_skip(path)
+        if (include_hashes or scope == "po") and self._nonempty_file(path):
+            if not any(thread.filter_posts(scope, include_hashes) for thread in threads):
+                raise NoMatchingPosts()
+        return False
 
     def check_cancel(self) -> None:
         """收到取消请求时抛出 :class:`~xdao.cancel.ExportCancelled`。"""
@@ -244,7 +264,7 @@ class Exporter:
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self._save_path(thread, output_dir)
-        if self._should_skip(path):
+        if self._check_destination(path, [thread], scope, include_hashes):
             return self.reuse_existing(path)
         if self.save_message:
             self._notify(self.save_message)
@@ -266,7 +286,7 @@ class Exporter:
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self.merged_path(threads, output_dir)
-        if self._should_skip(path):
+        if self._check_destination(path, threads, scope, include_hashes):
             return self.reuse_existing(path)
         if self.save_message:
             self._notify(self.save_message)

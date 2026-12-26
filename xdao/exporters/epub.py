@@ -175,7 +175,7 @@ class EpubBuilder(Exporter):
         self._reset_save_state()
         output_dir = ensure_writable(output_dir)
         path = self._save_path(thread, output_dir)
-        if self._should_skip(path):
+        if self._check_destination(path, [thread], scope, include_hashes):
             return self.reuse_existing(path)
         return self.build(
             thread,
