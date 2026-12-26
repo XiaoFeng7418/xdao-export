@@ -25,7 +25,7 @@ async function workspace() {
     calls.push(action);
     if (action === "init") return {result:{settings:{}, targets:[]}};
     if (action === "poll") return {result:{events:[], running:false, done:500, total:500,
-      message:"上一轮结果", warning:true, suggest_login:true}};
+      message:"上次结果", warning:true, suggest_login:true}};
     return {result:{started:true}};
   }};
   const context = { $, window:{pywebview:{api}}, notify: text => notices.push(text), reading:null,
@@ -65,7 +65,7 @@ for (const id of ["start", "preview"]) {
     finish({error:"无法启动"});
     await task;
     assert.deepEqual(notices, ["无法启动"]);
-    assert.equal($("output").textContent, id === "preview" ? "上次导出 · 上一轮结果" : "上一轮结果");
+    assert.equal($("output").textContent, id === "preview" ? "上次导出 · 上次结果" : "上次结果");
     assert.equal($("output").dataset.level, "warn");
     assert.equal($("#relogin").hidden, id === "preview");
     assert.ok($("progress").hidden && $("#cancel").hidden);
