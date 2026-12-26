@@ -17,11 +17,11 @@
 
 Windows 桌面版实机截图，串内容为演示数据。[桌面版指南](docs/desktop.md) · [浅色](docs/screenshot.png) · [深色](docs/screenshot-dark.png)
 
-源码最新版 **v0.26.0** 仍是[本地候选版](docs/releases/RELEASE_NOTES_v0.26.0.md)。顶部下载链接指向已发布版本。Windows 默认打开 WebView2 工作区，缺少 WebView2 Runtime 时自动打开经典版。也可在经典版设置中选择[启动时优先打开经典版](docs/desktop.md#打开工作区)。
+最新版 **v0.26.0** 支持[长串缺页检查、经典版启动偏好和工作区直接登录](docs/releases/RELEASE_NOTES_v0.26.0.md)。Windows 默认打开 WebView2 工作区，缺少 WebView2 Runtime 时自动打开经典版。也可在经典版设置中选择[启动时优先打开经典版](docs/desktop.md#打开工作区)。
 
 ## 三步导出第一串
 
-1. **核对并解压**　使用与版本匹配的压缩包和校验文件。候选版的文件名为 `xdao-export-v0.26.0-win64.zip` 和 `xdao-export-v0.26.0-win64.zip.sha256`。核对后解压至可写目录，保留相邻的 `_internal` 文件夹，双击 `xdao-export.exe`。
+1. **核对并解压**　使用与版本匹配的压缩包和校验文件。本版的两个附件为 `xdao-export-v0.26.0-win64.zip` 和 `xdao-export-v0.26.0-win64.zip.sha256`。核对后解压至可写目录，保留相邻的 `_internal` 文件夹，双击 `xdao-export.exe`。
 2. **粘贴地址**　每行一个 X 岛（nmbxd1.com）或 B 岛（bog.ac）公开串网址。纯串号默认走 X 岛。B 岛公开串免登录。要登录 X 岛，点工作区顶部的「登录 X 岛」即可打开原生登录窗口，清单和选项都会保留。经典版请点「登录 / 设置饼干」。
 3. **选择格式和目录**　WebView2 工作区可点「预览」查看范围内第一串的首页文字。选 HTML 内嵌图片可把正文和图片存进同一个文件。点「开始导出」或在清单里按 `Ctrl+Enter`，在右侧查看进度和日志。
 
@@ -32,7 +32,7 @@ Windows 桌面版实机截图，串内容为演示数据。[桌面版指南](doc
 <details>
 <summary>如何核对 SHA256 和签名状态</summary>
 
-将压缩包和校验文件放在同一目录。以下命令以本地候选版为例，其他版本请替换文件名。
+将压缩包和校验文件放在同一目录。以下命令以 v0.26.0 为例，其他版本请替换文件名。
 
 ```powershell
 Get-FileHash .\xdao-export-v0.26.0-win64.zip -Algorithm SHA256
@@ -125,7 +125,7 @@ xdao/desktop/ Windows 宿主、设置校验与后台任务
 xdao/web/     HTML、CSS、JavaScript、SVG 与隔离阅读预览
 docs/         使用指南、发布说明与审计资产
 tools/        构建、截图、仓库检查与维护工具
-tests/        4553 个离线单元测试（4541 通过，另 12 项默认跳过）
+tests/        4556 个离线单元测试（4544 通过，另 12 项默认跳过）
 ```
 
 用例总数由 `pytest --collect-only` 收集，并由文档事实守卫核验；真机、权限及打包产物用例仅在满足各自明确条件时跳过。无显示环境需显式声明无头模式，额外跳过 Tk 用例，不能视作已验证界面。开发检查（pytest / Ruff 仅为开发工具）：

@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [使用指南](USAGE.md) · [隐私说明](PRIVACY.md)
 
-[v0.26.0 本地候选版](releases/RELEASE_NOTES_v0.26.0.md)支持 WebView2 工作区和经典 Tk 界面。默认优先打开 WebView2 工作区。两种界面和 CLI 共用已保存的配置、站点适配器、缓存和导出器。
+[v0.26.0](releases/RELEASE_NOTES_v0.26.0.md)支持 WebView2 工作区和经典 Tk 界面。默认优先打开 WebView2 工作区。两种界面和 CLI 共用已保存的配置、站点适配器、缓存和导出器。
 
 ## 打开工作区
 

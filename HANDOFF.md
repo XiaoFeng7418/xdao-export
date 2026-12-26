@@ -1,6 +1,6 @@
 # 项目技术说明
 
-> 本文对应 2026-12-23 的 v0.26.0 本地候选版，汇总项目架构、模块职责、测试与构建信息。
+> 本文对应 2026-12-26 的 v0.26.0，汇总项目架构、模块职责、测试与构建信息。
 
 ## 一、项目概述
 
@@ -40,7 +40,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4553 项，数量以 `pytest --collect-only` 的收集结果为准。
+单元测试 4556 项，数量以 `pytest --collect-only` 的收集结果为准。
 其中 11 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
 其中经典界面相关的 507 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
@@ -97,7 +97,7 @@ xdao-export/
 │  ├─ __init__.py          共享夹具：FakeClient、make_post、sample_thread
 │  ├─ conftest.py          测试夹具 + 两侧硬守卫：用户配置只读、白名单外跳过即失败
 │  ├─ test_bog_cache.py    B 岛分页归一化、尾页刷新、多图缓存与跨站点键隔离（13）
-│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（214）
+│  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（217）
 │  ├─ test_cache_cleanup.py 经典版缓存识别、混合目录和监控记录保护（15）
 │  ├─ test_cdp.py          CDP 协议层：帧编解码、握手校验、调试接口重试、挑页面标签、命令配对与断线（111）
 │  ├─ test_client.py       客户端层：Cookie 管理、登录跳转页、userhash 解析、验证码体解包、deflate 解压、API 前缀缓存、并发节流与图片落盘（72）

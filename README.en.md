@@ -17,11 +17,11 @@
 
 Windows desktop workspace with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-This guide covers the [v0.26.0 local release candidate](docs/releases/RELEASE_NOTES_v0.26.0.md). The download link above points to the latest published build. Windows opens the WebView2 workspace by default and falls back to the classic interface if the runtime is unavailable. You can also [set classic mode as the startup preference](docs/desktop.md#打开工作区). The desktop UI is in Chinese.
+[Version 0.26.0](docs/releases/RELEASE_NOTES_v0.26.0.md) checks long threads for missing pages, lets you start in classic mode and opens the login dialog directly from the workspace. Windows opens the WebView2 workspace by default and falls back to the classic interface if the runtime is unavailable. You can also [set classic mode as the startup preference](docs/desktop.md#打开工作区). The desktop UI is in Chinese.
 
 ## Your first export in three steps
 
-1. **Verify and unzip.** Use the archive and checksum file for the same version. The local candidate uses the names `xdao-export-v0.26.0-win64.zip` and `xdao-export-v0.26.0-win64.zip.sha256`. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
+1. **Verify and unzip.** Use the archive and checksum file for the same version. For v0.26.0, download `xdao-export-v0.26.0-win64.zip` and `xdao-export-v0.26.0-win64.zip.sha256`. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
 2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. To sign in to X island, select “登录 X 岛” at the top of the workspace. The native dialog opens without losing your list or settings. In classic mode, select “登录 / 设置饼干”.
 3. **Choose a format and destination.** In WebView2, click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` in the thread list to export.
 
@@ -32,7 +32,7 @@ The portable build is unsigned. Check its source before opening it. Selecting �
 <details>
 <summary>Verify the SHA256 checksum and review signing status</summary>
 
-Put the archive and checksum file in the same folder. These PowerShell commands use the local candidate filenames. Substitute the filenames for your version.
+Put the archive and checksum file in the same folder. These PowerShell commands use the v0.26.0 filenames. Substitute the filenames for your version.
 
 ```powershell
 Get-FileHash .\xdao-export-v0.26.0-win64.zip -Algorithm SHA256
