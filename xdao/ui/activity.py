@@ -69,12 +69,13 @@ class ActivityView:
             if self._activity_compact != compact:
                 self._activity_compact = compact
                 for body in (activity.body, card.body):
-                    body.configure(pady=theme.gap(1 if compact else 3))
+                    body.configure(pady=theme.gap(0.5 if compact else 3))
+                head.pack_configure(pady=(0, theme.gap(1 if compact else 1.5)))
+                self._activity_detail.pack_configure(pady=(theme.gap(1 if compact else 1.5), 0))
                 if compact:
                     self._activity_title.grid_remove()
                     self._activity_metric.configure(style="CardHeading.TLabel")
                     self._activity_metric.grid(row=0, column=0, sticky="w", pady=0)
-                    self._activity_eta.grid(row=0, column=1, columnspan=1, sticky="e", padx=theme.gap(2), pady=0)
                 else:
                     self._activity_title.grid(row=0, column=0, columnspan=2, sticky="w")
                     self._activity_metric.configure(style="CardMetric.TLabel")
@@ -114,6 +115,9 @@ class ActivityView:
         self._apply_log_filter()
         self._add_context_menu(self.log_text)
         log_body.bind("<Configure>", lambda _e: self._fit_log_height())
+        if state is None:
+            # 启动提示可能折行超出小窗口。首次排版后定位到末尾，重建时沿用原阅读位置。
+            self.log_text.after_idle(self.log_text.see, "end")
 
     def _build_log_toolbar(self, parent: tk.Frame) -> None:
         """工具栏按功能分组换行，适应窄窗口和升级时的按钮宽度变化。"""
@@ -211,7 +215,7 @@ class ActivityView:
         self.progress_bar.set_tone(tone)
 
     def _fit_activity(self, _event=None) -> None:
-        """窗口较矮时将标题与百分比并排显示，详情缩至一行。"""
+        """窗口较矮时隐藏标题，详情限一行。计数和剩余时间放不下时另起一行。"""
         from .. import gui
 
         phase, detail, _, done, total, eta = self._activity_state
@@ -243,9 +247,23 @@ class ActivityView:
             room -= self._activity_pill.winfo_reqwidth() + theme.gap(3)
 
         text = f"{done} / {total}" if total > 0 else ""
-        if text and done > 0 and eta > 1:
-            remaining = f"约剩 {human_duration(eta)}"
+        remaining = f"约剩 {human_duration(eta)}" if text and done > 0 and eta > 1 else ""
+        separate = False
+        if compact:
+            # 先收拢斜杠两侧的空格。长状态仍留不下完整计数时，整组另起一行。
+            if text and measure(text) > room:
+                text = f"{done}/{total}"
+            separate = bool(text) and max(measure(text), measure(remaining.replace(" ", ""))) > room
+            if separate:
+                label.grid(row=1, column=0, columnspan=3, sticky="e", padx=0, pady=0)
+                room = limit
+            else:
+                label.grid(row=0, column=1, columnspan=1, sticky="e", padx=theme.gap(2), pady=0)
+        if remaining:
             line = f"{text}  ·  {remaining}"
+            if separate and measure(line) > room:
+                short = remaining.replace(" ", "").removeprefix("约").replace("小时", "时")
+                line = f"{text} {short}"
             if compact and measure(remaining) > room:
                 remaining = remaining.replace(" ", "")
             text = line if measure(line) <= room else f"{text}\n{remaining}"
@@ -285,6 +303,9 @@ class ActivityView:
         except (tk.TclError, TypeError, ValueError):
             return
         if available > 0 and linespace > 0:
+            # 进度区增高时，先记住日志是否在底部，避免视口收窄后误以为用户上滚。
+            if self.log_text.yview()[1] >= 0.999:
+                self.log_text.after_idle(self.log_text.see, "end")
             lines = max(1, available // (linespace + 2 * theme.gap(0.5)))
             if int(self.log_text.cget("height")) != lines:
                 self.log_text.configure(height=lines)

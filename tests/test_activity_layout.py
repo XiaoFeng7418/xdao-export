@@ -139,16 +139,23 @@ def test_log_placeholder_and_error_button_follow_filter_and_clear(activity):
 
 
 @pytest.fixture
-def full_app(artifacts_dir):
+def full_app(artifacts_dir, request):
     root = make_root()
     previous = theme.PALETTE, theme.font_scale(), theme.dpi_scale(), root.tk.call("tk", "scaling")
     try:
+        large = getattr(request, "param", None) == "large"
+        if large:
+            root.tk.call("tk", "scaling", 2.0)
+            theme.set_dpi_scale(1.5)
         root.geometry("1060x760+3000+3000")
         settings = AppSettings(
             _path=artifacts_dir / "config.json", cache_dir=str(artifacts_dir / "cache"),
-            output_dir=str(artifacts_dir / "out"), theme_name="light", ui_font_scale=1.0,
+            output_dir=str(artifacts_dir / "out"), theme_name="light", ui_font_scale=1.5 if large else 1.0,
         )
         app = gui.App(root, settings=settings, maintenance=False)
+        if large:
+            root.minsize(940, 680)
+            root.geometry("940x680")
         root.update()
         yield app
     finally:
@@ -159,6 +166,61 @@ def full_app(artifacts_dir):
         gui.refresh_colors()
         gui.refresh_fonts(root)
         root.destroy()
+
+
+@pytest.mark.parametrize("full_app", ["large"], indirect=True)
+def test_startup_log_follows_new_entries_until_manually_scrolled(full_app):
+    app = full_app
+    log = app.log_text
+    for index in range(10):
+        app.log(f"已导出第 {index + 1} 个串")
+    app.root.update()
+    assert log.yview()[1] == 1
+    assert log.dlineinfo("end-2c") is not None
+    app._present_activity("还有待重试项", "剩余 2 项", "warn", 1234, 1234)
+    app.root.update()
+    app.log("还有待重试项")
+    app.root.update()
+    assert log.yview()[1] == 1
+    log.yview_moveto(0)
+    app._present_activity("导出中", "正在抓取", "accent", 1, 2)
+    app.root.update()
+    app.log("继续导出")
+    app.root.update()
+    assert log.index("@0,0") == "1.0"
+    log.yview_moveto(1)
+    app.log("导出结束")
+    app.root.update()
+    assert log.yview()[1] == 1
+
+
+@pytest.mark.parametrize("full_app", ["large"], indirect=True)
+def test_compact_progress_keeps_counts_horizontal_and_log_visible(full_app):
+    app = full_app
+    line = int(app.root.tk.call("font", "metrics", gui.MONO_FONT, "-linespace"))
+    for phase, done, total, eta in (
+        ("还有待重试项", 1, 1, 0),
+        ("还有待重试项", 1234, 1234, 0),
+        ("合并文件不完整", 100, 150, 0),
+        ("导出中", 12345, 30000, 45240),
+    ):
+        app._present_activity(phase, "任务详情", "warn", done, total, eta)
+        app.root.update()
+        label = app._activity_eta
+        assert app._activity_state[0] == phase
+        assert app._activity_pill._text == phase
+        assert f"{done}/{total}" in label.cget("text").replace(" ", "")
+        if eta:
+            assert "剩" in label.cget("text")
+        assert app.log_text.winfo_ismapped()
+        assert app.log_text.winfo_height() >= 2 * line + theme.gap(3)
+        assert label.winfo_height() <= app._activity_pill.winfo_height() * (2 if eta else 1)
+        for widget in (app._activity_metric, label, app._activity_pill, app._activity_detail):
+            _assert_visible(app, widget)
+    app.root.geometry("1500x950")
+    app.root.update()
+    assert "12345 / 30000" in label.cget("text")
+    assert "12 小时 34 分" in label.cget("text")
 
 
 def test_filter_and_error_count_survive_theme_and_font_rebuilds(full_app):
