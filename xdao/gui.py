@@ -1326,7 +1326,7 @@ class App(
 
         self._build_ui()
         self.refresh_cache_info()
-        self.log("就绪。输入串网址或串号后点击「开始导出」。")
+        self.log("就绪。")
         if getattr(self.settings, "load_failed", False) is True:
             self.log(_CONFIG_UNREADABLE + "本次更改仅在当前窗口有效。")
         if skipped:

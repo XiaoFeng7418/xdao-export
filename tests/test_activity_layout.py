@@ -172,6 +172,7 @@ def full_app(artifacts_dir, request):
 def test_startup_log_follows_new_entries_until_manually_scrolled(full_app):
     app = full_app
     log = app.log_text
+    assert log.yview() == (0.0, 1.0)
     for index in range(10):
         app.log(f"已导出第 {index + 1} 个串")
     app.root.update()

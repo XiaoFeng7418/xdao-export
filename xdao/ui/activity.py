@@ -116,7 +116,7 @@ class ActivityView:
         self._add_context_menu(self.log_text)
         log_body.bind("<Configure>", lambda _e: self._fit_log_height())
         if state is None:
-            # 启动提示可能折行超出小窗口。首次排版后定位到末尾，重建时沿用原阅读位置。
+            # 首次排版后显示最新日志，重建时保留阅读位置。
             self.log_text.after_idle(self.log_text.see, "end")
 
     def _build_log_toolbar(self, parent: tk.Frame) -> None:
