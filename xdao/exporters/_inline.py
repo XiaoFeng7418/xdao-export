@@ -91,7 +91,7 @@ class BodyParser(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._pending = 0
+        self._pending_breaks = 0
         self._breaks = 2  # 首个块前不加空行
         self._lists: list[int | None] = []
         self._example_prefix = False
@@ -107,10 +107,10 @@ class BodyParser(HTMLParser):
     def _flush_boundary(self) -> None:
         self._flush_line_end()
         # 相邻的闭标签和开标签只分隔一次；显式 br 已给出的行距不再重复。
-        while self._breaks < self._pending:
+        while self._breaks < self._pending_breaks:
             self.line_break()
             self._breaks += 1
-        self._pending = 0
+        self._pending_breaks = 0
         if self._marker:
             self.write_data(self._marker)
             self._marker = ""
@@ -128,7 +128,7 @@ class BodyParser(HTMLParser):
         if closing or tag == 'li':
             self._marker = ""
         if not self._marker:
-            self._pending = max(self._pending, 2 if tag == 'p' else 1)
+            self._pending_breaks = max(self._pending_breaks, 2 if tag == 'p' else 1)
         if tag in ('ul', 'ol'):
             if not closing:
                 self._lists.append(self._ordinal(attrs, 'start', 1) if tag == 'ol' else None)
@@ -159,9 +159,9 @@ class BodyParser(HTMLParser):
             else:
                 self._block(tag, attrs)
             return
-        if tag == 'br' and self._pending == 2:
+        if tag == 'br' and self._pending_breaks == 2:
             # 空段落中的 br 已占一行，不再叠加两次换行。
-            self._pending = 1
+            self._pending_breaks = 1
         self._flush_boundary()
         self._example_prefix = False
         if tag == 'br':
@@ -201,7 +201,7 @@ class BodyParser(HTMLParser):
             self.end_inline(tag)
 
     def handle_data(self, data: str) -> None:
-        if self._pending:
+        if self._pending_breaks:
             data = data.lstrip(' \t\r\n')  # 只去掉块间的源码缩进，不吞中文全角空格
             if not data:
                 return
