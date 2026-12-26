@@ -13,6 +13,7 @@ from ..export_report import (
 )
 from ..exporters import ThreadData, create_exporter
 from ..exporters._shared import plain_text
+from ..exporters.base import NoMatchingPosts
 from ..notifications import Notifier
 from ..paths import choose_writable_dir, ensure_writable
 from ..settings import AppSettings
@@ -133,6 +134,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     html_saved = html_skipped = 0
     total = len(entries)
     page_warning = ""
+    filter_warning = ""
     limited = False
     suggest_login = False
 
@@ -199,16 +201,24 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 raise
             except Exception as exc:
                 failed.append(entry)
+                if isinstance(exc, NoMatchingPosts):
+                    filter_warning = str(exc)
                 take_missing_images(exporter)
                 task.log(f"第 {index} 项失败 · {thread_label(entry)} · {exc}", "error")
         if pending:
             cancel.check(task.stop)
             task.update(message="正在写入合并文件")
-            path = exporter.save_many(
-                prepare_merge(pending, reports, failed), settings.scope, output, include_hashes=hashes,
-            )
-            omitted = finish_merged_report(reports, exporter, path)
-            record_output(path, any(item.has_problem for item in reports), merged=True)
+            try:
+                path = exporter.save_many(
+                    prepare_merge(pending, reports, failed), settings.scope, output, include_hashes=hashes,
+                )
+            except NoMatchingPosts as exc:
+                # 合并文件未写入，所有待合并的串也计入失败。
+                failed = entries
+                filter_warning = str(exc)
+            else:
+                omitted = finish_merged_report(reports, exporter, path)
+                record_output(path, any(item.has_problem for item in reports), merged=True)
     finally:
         # 取消任务或报告写入失败时仍要提示缺页和缺图，只统计已写入的文件。
         affected = [item for item in reports if item.output and item.has_problem]
@@ -240,7 +250,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         errors = len(failed)
         warning = bool(affected or errors or fallback_note)
         if warning:
-            notes = (summary, f"失败 {errors} 个" if errors else "", fallback_note)
+            notes = (summary, f"失败 {errors} 个" if errors else "", fallback_note, filter_warning)
             task.update(incomplete=bool(affected), warning=True, message="，".join(filter(None, notes)),
                         suggest_login=bool(affected) and suggest_login)
         if fetcher.page_workers < settings.page_workers:
@@ -267,6 +277,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         summary = f"已按设置的页数上限导出到第 {settings.max_pages} 页"
     elif merged_images or omitted:
         summary += f"，失败 {errors} 个"
+    elif filter_warning and errors == total:
+        summary = f"失败 {errors} 个"
     else:
         summary = f"成功 {total - errors - reused - partial} 个串，失败 {errors} 个"
         if partial:
@@ -275,6 +287,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         summary += f"，跳过已有成品 {reused} 个串"
     if fallback_note:
         summary += f"。{fallback_note}"
+    if filter_warning:
+        summary += f"。{filter_warning}"
     task.update(done=total, message=summary, incomplete=incomplete, failed=errors == total, warning=warning)
     task.log(summary, "error" if errors else "warn" if warning else "ok")
 

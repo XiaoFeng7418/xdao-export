@@ -105,6 +105,88 @@ def test_classic_only_offers_login_for_remaining_xdao_threads(partial_export, ur
 
 
 @pytest.mark.parametrize("merge", [False, True])
+def test_classic_explains_why_an_empty_filter_kept_the_existing_file(
+    partial_export, artifacts_dir, filtered_thread, merge
+):
+    app, _ = partial_export
+    app.settings.merge_export = merge
+    app.parse_hashes = lambda: ["unknown456"]
+    urls = ["7001001", "https://www.nmbxd1.com/t/7001004"] if merge else ["7001001"]
+    other = CachedThread(ThreadMeta(7001004, "第二串", "PO", 0), filtered_thread.posts[:1])
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = [filtered_thread, other]
+    original = artifacts_dir / ("测试串 等 2 个串.txt" if merge else "测试串.txt")
+    original.write_bytes(b"keep")
+
+    gui.App.start(app, urls)
+    gui.App._poll_export(app)
+
+    gui.messagebox.showwarning.assert_called_once()
+    gui.messagebox.showinfo.assert_not_called()
+    gui.messagebox.askyesno.assert_not_called()
+    title, body = gui.messagebox.showwarning.call_args.args
+    assert title == app._activity_state[0] == "导出失败"
+    assert f"失败 {len(urls)} 个" in app.progress_var.get()
+    assert f"失败 {len(urls)} 个" in body and "重试失败项" in body
+    assert "指定作者" in body and "抓取范围" in body and str(artifacts_dir) in body
+    for text in (body, app._activity_state[1], "\n".join(app.logs)):
+        assert "筛选后没有楼层" in text and "已保留同名文件" in text and "unknown456" not in text
+    assert original.read_bytes() == b"keep"
+    assert app._last_failed == urls
+    assert app.progress_bar.calls[-1] == ("set_value", 0, len(urls))
+
+
+@pytest.mark.parametrize("outcome", ["success", "partial", "cancelled", "failed"])
+def test_classic_keeps_empty_filter_warning_alongside_other_results(
+    partial_export, artifacts_dir, filtered_thread, outcome
+):
+    from xdao.cancel import ExportCancelled
+
+    app, partial = partial_export
+    app.scope_var.set("po")
+    original = artifacts_dir / "已有.txt"
+    original.write_bytes(b"keep")
+    first = CachedThread(ThreadMeta(7001004, "已有", "PO", 1), filtered_thread.posts[1:2])
+    partial.posts = filtered_thread.posts
+    results = {"success": filtered_thread, "partial": partial, "cancelled": ExportCancelled(), "failed": OSError()}
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = [first, results[outcome]]
+    gui.App.start(app, ["7001004", "7001001"])
+    gui.App._poll_export(app)
+
+    failed = ["7001004", "7001001"] if outcome == "failed" else ["7001004"]
+    assert app._last_failed == failed and original.read_bytes() == b"keep"
+    gui.messagebox.askyesno.assert_not_called()
+    assert gui.messagebox.showinfo.call_count + gui.messagebox.showwarning.call_count == 1
+    dialog = gui.messagebox.showinfo if outcome == "cancelled" else gui.messagebox.showwarning
+    title, body = dialog.call_args.args
+    assert f"失败 {len(failed)} 个" in body and body.count("已保留同名文件") == 1
+    assert "抓取范围" in body and "重试失败项" in body
+    if outcome == "cancelled":
+        assert "已取消" in title and app._activity_state[0] == "已取消"
+        assert "0 / 2" in body
+    elif outcome == "partial":
+        assert "1 个串缺页" in body and "第 101 页" in body and app._activity_state[0] == "有缺页"
+    elif outcome == "success":
+        assert "成功 1 / 2" in body and (artifacts_dir / "测试串.txt").is_file()
+    else:
+        assert "日志" in body
+
+
+def test_classic_does_not_infer_empty_filter_from_another_error_message(partial_export):
+    from xdao.client import XdaoError
+    from xdao.exporters.base import NoMatchingPosts
+
+    app, _ = partial_export
+    gui.CachedThreadFetcher.return_value.fetch.side_effect = XdaoError(str(NoMatchingPosts()))
+    gui.App.start(app, ["7001001"])
+    gui.App._poll_export(app)
+
+    gui.messagebox.showwarning.assert_called_once()
+    body = gui.messagebox.showwarning.call_args.args[1]
+    assert "请查看日志" in body and "已保留同名文件" not in body
+    assert "已保留同名文件" not in app._activity_state[1]
+
+
+@pytest.mark.parametrize("merge", [False, True])
 def test_classic_skips_only_existing_files_and_counts_threads_in_a_merge(partial_export, artifacts_dir, merge):
     app, first = partial_export
     app.settings.skip_existing = True

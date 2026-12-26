@@ -247,7 +247,7 @@ def exercise_relogin(window, attempts, exports) -> None:
 
 
 def exercise_export_warnings(window, output: Path) -> None:
-    """核对 PDF 回退、混合失败和正常重试时的状态栏与日志筛选。"""
+    """核对 PDF 回退、部分失败、跳过已有、作者无匹配和重试时的提示。"""
     run, read = window.run_js, window.evaluate_js
     run('$("[value=pdf]").click(); $("#start").click()')
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("改存 HTML 1 份")')
@@ -266,11 +266,16 @@ def exercise_export_warnings(window, output: Path) -> None:
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("全部跳过")')
     assert read('!$("output").dataset.level && $("output").textContent.includes("取消「跳过已有」") && $("#relogin").hidden')
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in output.glob("*.txt")} == previous
-    run('$("[name=skip_existing]").checked=false; $("#thread").value="1000"; '
-        '$("#thread").dispatchEvent(new Event("input")); $("#start").click()')
+    run('$("[name=skip_existing]").checked=false; $("[name=include_hashes]").value="Absent"; '
+        '$("[name=include_hashes]").dispatchEvent(new Event("input")); $("#start").click()')
+    wait_for(window, '!$("#start").disabled && $("output").textContent.includes("已保留同名文件")')
+    assert read('$("output").dataset.level === "error" && $("#relogin").hidden')
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in output.glob("*.txt")} == previous
+    run('$("[name=include_hashes]").value=""; $("[name=include_hashes]").dispatchEvent(new Event("input")); '
+        '$("#start").click()')
     wait_for(window, '!$("#start").disabled && $("output").textContent.includes("成功 1 个串")')
     assert read('!$("output").dataset.level')
-    print("PASS: PDF fallback, skipped output, partial failure, unchanged files after skipping all and successful retry", flush=True)
+    print("PASS: PDF fallback, skipped output, partial failure, empty author filter protection and successful retry", flush=True)
 
 
 def exercise_controls(window, output: Path, watching: threading.Event, attempts, exports) -> None:
@@ -324,7 +329,7 @@ def main() -> int:
 
     def offline_dialog(dialog):
         nonlocal active_client
-        # Runs instead of fetching the login form. Always close on the Tk thread.
+        # 替代登录表单请求，保留在 Tk 线程中关闭对话框的流程。
         try:
             attempts.append(bool(dialog.winfo_viewable() and dialog.master.state() == "withdrawn"))
             if len(attempts) in (2, 4):

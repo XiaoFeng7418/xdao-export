@@ -17,6 +17,7 @@ from ..export_report import (
     take_missing_images, thread_label, write_report,
 )
 from ..exporters import ThreadData
+from ..exporters.base import NoMatchingPosts
 from ..human import duration as human_duration
 from ..paths import OutputDirNotWritable
 from ..sites import resolve_thread_ref
@@ -240,6 +241,7 @@ class ExportController:
             succeeded = 0
             reused = 0
             failed: list[str] = []
+            filter_error = ""
             # 已保存但缺页的串需在导出结果中单独列出。
             incomplete: list[str] = []
             suggest_login = False
@@ -324,6 +326,8 @@ class ExportController:
                     failed.append(url)
                     take_missing_images(exporter)
                     detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
+                    if isinstance(exc, NoMatchingPosts):
+                        filter_error = detail
                     queue_log(f"[{index}/{len(urls)}] 失败：{detail}")
 
             # 由主线程保存限流后调整的并发数，避免后台线程访问 Tk。
@@ -348,6 +352,8 @@ class ExportController:
                     # 未生成合并文件，按原顺序重试全部输入，不能把网址换成数字串号。
                     failed = list(urls)
                     detail = str(exc) if isinstance(exc, XdaoError) else gui.describe_export_failure(exc)
+                    if isinstance(exc, NoMatchingPosts):
+                        filter_error = detail
                     queue_log(f"合并失败：{detail}")
                 else:
                     succeeded = len(merged_threads)
@@ -383,7 +389,9 @@ class ExportController:
             done = (succeeded, len(urls), failed, time.time() - started, incomplete, cancelled)
             offer = suggest_login and succeeded == 1 and bool(incomplete) and not cancelled
             images = _image_warning(report_entries, report_path)
-            if omitted or reused:
+            if filter_error:
+                send(("done", (*done, offer, images, omitted, reused, filter_error)))
+            elif omitted or reused:
                 send(("done", (*done, offer, images, omitted, reused)))
             elif images:
                 send(("done", (*done, offer, images)))
@@ -487,6 +495,7 @@ class ExportController:
         images: _ImageWarning | None = None,
         omitted: tuple[str, ...] = (),
         reused: int = 0,
+        filter_error: str = "",
     ) -> None:
         from .. import gui
 
@@ -503,6 +512,9 @@ class ExportController:
         self.progress_bar.set_value(complete, total)
         self._set_export_controls(running=False)
         skipped_text = f"跳过已有成品 {reused} 个串"
+        filter_retry = f"{filter_error}调整后点击「重试失败项」。" if filter_error else ""
+        if filter_error and len(failed) > 1:
+            filter_retry += "各串详情见日志。"
         if notes or images or omitted:
             # 文件已写出，取消或同时有失败项时也要保留缺页、缺图提示。
             issues = "缺页" if notes else "缺图"
@@ -546,7 +558,9 @@ class ExportController:
             retry = f"请{skip_hint}重新导出对应的串。"
             if omitted:
                 retry = f"如需完整合并文件，请{skip_hint}重新导出原来的全部串。"
-            if failed:
+            if filter_retry:
+                retry += f"\n{filter_retry}"
+            elif failed:
                 retry += "\n「重试失败项」仅重新导出失败的串。"
             if getattr(self, "_closing", False):
                 return
@@ -569,9 +583,13 @@ class ExportController:
             breakdown = f"新导出 {succeeded - reused} 个串，{skipped_text}"
             if failed:
                 breakdown += f"，失败 {len(failed)} 个"
+        elif filter_error:
+            breakdown = f"失败 {len(failed)} 个"
+            if succeeded or cancelled:
+                breakdown = f"成功 {succeeded} / {total} 个串，{breakdown}"
         if cancelled:
             summary = (f"已处理 {succeeded + len(failed)} / {total} 个串，{breakdown}" if reused
-                       else f"完成 {succeeded} / {total} 个串")
+                       else breakdown or f"完成 {succeeded} / {total} 个串")
             self.progress_var.set(f"已取消：{summary}，用时 {elapsed:.0f} 秒")
             gui.App._present_activity(
                 self, "已取消", breakdown or "已导出的文件仍在导出目录。", "warn", succeeded, total
@@ -581,33 +599,37 @@ class ExportController:
                 self.log("已保留导出的文件，剩余的串未处理。")
             self.refresh_cache_info()
             location = "已经导出的文件保存在" if succeeded > reused else "导出目录"
+            retry = f"{filter_retry}\n\n" if filter_retry else ""
             messagebox.showinfo(
                 "已取消导出",
-                f"取消前{summary}。\n\n"
+                f"取消前{summary}。\n\n{retry}"
                 f"{location}：\n{output_dir}\n\n"
                 "可重新导出未完成的串。启用缓存后可复用已保存的页面。",
             )
             return
         all_skipped = not failed and 0 < reused == succeeded == total
+        failure_phase = "有失败项" if succeeded else "导出失败"
         phase = "全部跳过" if all_skipped else "完成"
+        if filter_error:
+            phase = failure_phase
         summary = breakdown or f"成功 {succeeded} / {total} 个串"
         self.progress_var.set(f"{phase}：{summary}，用时 {elapsed:.0f} 秒")
-        log_title = phase if all_skipped else "全部处理完毕"
+        log_title = phase if all_skipped or filter_error else "全部处理完毕"
         self.log(f"{log_title}：{summary}，用时 {elapsed:.1f} 秒。")
         if failed:
             self.log("失败清单：" + "、".join(failed))
         self.refresh_cache_info()
         if failed:
+            detail = breakdown or f"{summary}，失败 {len(failed)} 个"
+            activity = breakdown or f"{len(failed)} 个串失败。查看日志后可点「重试失败项」。"
+            retry = filter_retry or "请查看日志了解原因，再点击「重试失败项」。"
             gui.App._present_activity(
-                self, "有失败项" if succeeded else "导出失败",
-                breakdown or f"{len(failed)} 个串失败。查看日志后可点「重试失败项」。",
+                self, failure_phase, f"{detail}。{filter_error}" if filter_error else activity,
                 "warn" if succeeded else "danger", succeeded, total,
             )
-            detail = breakdown or f"{summary}，失败 {len(failed)} 个"
             messagebox.showwarning(
-                "部分失败",
-                f"{detail}。\n\n"
-                f"请查看日志了解原因，再点击「重试失败项」。\n\n导出目录：\n{output_dir}",
+                "导出失败" if filter_error and not succeeded else "部分失败",
+                f"{detail}。\n\n{retry}\n\n导出目录：\n{output_dir}",
             )
         elif all_skipped:
             detail = f"{breakdown}。同名文件未更新。"

@@ -128,6 +128,84 @@ def test_cancel_single_check_keeps_earlier_image_warning(check_rules, monkeypatc
     assert state['events'][-1][2:] == ('warn', state['message'])
 
 
+@pytest.mark.parametrize('merge,entries,filename', [
+    (False, ['1000'], '1000.txt'),
+    (True, ['1000', '1001'], '标题 等 2 个串.txt'),
+])
+def test_no_matching_posts_explains_why_the_file_was_preserved(artifacts_dir, monkeypatch, merge, entries, filename):
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', lambda _, entry, **kw: example(int(entry)))
+    settings = AppSettings(format_key='txt', merge_export=merge, filename_template='{id}', include_hashes='B')
+    previous = artifacts_dir / filename
+    previous.write_bytes(b'keep')
+    task = Task('export', settings)
+    tasks.export(settings, entries, artifacts_dir, True, task)
+    state = task.snapshot()
+    assert previous.read_bytes() == b'keep' and not list(artifacts_dir.glob('导出报告-*.txt'))
+    assert state['failed'] and state['warning'] and not state['incomplete']
+    assert state['done'] == state['total'] == len(entries)
+    assert f'失败 {len(entries)} 个' in state['message'] and '已保留同名文件' in state['message']
+    assert '检查指定作者和抓取范围' in state['message'] and '跳过' not in state['message']
+    assert state['events'][-1][2:] == ('error', state['message'])
+
+
+def test_no_matching_posts_keeps_other_batch_results(artifacts_dir, monkeypatch):
+    def fetch(fetcher, entry, **kwargs):
+        item = example(int(entry))
+        if entry in ('1000', '1001'):
+            item.posts[0].user_hash = 'B'
+            item.posts[0].is_po = False
+        if entry == '1003':
+            item.truncated = True
+            item.failed_pages = [2]
+        return item
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    settings = AppSettings(format_key='txt', filename_template='{id}', scope='po')
+    for entry in ('1000', '1001'):
+        (artifacts_dir / f'{entry}.txt').write_bytes(b'keep')
+    task = Task('export', settings)
+    tasks.export(settings, ['1000', '1001', '1002', '1003'], artifacts_dir, True, task)
+    state = task.snapshot()
+    assert not state['failed'] and state['warning'] and state['incomplete']
+    assert state['message'].startswith('成功 1 个串，失败 2 个，不完整 1 个')
+    assert state['message'].count('已保留同名文件') == 1 and '检查指定作者和抓取范围' in state['message']
+    report, = artifacts_dir.glob('导出报告-*.txt')
+    assert '1003（未完整）.txt' in report.read_text(encoding='utf-8')
+
+
+def test_cancel_after_no_matching_posts_preserves_the_warning(artifacts_dir, monkeypatch):
+    def fetch(fetcher, entry, **kwargs):
+        if entry == '1001':
+            raise cancel.ExportCancelled
+        return example(int(entry))
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    settings = AppSettings(output_dir=str(artifacts_dir), _path=artifacts_dir / 'config.json',
+                           format_key='txt', filename_template='{id}', include_hashes='B')
+    (artifacts_dir / '1000.txt').write_bytes(b'keep')
+    service = Service(settings, lambda action: None)
+    assert service.command('export', {'text': '1000\n1001', 'options': {}}) == {'result': {'started': True}}
+    service.worker.join(5)
+    state = service.command('poll', {})['result']
+    assert not state['running'] and state['cancelled'] and not state.get('failed')
+    assert state['message'].startswith('已取消') and '失败 1 个' in state['message']
+    assert '已保留同名文件' in state['message'] and '检查指定作者和抓取范围' in state['message']
+
+
+def test_other_errors_do_not_trigger_the_filter_warning(artifacts_dir, monkeypatch):
+    from xdao.exporters.base import NoMatchingPosts
+
+    def fail(*args, **kwargs):
+        raise OSError(str(NoMatchingPosts()))
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fail)
+    settings = AppSettings(format_key='txt', include_hashes='B')
+    task = Task('export', settings)
+    tasks.export(settings, ['1000'], artifacts_dir, True, task)
+    state = task.snapshot()
+    assert state['failed'] and state['message'] == '成功 0 个串，失败 1 个'
+
+
 @pytest.mark.parametrize('merge', [False, True])
 def test_partial_count_does_not_include_recovered_retries(tmp_path, monkeypatch, merge):
     def fetch(fetcher, entry, **kwargs):
