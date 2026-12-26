@@ -225,7 +225,7 @@ class ActivityView:
         limit = available - theme.gap(1)
         metric = "导出进度" if compact else phase
         if total > 0:
-            metric = f"{done / total:.0%}"
+            metric = "100%" if done >= total else f"{min(done / total, 0.99):.0%}"
         elif phase == "待命":
             count = getattr(self, "_input_count", 0)
             metric = f"已输入 {count} 行" if count else "等待输入"

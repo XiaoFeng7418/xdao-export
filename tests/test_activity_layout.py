@@ -248,6 +248,29 @@ def test_input_edits_preserve_active_and_finished_progress(full_app):
         assert app._activity_detail.cget("text") == state[1]
 
 
+def test_compact_progress_only_shows_100_percent_when_all_items_are_done(activity):
+    app = activity
+    app.root.geometry("360x430")
+    for phase, tone, done, expected in (
+        ("导出中", "accent", 0, "0%"),
+        ("导出中", "accent", 416, "42%"),
+        ("导出中", "accent", 995, "99%"),
+        ("导出中", "accent", 999, "99%"),
+        ("有失败项", "warn", 999, "99%"),
+        ("已完成", "ok", 1000, "100%"),
+    ):
+        app._present_activity(phase, phase, tone, done, 1000)
+        app.root.update()
+        assert app._activity_compact
+        assert app._activity_metric.cget("text") == expected
+        assert app._activity_eta.cget("text") == f"{done} / 1000"
+        widgets = (app._activity_metric, app._activity_eta, app._activity_pill)
+        for widget in widgets:
+            _assert_visible(app, widget)
+        for left, right in zip(widgets, widgets[1:]):
+            assert left.winfo_rootx() + left.winfo_width() <= right.winfo_rootx()
+
+
 def test_progress_and_remaining_time_fit_as_task_and_width_change(activity):
     app = activity
     app._present_activity("导出中", "正在抓取回复", "accent", 7, 10, 2)
