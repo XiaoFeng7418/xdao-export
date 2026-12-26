@@ -127,6 +127,11 @@ dialog footer { padding-block:16px; }
 #cacheFolder { margin-top:10px; }
 #targets li { padding:6px 0; overflow-wrap:anywhere; }
 #toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); max-width:min(450px,90vw); background:var(--text); color:var(--paper); font-size:14px; border-radius:10px; box-shadow:var(--shadow); padding:12px 18px; overflow-wrap:anywhere; white-space:pre-line; }
+/* 工作区下方留给导出按钮和任务结果。 */
+body > #toast { bottom:clamp(140px,22vh,164px); }
+@media(min-width:711px) {
+  body:not(.focus) > #toast { left:auto; right:var(--pad); transform:none; max-width:min(450px,41vw); }
+}
 @media(max-height:700px) {
   :root { --head:64px; }
   .form-body { gap:16px; }

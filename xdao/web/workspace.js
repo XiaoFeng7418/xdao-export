@@ -147,6 +147,7 @@ function payload() {
   return {text:$("#thread").value,options:values("#export")};
 }
 async function beginTask(kind, data) {
+  dismissNotice();
   const status = $("#status"), output = $("output"), relogin = $("#relogin");
   const previous = {hidden:status.hidden, message:output.textContent, level:output.dataset.level,
     reloginHidden:relogin.hidden, retry};

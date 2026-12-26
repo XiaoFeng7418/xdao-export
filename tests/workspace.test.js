@@ -28,7 +28,9 @@ async function workspace() {
       message:"上次结果", warning:true, suggest_login:true}};
     return {result:{started:true}};
   }};
-  const context = { $, window:{pywebview:{api}}, notify: text => notices.push(text), reading:null,
+  const context = { $, window:{pywebview:{api}}, reading:null,
+    notify(text) { notices.push(text); $("#toast").hidden = false; },
+    dismissNotice() { $("#toast").hidden = true; },
     icon() {}, formatChanged() {}, showActiveOptions() {}, tab() {}, showPreview() {} };
   await vm.runInNewContext(source + "\nconnect()", context);
   return {$, api, calls, notices};
@@ -83,6 +85,21 @@ test("首次请求未获启动确认时不轮询，恢复初始状态", async ()
   assert.deepEqual(calls, ["init", "preview"]);
   assert.equal(notices.length, 1);
   assert.ok($("#status").hidden && $("#cancel").hidden && !$("#start").disabled);
+});
+
+test("拒绝后立即重试只清除旧提示，新错误仍可见", async () => {
+  const {$, api, notices} = await workspace();
+  api.desktop = () => ({error:"首次失败"});
+  await click($("#start"));
+  assert.equal($("#toast").hidden, false);
+  let finish;
+  api.desktop = () => new Promise(resolve => { finish = resolve; });
+  const task = click($("#preview"));
+  assert.equal($("#toast").hidden, true);
+  finish({error:"预览失败"});
+  await task;
+  assert.equal($("#toast").hidden, false);
+  assert.deepEqual(notices, ["首次失败", "预览失败"]);
 });
 
 test("同步确认后可取消一次，任务结束后停止接受取消", async () => {

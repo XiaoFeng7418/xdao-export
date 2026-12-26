@@ -91,6 +91,10 @@ function applyTheme() {
   return window.pywebview.api.set_theme(palette());
 }
 let noticeTimer;
+function dismissNotice() {
+  clearTimeout(noticeTimer);
+  $("#toast").hidden = true;
+}
 function notify(message) {
   clearTimeout(noticeTimer);
   const toast = $("#toast");
