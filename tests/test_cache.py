@@ -2136,6 +2136,47 @@ def test_cancel_between_pages_stops_the_page_loop(artifacts_dir):
     assert api.requests == [(7001, 1)], "取消之后不该再请求第 2 页"
 
 
+def test_cancel_during_page_101_retry_wait_stops_prefetch(artifacts_dir, monkeypatch):
+    stop = threading.Event()
+    api = FlakyApi(long_thread_pages(), {101: 1})
+
+    def cancel_during_wait(timeout):
+        assert timeout == 2.5
+        stop.set()
+        return True
+
+    monkeypatch.setattr(stop, "wait", cancel_during_wait)
+    monkeypatch.setattr("xdao.cache.time.sleep", lambda delay: pytest.fail("补抓等待应能被取消信号唤醒"))
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=4, use_cache=False, stop=stop, retry_delay=2.5)
+    with pytest.raises(ExportCancelled):
+        fetcher.fetch(7001)
+    assert sorted(page for _, page in api.requests) == list(range(1, 102))
+
+
+@pytest.mark.parametrize("failures", [{2: 1, 3: 1}, {2: 1}])
+def test_cancel_when_retry_is_cached_stops_before_next_page_or_assembly(artifacts_dir, monkeypatch, failures):
+    stop = threading.Event()
+    api = FlakyApi(build_three_page_api().pages, failures)
+    store_page = ThreadCache.store_page
+    after_cancel = []
+
+    def save(cache, page, payload):
+        store_page(cache, page, payload)
+        if page == 2:
+            stop.set()
+
+    def progress(message):
+        if stop.is_set():
+            after_cancel.append(message)
+
+    monkeypatch.setattr(ThreadCache, "store_page", save)
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=2, stop=stop, progress=progress, retry_attempts=1)
+    with pytest.raises(ExportCancelled):
+        fetcher.fetch(7001)
+    assert not after_cancel
+    assert sorted(page for _, page in api.requests) == [1, 2, 2, 3]
+
+
 def test_fetch_without_stop_still_works(artifacts_dir):
     """未传入停止信号时正常抓取。"""
     api = build_three_page_api()

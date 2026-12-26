@@ -1182,13 +1182,18 @@ class CachedThreadFetcher:
                 f"第 {round_no}/{self.retry_attempts} 次补抓…"
             )
             if self.retry_delay:
-                time.sleep(self.retry_delay)
+                if self.stop is None:
+                    time.sleep(self.retry_delay)
+                else:
+                    self.stop.wait(self.retry_delay)
             for page in pending:
+                check_cancel(self.stop)
                 if self._process_page(
                     thread_id, page, payloads, cache=cache, failed=failed, min_replies=min_replies,
                 ) == "ok":
                     fetched += 1
                     self._retried_ok += 1
+        check_cancel(self.stop)
         return fetched
 
     def _assemble(
