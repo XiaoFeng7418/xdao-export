@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from tkinter import filedialog, messagebox, ttk
 from unittest.mock import Mock
 
@@ -330,7 +331,7 @@ def test_compact_progress_only_shows_100_percent_when_all_items_are_done(activit
         widgets = (app._activity_metric, app._activity_eta, app._activity_pill)
         for widget in widgets:
             _assert_visible(app, widget)
-        for left, right in zip(widgets, widgets[1:]):
+        for left, right in pairwise(widgets):
             assert left.winfo_rootx() + left.winfo_width() <= right.winfo_rootx()
 
 
