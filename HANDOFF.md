@@ -40,7 +40,7 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4542 项，数量以 `pytest --collect-only` 的收集结果为准。
+单元测试 4553 项，数量以 `pytest --collect-only` 的收集结果为准。
 其中 11 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
 其中经典界面相关的 507 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
@@ -111,7 +111,7 @@ xdao-export/
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
 │  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（62）
-│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（96）
+│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（101）
 │  ├─ test_desktop_tasks.py 临时登录复用、缺页与缺图、取消及导出汇总（28）
 │  ├─ test_docs_facts.py   测试统计及发布索引与实际文件一致（4）
 │  ├─ test_browser_check.py 「浏览器实际行不行」的探测（10）
@@ -141,7 +141,7 @@ xdao-export/
 │  ├─ test_watch_list.py   监控列表文件格式：导出往返、容错、合并去重（102）
 │  ├─ test_epub.py         EPUB，含书名兜底、正文链接、图片识别与分批内嵌（50）
 │  ├─ test_export_report.py 缺页/缺图清单：按串列缺页、合并缺图去重、地址封顶 20 条、同秒不覆盖（10）
-│  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（86）
+│  ├─ test_export_outcomes.py 经典版后台任务、缺页重试、限页与完成提示（92）
 │  ├─ test_partial_files.py 部分文件命名、合并保存、图片目录和已有文件保护（52）
 │  ├─ test_human.py        时长文案：秒 / 分 / 小时，坏值与负数当 0（18）
 │  ├─ test_dpi.py          高分屏：探测与夹取、间距与左栏随 DPI 变大、字号不随 DPI（10）
