@@ -357,7 +357,7 @@ def check_once(
         result.reason = fetched.reason
 
         scope_posts = thread.filter_posts(target.scope, target.include_hashes)
-        # 没有任何楼层可导出时说明筛选条件不匹配，属于用户配置问题。
+        # 筛选结果为空时只更新检查状态，保留上次导出记录。
         if not scope_posts:
             result.error = "筛选范围内没有楼层，请检查饼干或抓取范围"
             target.last_error = result.error

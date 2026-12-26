@@ -97,7 +97,7 @@ class Notifier:
             if plat == "darwin":
                 return self._notify_macos(title, message)
             return self._notify_linux(title, message)
-        except Exception:  # noqa: BLE001 —— 通知失败绝不能影响导出
+        except Exception:  # noqa: BLE001 —— 通知异常不影响导出。
             return False
 
     def _call(self, argv: list[str], timeout: float = 20.0) -> bool:

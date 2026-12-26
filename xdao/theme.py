@@ -22,7 +22,7 @@ try:
     import tkinter as tk
     from tkinter import font as tkfont
     from tkinter import ttk
-except ImportError:  # pragma: no cover —— 只在缺 tkinter 的解释器上走到
+except ImportError:  # pragma: no cover
     # 无 Tk 时仍可导入配色和尺寸定义。
     tk = None  # type: ignore[assignment]
     tkfont = None  # type: ignore[assignment]
@@ -159,7 +159,7 @@ def _available_families(root: tk.Misc | None) -> set[str]:
     """返回经 casefold 处理的字体族名，无法枚举时返回空集合。"""
     if tk is None:
         return set()
-    default = tk._default_root  # noqa: SLF001 —— 没有根窗口时枚举不了字体
+    default = tk._default_root  # noqa: SLF001 —— 枚举字体需要已创建的 Tk 根窗口。
     for source in (root, default):
         if source is None:
             continue
@@ -407,7 +407,7 @@ def apply_titlebar(window: tk.Misc, pal: Palette | None = None) -> None:
             return
         style_frame(hwnd, sys.getwindowsversion().build, is_dark=pal.name == "dark",
                     bg=pal.bg, text=pal.text, border=pal.border)
-    except Exception:  # noqa: BLE001 —— 装饰性能力失败不能挡住开窗或测试替身
+    except Exception:  # noqa: BLE001 —— 标题栏配色失败时仍可打开窗口。
         pass
 
 
@@ -933,7 +933,7 @@ def _rgba_png(width: int, height: int, raw: bytearray) -> bytes:
 
 def _style_indicators(root: tk.Misc, style: ttk.Style, pal: Palette) -> None:
     """仅替换 ttk 的绘图元素，键盘、变量与禁用行为仍交给原生控件。"""
-    owner = root._root()  # noqa: SLF001 —— 图像必须活到所属 Tcl 解释器销毁
+    owner = root._root()  # noqa: SLF001 —— 由根窗口持有图像引用，避免控件仍在使用时图像被回收。
     images = getattr(owner, "_xdao_indicator_images", None)
     if images is None:
         images = owner._xdao_indicator_images = {}  # noqa: SLF001

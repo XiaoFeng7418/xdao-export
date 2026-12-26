@@ -19,7 +19,7 @@ _HTML_TAG_NAMES = (
     "p picture pre progress q rp rt ruby s samp script search section select slot "
     "small source span strike strong style sub summary sup table tbody td template "
     "textarea tfoot th thead time title tr track tt u ul var video wbr "
-    # 旧串仍可能包含这些历史 HTML 标签，不能因收紧识别而漏进 TXT。
+    # 旧串中仍可能出现这些已废弃的 HTML 标签。
     "acronym applet basefont bgsound big blink command content dir element frame "
     "frameset image keygen listing marquee menuitem multicol nextid nobr noembed "
     "noframes param plaintext rb rtc shadow spacer xmp"

@@ -431,7 +431,7 @@ class BrowserDialogView(tk.Toplevel):
             try:
                 if self.winfo_exists():
                     self.grab_set()
-            except tk.TclError:  # pragma: no cover - 窗口已经不可用了
+            except tk.TclError:  # pragma: no cover - 父窗口可能已关闭，无法恢复输入捕获。
                 pass
         if not userhash:
             return
