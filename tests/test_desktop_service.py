@@ -420,7 +420,9 @@ def test_cancel_keeps_the_warning_when_html_was_already_saved(desktop, monkeypat
     assert state['events'][-1][2:] == ('warn', state['message'])
 
 
-@pytest.mark.parametrize('stop_at', ['next_fetch', 'no_report', 'after_report', 'report_error', 'error_during_cancel'])
+@pytest.mark.parametrize('stop_at', [
+    'next_fetch', 'no_report', 'after_report', 'encoding_error', 'report_error', 'error_during_cancel',
+])
 def test_interruption_preserves_warning_for_written_copy(desktop, monkeypatch, stop_at):
     original = desktop.directory / '1000.html'
     original.write_bytes(b'keep')
@@ -437,10 +439,12 @@ def test_interruption_preserves_warning_for_written_copy(desktop, monkeypatch, s
         item.failed_pages = [101]
         return item
 
-    def report(*args):
+    def report(output, entries):
         if stop_at == 'no_report':
             raise OSError('写入受限')
-        path = write_report(*args)
+        if stop_at == 'encoding_error':
+            entries[0].title = '\ud800'
+        path = write_report(output, entries)
         if stop_at in ('after_report', 'error_during_cancel'):
             result(desktop, 'cancel')
         if stop_at in ('report_error', 'error_during_cancel'):
@@ -455,21 +459,23 @@ def test_interruption_preserves_warning_for_written_copy(desktop, monkeypatch, s
     state = join(desktop)
     assert original.read_bytes() == b'keep'
     assert (desktop.directory / '1000（未完整）.html').is_file()
-    if stop_at == 'no_report':
+    if stop_at in ('no_report', 'encoding_error'):
         assert not list(desktop.directory.glob('导出报告-*.txt'))
-        assert any('报告写入失败' in msg and '1000（未完整）.html' in msg for _, _, _, msg in state['events'])
     else:
         report_path, = desktop.directory.glob('导出报告-*.txt')
         assert '1000（未完整）.html' in report_path.read_text(encoding='utf-8')
+    assert not state.get('failed') and state['warning'], state
     assert state['incomplete'] and '不完整' in state['message']
     assert '不完整' in state['events'][-1][3]
     if not batch:
         assert '第 101 页' in state['message']
-    if stop_at != 'report_error':
+    if stop_at in ('report_error', 'encoding_error'):
+        assert not state.get('cancelled') and state['done'] == state['total'] == 1
+    else:
         assert state['cancelled'] and '已取消' in state['message']
-    if stop_at in ('report_error', 'error_during_cancel'):
-        assert state['failed'] and '报告处理异常' in state['message']
-        assert sum('报告处理异常' in event[3] for event in state['events']) == 1
+    if stop_at in ('no_report', 'encoding_error', 'report_error', 'error_during_cancel'):
+        warning, = (event for event in state['events'] if '报告写入失败' in event[3])
+        assert warning[2] == 'warn' and '1000（未完整）.html' in warning[3]
 
 
 @pytest.mark.parametrize('error', [cancel.ExportCancelled, OSError])
@@ -848,6 +854,75 @@ def test_batch_collision_keeps_both_documents(desktop, monkeypatch, fmt, extensi
     docs = list(desktop.directory.glob('*.' + extension))
     assert len(docs) == 2 and all(p.stat().st_size for p in docs)
     assert {p.stem for p in docs} == {'同名', 'No.1001 同名'}
+
+
+@pytest.mark.parametrize(('skip', 'first_error', 'retry_error'), [(True, '1000', None), (False, '1001', '1000')])
+def test_retry_keeps_same_title_files_with_their_original_threads(desktop, monkeypatch, skip, first_error, retry_error):
+    def fetch(_self, entry, **kwargs):
+        if entry == unavailable:
+            raise OSError('unavailable')
+        items = posts()
+        items[0].content = '正文编号' + entry
+        return CachedThread(ThreadMeta(int(entry), '同名', 'Alpha', 1), items)
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    monkeypatch.setattr(tasks, 'preview', lambda settings, entry: {'id': entry})
+    data = dict(text='1000\n1001', options={'format_key': 'txt', 'skip_existing': skip, 'use_cache': False})
+    unavailable = first_error
+    result(desktop, 'export', **data)
+    assert '失败 1 个' in join(desktop)['message']
+    original, = desktop.directory.glob('*.txt')
+    saved = original.read_bytes()
+
+    result(desktop, 'preview', **data)
+    assert join(desktop)['preview']['id'] == '1000'
+    unavailable = retry_error
+    result(desktop, 'export', **data)
+    state = join(desktop)
+    assert state['warning'] is bool(retry_error), state
+    assert ('跳过已有成品 1 个串' if skip else '失败 1 个') in state['message']
+    assert original.read_bytes() == saved
+    other, = (path for path in desktop.directory.glob('*.txt') if path != original)
+    assert '正文编号' + first_error in other.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('skip', [False, True])
+def test_reexport_protects_report_and_names_across_cutoff_changes(desktop, monkeypatch, skip):
+    def fetch(fetcher, entry, **kwargs):
+        item = fetched(fetcher, entry)
+        item.meta.title = report.stem if entry == '1002' else '同名'
+        item.posts[0].content = '正文' + entry
+        item.truncated = entry == '1000' and not report
+        return item
+
+    monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetch)
+    text = '1002\n1001\n1000'
+    opts = {'format_key': 'txt', 'skip_existing': skip, 'use_cache': False}
+    report = None
+    result(desktop, 'export', text=text, options={**opts, 'until_thread_id': '1000'})
+    state = join(desktop)
+    assert state['total'] == 1 and state['incomplete'], state
+    report, = desktop.directory.glob('导出报告-*.txt')
+    before = report.read_bytes()
+
+    with monkeypatch.context() as patch:
+        def unavailable(_worker):
+            raise RuntimeError('无法启动')
+
+        patch.setattr(threading.Thread, 'start', unavailable)
+        assert 'error' in desktop.command('export', dict(text='2000', options=opts))
+    result(desktop, 'export', text='2001\n2002', options={**opts, 'until_thread_id': '1000'})
+    assert join(desktop)['failed']
+    result(desktop, 'export', text=text, options={**opts, 'until_thread_id': ''})
+    state = join(desktop)
+    assert state['done'] == 3 and '成功 3 个串' in state['message'], state
+    assert report.read_bytes() == before
+    for name, entry in [('同名.txt', '1000'), ('No.1001 同名.txt', '1001'), ('No.1002 ' + report.name, '1002')]:
+        assert '正文' + entry in (desktop.directory / name).read_text(encoding='utf-8')
+
+    result(desktop, 'export', text='2000', options={**opts, 'skip_existing': False})
+    assert not join(desktop)['failed']
+    assert '正文2000' in (desktop.directory / '同名.txt').read_text(encoding='utf-8')
 
 
 def test_batch_collision_report_names_the_incomplete_file(desktop, monkeypatch):

@@ -146,6 +146,8 @@ class ExportController:
             )
             return
         retry_plan = _RetryPlan(urls, skipped) if retry else None
+        previous = getattr(self, "_export_batch", None)
+        batch = previous if retry and previous is not None else ExportBatch.for_entries(urls, previous)
         urls = kept
 
         # 仅在本次实际导出的清单含 X 岛串时询问登录。
@@ -184,10 +186,6 @@ class ExportController:
         pdf_options = pdf_opts.from_settings(self.settings)
         client = self.client
         send = self._export_queue.put
-        # 重试时仅处理失败项，仍须避开同批其他串的文件名。
-        batch = getattr(self, "_export_batch", None) if retry else None
-        if batch is None and len(urls) > 1:
-            batch = ExportBatch()
 
         self._exporting = True
         # 抓取器与导出器共用取消信号。
@@ -555,8 +553,6 @@ class ExportController:
         self._exporting = False
         self._export_stop = None
         self._last_failed = list(retry_plan.pending.values()) if retry_plan else list(failed)
-        if not self._last_failed:
-            self._export_batch = None
         output_dir = self._resolved_output_dir()
         notes = [line for line in (incomplete or []) if line]
         complete = succeeded - len(notes) - (images.image_only_threads if images else 0)

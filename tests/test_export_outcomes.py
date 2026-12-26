@@ -438,6 +438,57 @@ def test_classic_retry_keeps_the_other_threads_file(retry_export, artifacts_dir,
     assert retry.posts[0].content in saved.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_rerun_keeps_names_when_a_different_thread_fails(retry_export, artifacts_dir, skip):
+    app, run = retry_export
+    app.settings.skip_existing = skip
+    urls = ["7001001", "7001002"]
+    run(OSError(), _retry_thread(7001002), urls=urls)
+    assert app._last_failed == urls[:1]
+    original = artifacts_dir / "同名.txt"
+    before = original.read_bytes()
+
+    run(_retry_thread(7001001), OSError(), urls=urls)
+
+    assert app._last_failed == urls[1:]
+    assert original.read_bytes() == before
+    assert "正文 7001001" in (artifacts_dir / "No.7001001 同名.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_rerun_keeps_names_after_lifting_a_cutoff(retry_export, artifacts_dir, skip):
+    app, run = retry_export
+    app.settings.skip_existing = skip
+    urls = ["7001002", "7001001"]
+    app.until_thread_id = lambda: 7001001
+    run(_retry_thread(7001001), urls=urls, fetched=urls[1:])
+    assert not app._last_failed
+
+    app.until_thread_id = lambda: None
+    run(_retry_thread(7001002), _retry_thread(7001001), urls=urls)
+
+    assert not app._last_failed
+    assert "正文 7001001" in (artifacts_dir / "同名.txt").read_text(encoding="utf-8")
+    assert "正文 7001002" in (artifacts_dir / "No.7001002 同名.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_rerun_uses_the_original_list_after_a_successful_retry(retry_export, artifacts_dir, skip):
+    app, run = retry_export
+    app.settings.skip_existing = skip
+    urls = ["7001001", "7001002"]
+    run(OSError(), _retry_thread(7001002), urls=urls)
+    run(_retry_thread(7001001))
+    assert not app._last_failed
+
+    run(_retry_thread(7001001), _retry_thread(7001002), urls=urls)
+
+    assert not app._last_failed
+    assert {p.name for p in artifacts_dir.glob("*.txt")} == {"同名.txt", "No.7001001 同名.txt"}
+    assert "正文 7001002" in (artifacts_dir / "同名.txt").read_text(encoding="utf-8")
+    assert "正文 7001001" in (artifacts_dir / "No.7001001 同名.txt").read_text(encoding="utf-8")
+
+
 def test_classic_retry_after_save_failure_keeps_the_reserved_name(retry_export, artifacts_dir):
     app, run = retry_export
     second = artifacts_dir / "No.7001002 同名.txt"

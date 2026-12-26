@@ -12,6 +12,7 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watch_list
 from ..appinfo import VERSION
 from ..cache import filter_until_thread_id, parse_thread_id
+from ..exporters import ExportBatch
 from ..settings import AppSettings
 from ..threadlist import ThreadListError, read_thread_list
 from ..watcher import WatchTarget, target_key
@@ -34,6 +35,7 @@ class Task:
     def __init__(self, kind: str, settings: AppSettings, client=None, *, saved_login=None, notice=''):
         self.kind = kind
         self.client = client
+        self.batch: ExportBatch | None = None
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.events = deque(maxlen=500)
@@ -77,6 +79,7 @@ class Service:
         self._client = None
         self._temporary_login = None
         self.task: Task | None = None
+        self._export_batch: ExportBatch | None = None
         self.worker: threading.Thread | None = None
         self.lock = threading.RLock()
         self.switch_to_classic = False
@@ -244,6 +247,7 @@ class Service:
                     cancel.check(task.stop)
                     task.update(preview=result, message='预览已就绪')
                 elif kind == 'export':
+                    task.batch = self._export_batch
                     tasks.export(settings, entries, directory, pinned, task)
                 else:
                     tasks.monitor(settings, targets, directory, pinned, task)
@@ -256,6 +260,8 @@ class Service:
                 task.update(message=task.clean(failure), failed=True)
             finally:
                 with self.lock:
+                    if kind == 'export':
+                        self._export_batch = task.batch
                     if task.stop.is_set():
                         status = '已停止监控' if kind == 'watch' else '已取消'
                         if task.state.get('incomplete') or task.state.get('warning') or task.state.get('failed'):

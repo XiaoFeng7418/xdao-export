@@ -53,8 +53,19 @@ class ImageRepairFailed(Exception):
 class ExportBatch:
     """保留同一批导出和后续重试的文件名归属，不缓存楼层或导出选项。"""
 
-    def __init__(self) -> None:
+    def __init__(self, entries: tuple[str, ...] = ()) -> None:
+        self._entries = entries
         self._owners: dict[str, tuple[tuple[str, int], ...]] = {}
+
+    @classmethod
+    def for_entries(cls, entries: list[str], previous: ExportBatch | None) -> ExportBatch | None:
+        """按截止筛选前的有序清单识别同一批次，避免抓取失败或改变截止号后串名错配。"""
+        if len(entries) < 2:
+            return None
+        key = tuple(entries)
+        if previous is not None and previous._entries == key:
+            return previous
+        return cls(key)
 
     @staticmethod
     def _key(path: Path) -> str:

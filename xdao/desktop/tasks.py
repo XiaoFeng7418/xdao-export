@@ -11,7 +11,7 @@ from ..export_report import (
     ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
     take_missing_images, thread_label, write_report,
 )
-from ..exporters import ThreadData, create_exporter
+from ..exporters import ExportBatch, ThreadData, create_exporter
 from ..exporters._shared import plain_text
 from ..exporters.base import NoMatchingPosts
 from ..notifications import Notifier
@@ -107,6 +107,7 @@ def _page_warning(last: int, missing: list[int] | None, limit: int) -> str:
 
 
 def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool, task) -> None:
+    batch = ExportBatch.for_entries(entries, getattr(task, "batch", None))
     entries = in_range(settings, entries, task)
     if not settings.userhash and any(resolve_thread_ref(e).site == "xdao" for e in entries):
         task.log("未登录时，X 岛长串的后续页面可能受限。如遇重复或缺页，请在程序内登录后重试。", "warn")
@@ -120,8 +121,9 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         image_mode=settings.image_mode, browser_path=settings.pdf_browser or None,
         pdf_options=pdf_opts.from_settings(settings), font_size=settings.export_font_size,
         stop=task.stop, skip_existing=settings.skip_existing,
-        batch=len(entries) > 1,
+        batch=batch,
     )
+    task.batch = batch
     merge = settings.merge_export and getattr(exporter, "supports_merge", False)
     if settings.merge_export and not merge:
         task.log("此格式不支持合并，每个串将单独保存。", "warn")
@@ -258,11 +260,14 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         if affected:
             try:
                 report_path = write_report(output, affected)
+            except Exception as exc:
+                task.log(f"报告写入失败，首个不完整文件：{affected[0].output} · {exc}", "warn")
+            else:
                 if report_path:
+                    if batch is not None:
+                        batch.reserve_report(report_path)
                     label = "合并导出报告" if omitted else "缺页或缺图清单"
                     task.log(f"{label} · {report_path.name}", "warn")
-            except OSError as exc:
-                task.log(f"报告写入失败，首个不完整文件：{affected[0].output} · {exc}", "warn")
     if not warning and 0 < reused == total:
         summary = f"全部跳过，{reused} 个串的同名文件未更新。要重导，请先备份，再到「高级选项」取消「跳过已有」。"
         task.update(done=total, message=summary, incomplete=False, failed=False, warning=False)
