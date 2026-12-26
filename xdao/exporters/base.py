@@ -56,14 +56,19 @@ class ExportBatch:
     def __init__(self) -> None:
         self._owners: dict[str, tuple[tuple[str, int], ...]] = {}
 
-    def available(self, targets: Iterator[Path], owner: tuple[tuple[str, int], ...], *, reserve: bool) -> bool:
+    @staticmethod
+    def _key(path: Path) -> str:
         from unicodedata import normalize
 
         # 选择同一目录的不同写法（如 子目录/..）时，仍按同一批次避让。
-        keys = {
-            normalize("NFC", os.path.join(os.path.realpath(path.parent), path.name).casefold())
-            for path in targets
-        }
+        return normalize("NFC", os.path.join(os.path.realpath(path.parent), path.name).casefold())
+
+    def reserve_report(self, path: Path) -> None:
+        """报告不属于任何串，重试导出时不能覆盖或复用它。"""
+        self._owners[self._key(path)] = ()
+
+    def available(self, targets: Iterator[Path], owner: tuple[tuple[str, int], ...], *, reserve: bool) -> bool:
+        keys = {self._key(path) for path in targets}
         if any(self._owners.get(key, owner) != owner for key in keys):
             return False
         if reserve:

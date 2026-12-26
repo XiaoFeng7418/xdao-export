@@ -705,6 +705,25 @@ def test_classic_retry_protects_both_merge_names(retry_export, artifacts_dir, sk
     assert "正文 7001002" in (artifacts_dir / f"No.7001002 {title}.txt").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("skip", [False, True])
+def test_classic_retry_does_not_replace_or_reuse_the_batch_report(retry_export, artifacts_dir, skip):
+    app, run = retry_export
+    app.settings.merge_export = True
+    app.settings.skip_existing = skip
+    urls = ["7001001", "7001002", "7001003", "7001004"]
+    run(OSError(), _retry_thread(7001002), OSError(), _retry_thread(7001004), urls=urls)
+    report, = artifacts_dir.glob("导出报告-*.txt")
+    before = report.read_bytes()
+
+    app.until_thread_id = lambda: 7001001
+    run(_retry_thread(7001001, report.stem), fetched=urls[:1])
+
+    assert report.read_bytes() == before
+    saved = artifacts_dir / f"No.7001001 {report.name}"
+    assert "正文 7001001" in saved.read_text(encoding="utf-8")
+    assert app._last_failed == ["7001003"]
+
+
 @pytest.mark.parametrize("merge", [False, True])
 @pytest.mark.parametrize("skip", [False, True])
 def test_classic_retry_hint_uses_current_settings(partial_export, merge, skip):

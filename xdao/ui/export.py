@@ -391,6 +391,8 @@ class ExportController:
                 report_path = None
                 queue_log(f"{report_label}写入失败：{exc}")
             if report_path is not None:
+                if batch is not None:
+                    batch.reserve_report(report_path)
                 queue_log(f"{report_label}已写入：{report_path.name}")
 
             # 合并保存跳过、失败或取消时，没有本次写出的缺页文件可补抓。
