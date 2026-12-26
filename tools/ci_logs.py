@@ -1,9 +1,6 @@
 """下载 GitHub Actions 的运行日志（失败时辅助排查 CI）。
 
-日志下载采用独立实现：日志真实地址在
-results-receiver.actions.githubusercontent.com，带签名的临时 URL，
-通过 gh 下载时可能因网络中断而失败（unexpected EOF）。
-这里自己实现：先拿带签名的日志地址，再分段重试下载并解压。
+日志接口重定向到带签名的临时地址。下载失败时重新请求完整日志，收到 ZIP 文件后解压。
 
 用法：
     python tools/ci_logs.py                # 最新一次运行，打印失败步骤
@@ -12,18 +9,12 @@ results-receiver.actions.githubusercontent.com，带签名的临时 URL，
     python tools/ci_logs.py --save out.txt # 顺便存一份完整日志
     python tools/ci_logs.py --grep 超时 --context 3
 
-退出码（这个工具的职责是「把日志摆出来」，所以只有下面这些情况才不是 0）：
-    0  照办了；
-    1  --job 没匹配上任何 job（拼错了。此时会把这次运行里真实的 job 名列出来，
-       并且**不写** --save 指定的文件）、这次运行一个 job 都没有、
-       --grep 一行都没匹配上、运行还没跑完该看的看不到。
+查询完成后返回 0，即使所选任务失败或仍在运行。
+没有任务、--job 无匹配、--save 无日志可写或 --grep 未命中时返回 1。
+--job 无匹配时会列出可选任务名，并跳过文件写入。
 
-两处容易看错的记号：
-    - job 前面是 ✗ 的**不只** failure：cancelled / timed_out / action_required /
-      startup_failure / stale 都算没成功（以前只认 failure，这几种都印 ✓，
-      一次被取消的运行看起来跟全绿一样）；还在跑的 job 印 …。
-    - 带 --grep 时也会把日志真的拉下来（默认只有失败或还在跑的 job 才拉），
-      匹配不到一定说话 —— 「没搜到」不等于「CI 没问题」。
+失败、取消、超时、需要操作、启动失败和已失效的任务标记为 ✗，尚无结论的任务标记为 …。
+默认下载标记为 ✗ 或 … 的任务日志。指定 --save 或 --grep 时下载所有选中任务的日志。
 """
 
 from __future__ import annotations
@@ -38,9 +29,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-# 仓库 slug、代理无关的「怎么问 GitHub」真源都在 xdao/ 与 tools/make_release.py 下；
-# 脚本要能直接 `python tools/ci_logs.py` 跑，所以先把仓库根与 tools 都挂进 sys.path
-# （tools 那一份是给下面 import make_release 用的）。
+# 直接运行脚本时将仓库根目录和工具目录加入模块搜索路径，便于导入 xdao。
 _TOOLS = Path(__file__).resolve().parent
 _ROOT = _TOOLS.parent
 for _entry in (_ROOT, _TOOLS):
@@ -58,33 +47,27 @@ from xdao.github_api import (  # noqa: E402
 REPO = GITHUB_REPO
 API = API_BASE
 
-# GitHub 的结论里 failure 只是「没成功」的一种。以前只认 failure，
-# 于是 cancelled / timed_out 这些也印 ✓ —— 被取消的运行看着跟全绿一样。
+# 取消、超时和启动失败等结果也使用失败标记。
 FAILED_CONCLUSIONS = frozenset(
     {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
 )
 
-# 值得重试的 HTTP 状态：服务端抽风或限流。4xx（除 429）是请求本身的问题，重试没用。
+# 限流和临时服务错误对应的 HTTP 状态码。
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 def has_failed(conclusion: str | None) -> bool:
-    """这个结论算不算「没成功」。"""
+    """判断任务或步骤是否应标为失败。"""
     return conclusion in FAILED_CONCLUSIONS
 
 
 def conclusion_text(conclusion: str | None) -> str:
-    """结论的显示文字。None 不是「没有结论」，是「还在跑」。"""
+    """任务尚无结论时显示运行中状态。"""
     return "还在跑" if conclusion is None else conclusion
 
 
 def token() -> str:
-    """优先取环境变量，其次复用别处那套 gh 令牌读取逻辑。
-
-    本脚本与别的脚本只有两处不同：环境变量顺序是 ``GH_TOKEN`` 在前，
-    以及拿不到令牌时抛的是 ``SystemExit``（命令行工具，不该吐 traceback）——
-    原先那份还会把内层的失败原因套进「拿不到 GitHub 令牌：…」里，这里照旧。
-    """
+    """按 GH_TOKEN、GITHUB_TOKEN 的顺序检查环境变量，再尝试 gh。读取失败时以 SystemExit 报告原因。"""
     try:
         return _gh_token(env_names=("GH_TOKEN", "GITHUB_TOKEN"))
     except Exception as exc:  # pragma: no cover - 仅本地辅助脚本
@@ -92,12 +75,10 @@ def token() -> str:
 
 
 def api(path: str, tok: str, *, retries: int = 4):
-    """GET 一个接口路径，返回解析好的 JSON。
+    """获取 GitHub API 的 JSON 响应。
 
-    重试与退避的实现在 :func:`xdao.github_api.request_bytes`；这里保留本脚本那套
-    与别处都不同的尺度：``retries`` 是**总尝试次数**（不是重试次数）、白名单是更窄的
-    :data:`RETRY_STATUS`（501/505 不重试）、等待曲线 ``2×第几次``、重试提示打到 **stderr**，
-    以及网络异常时**最后一次失败也照等**（原实现就是无条件 sleep）。
+    retries 包含首次请求。第 n 次失败后等待 2n 秒再重试，末次网络异常后也会等待。
+    HTTP 错误按 should_retry_ci 判断是否重试，501 和 505 不重试。
     """
     raw = request_bytes(
         "GET",
@@ -119,11 +100,7 @@ def api(path: str, tok: str, *, retries: int = 4):
 
 
 def _report_retry(tries: int, wait: float, failure: BaseException, last: BaseException) -> None:
-    """重试前的提示：只对 HTTP 状态码说话，而且打到 stderr（原实现如此）。
-
-    网络异常（超时、连接重置）原先是静默重试的，这里靠 ``isinstance(failure, HTTPError)``
-    把这条区别保住 —— 别同时给网络抖动也加一句话。
-    """
+    """仅在 HTTP 错误重试前向标准错误输出提示。超时和连接重置时静默重试。"""
     if isinstance(failure, urllib.error.HTTPError):
         print(
             f"    （GitHub API {failure.code}，第 {tries} 次：等一会儿再试）",
@@ -140,11 +117,7 @@ def latest_run(tok: str, repo: str = REPO) -> dict:
 
 
 class NoAuthRedirect(urllib.request.HTTPRedirectHandler):
-    """跟随时去掉 Authorization。
-
-    日志真实地址 302 到 results-receiver 的带签名临时 URL；把
-    Authorization 一起带过去，云存储会以「签名不匹配」回 401。
-    """
+    """日志重定向到带签名的临时地址时移除 Authorization，避免签名冲突。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -154,7 +127,7 @@ class NoAuthRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def job_logs(tok: str, job_id: int, *, repo: str = REPO, retries: int = 5) -> str:
-    """拿单个 job 的纯文本日志。地址是 302 到带签名的临时 URL。"""
+    """下载单个任务的日志。收到 ZIP 文件时按归档顺序合并各条目的文本。"""
     last: Exception | None = None
     for attempt in range(retries):
         try:
@@ -165,7 +138,7 @@ def job_logs(tok: str, job_id: int, *, repo: str = REPO, retries: int = 5) -> st
             req.add_header("Authorization", f"Bearer {tok}")
             with opener.open(req, timeout=180) as resp:
                 data = resp.read()
-            if data[:2] == b"PK":  # zip
+            if data[:2] == b"PK":
                 with zipfile.ZipFile(io.BytesIO(data)) as zf:
                     return "\n".join(
                         zf.read(n).decode("utf-8", "replace") for n in zf.namelist()
@@ -223,8 +196,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  也没有写 {args.save}（没有日志可写）。")
         return 1
 
-    chunks: list[str] = []  # 存盘用，每段前面带 job 名分隔线
-    bodies: list[str] = []  # 搜索用，只有日志正文
+    chunks: list[str] = []  # 保存时用任务名分隔各段日志。
+    bodies: list[str] = []  # 只搜索日志正文，避免匹配到额外添加的任务名。
     for job in jobs:
         conclusion = job.get("conclusion")
         if has_failed(conclusion):
