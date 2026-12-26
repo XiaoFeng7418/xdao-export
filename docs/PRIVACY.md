@@ -12,7 +12,7 @@ Xdao Thread Exporter runs locally. It has no analytics, advertising, telemetry o
 - For **browser login**, the app uses a separate browser profile and does not read your everyday browser profile. The separate profile may retain site login data even if you leave “记住登录状态” unchecked.
 - **Exports and caches:** exported documents, downloaded images and page caches are stored in the selected folders. Settings also record preferences and watch lists.
 - **Local logs** may include URLs, local paths and account-related details. Check and redact logs before sharing them.
-- **Browser login diagnostics** in v0.26.0 use a randomly named file in the temporary folder (`xdao-登录诊断-*.json`). It records the status of five checks and selected counts. It omits cookie values, URLs, paths and window numbers. Earlier versions may have saved credentials in diagnostic files. Upgrading leaves those files in place. Do not share them. The app never uploads logs or diagnostic files automatically.
+- **Browser login diagnostics** since v0.26.0 use a randomly named file in the temporary folder (`xdao-登录诊断-*.json`). It records the status of five checks and selected counts. It omits cookie values, URLs, paths and window numbers. Earlier versions may have saved credentials in diagnostic files. Upgrading leaves those files in place. Do not share them. The app never uploads logs or diagnostic files automatically.
 
 ### Network activity
 
@@ -40,7 +40,7 @@ X岛串导出工具在本机运行，**没有统计、广告、遥测或自动�
 - **浏览器登录**　程序使用独立浏览器资料目录，不读取日常浏览器的资料目录。即使取消勾选「记住登录状态」，独立资料目录仍可能保留站点登录状态。
 - **成品与缓存：**导出文件、下载图片与页面缓存保存在选定目录；配置还记录偏好与监控列表。
 - **本地日志**　可能包含网址、本机路径和账号相关信息。分享前请检查并脱敏。
-- **浏览器登录诊断**　v0.26.0 在临时目录生成随机命名的 `xdao-登录诊断-*.json`。文件只记录五项检查的状态和部分计数，不写入饼干值、网址、路径或窗口号。旧版诊断文件可能含有登录凭据，升级后仍会保留，请勿分享。程序不会自动上传日志或诊断文件。
+- **浏览器登录诊断**　从 v0.26.0 起，程序在临时目录生成随机命名的 `xdao-登录诊断-*.json`。文件只记录五项检查的状态和部分计数，不写入饼干值、网址、路径或窗口号。旧版诊断文件可能含有登录凭据，升级后仍会保留，请勿分享。程序不会自动上传日志或诊断文件。
 
 ### 联网范围
 

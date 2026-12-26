@@ -8,6 +8,7 @@ import time
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from .. import cancel, pdf_opts, watch_list
 from ..appinfo import VERSION
@@ -33,6 +34,7 @@ class Task:
     """每个窗口一次只运行一个任务。保留最近 500 条日志，按序号增量读取。"""
 
     def __init__(self, kind: str, settings: AppSettings, client=None, *, saved_login=None, notice=''):
+        self.task_id = uuid4().hex
         self.kind = kind
         self.client = client
         self.batch: ExportBatch | None = None
@@ -275,7 +277,7 @@ class Service:
                             task.log('未能保存调整后的「同时读取页数」。', 'warn')
                     if task.state.get('directory'):
                         self.directory = Path(task.state['directory'])
-                    task.update(running=False)
+                    task.update(running=False, progress=None)
 
         self.worker = threading.Thread(target=run, name=f'desktop-{kind}', daemon=True)
         self.task = task
@@ -284,7 +286,7 @@ class Service:
         except RuntimeError:
             self.task = None
             raise
-        return dict(started=True)
+        return dict(started=True, taskId=task.task_id)
 
     def _command(self, action, data):
         if action == 'init':
@@ -295,7 +297,8 @@ class Service:
                 raise ValueError('当前没有任务。')
             return self.task.snapshot(after)
         if action == 'cancel':
-            if self.busy:
+            # 迟到的取消请求只属于发起它的那次任务。
+            if self.busy and data.get('taskId') == self.task.task_id:
                 self.task.stop.set()
             return None
         if action == 'theme':

@@ -181,6 +181,77 @@ def test_preview_one_page_respects_scope_and_does_not_write(desktop, monkeypatch
     assert not list(desktop.directory.iterdir())
 
 
+def test_late_cancel_cannot_stop_the_next_task(desktop, monkeypatch):
+    release = threading.Event()
+
+    def delayed(settings, entry):
+        if entry == '1001':
+            assert release.wait(5)
+        return dict(id=entry)
+
+    monkeypatch.setattr(tasks, 'preview', delayed)
+    first = result(desktop, 'preview', text='1000', options={})
+    assert join(desktop)['preview']['id'] == '1000'
+    second = result(desktop, 'preview', text='1001', options={})
+    try:
+        result(desktop, 'cancel', taskId=first['taskId'])
+        assert not desktop.task.stop.is_set()
+        assert first['taskId'] and first['taskId'] != second['taskId']
+        result(desktop, 'cancel', taskId=second['taskId'])
+        assert desktop.task.stop.is_set()
+    finally:
+        release.set()
+    assert join(desktop)['cancelled']
+
+
+@pytest.fixture
+def export_states(monkeypatch):
+    states = []
+    update = Task.update
+
+    def track(task, **data):
+        update(task, **data)
+        if 'message' in data:
+            states.append(task.state.copy())
+
+    monkeypatch.setattr(Task, 'update', track)
+    return states
+
+
+def test_long_export_reports_pages_before_completion(desktop, monkeypatch, export_states):
+    from tests.test_cache import FakeApi, long_thread_pages
+
+    api = FakeApi(long_thread_pages(281))
+    monkeypatch.setattr(tasks, 'make_client', lambda settings: api)
+    result(desktop, 'export', text='7001', options={'format_key': 'txt', 'use_cache': False})
+    end = join(desktop)
+    assert not end['failed'] and end['done'] == end['total'] == 1
+    assert end.get('progress') is None
+    assert any('101/281 页' in s['message'] and s['done'] == 0 and 30 < s['progress'] < 40 for s in export_states)
+    assert any('正在写入文件' in s['message'] and s['progress'] == 99 for s in export_states)
+    assert all(0 <= s['progress'] < 100 for s in export_states if s.get('progress') is not None)
+    assert len(api.requests) == 281
+
+
+@pytest.mark.parametrize('merge', [True, False])
+def test_batch_export_keeps_counts_separate_from_page_progress(desktop, monkeypatch, merge, export_states):
+    from tests.test_cache import build_three_page_api
+
+    api = build_three_page_api()
+    fetch = api.fetch_thread_page
+    api.fetch_thread_page = lambda thread_id, page=1: dict(fetch(thread_id, page), id=thread_id)
+    monkeypatch.setattr(tasks, 'make_client', lambda settings: api)
+    options = {'format_key': 'txt', 'use_cache': False, 'merge_export': merge, 'max_pages': 2}
+    result(desktop, 'export', text='7001\n7002', options=options)
+    end = join(desktop)
+    assert not end['failed'] and end['done'] == end['total'] == 2
+    assert end.get('progress') is None
+    pages = [s for s in export_states if '1/2 页' in s['message']]
+    assert [(s['done'], s['total'], s['progress']) for s in pages] == [(0, 2, 25), (1, 2, 75)]
+    assert '2/2 串' in pages[-1]['message']
+    assert [s['progress'] for s in export_states if '正在写入合并文件' in s['message']] == ([99] if merge else [])
+
+
 def test_cancelled_preview_discards_late_results_and_allows_retry(desktop, monkeypatch):
     started, release = threading.Event(), threading.Event()
 
@@ -193,7 +264,7 @@ def test_cancelled_preview_discards_late_results_and_allows_retry(desktop, monke
     result(desktop, 'preview', text='1000', options={})
     try:
         assert started.wait(5)
-        result(desktop, 'cancel')
+        result(desktop, 'cancel', taskId=desktop.task.task_id)
     finally:
         release.set()
     state = join(desktop)
@@ -446,7 +517,7 @@ def test_interruption_preserves_warning_for_written_copy(desktop, monkeypatch, s
             entries[0].title = '\ud800'
         path = write_report(output, entries)
         if stop_at in ('after_report', 'error_during_cancel'):
-            result(desktop, 'cancel')
+            result(desktop, 'cancel', taskId=desktop.task.task_id)
         if stop_at in ('report_error', 'error_during_cancel'):
             raise RuntimeError('报告处理异常')
         return path
@@ -509,7 +580,7 @@ def test_cancel_excludes_other_writers_until_worker_exits(desktop, monkeypatch):
     result(desktop, 'export', text='1000', options={})
     assert started.wait(3)
     try:
-        result(desktop, 'cancel')
+        result(desktop, 'cancel', taskId=desktop.task.task_id)
         for action in ('watch', 'export', 'folder', 'add', 'classic', 'login'):
             assert '等待' in desktop.command(action, {})['error']
     finally:
@@ -802,7 +873,7 @@ def test_cancel_single_watch_check_reaches_active_target(desktop, monkeypatch):
     result(desktop, 'add', text='1000\n1001', options={})
     result(desktop, 'once', options={'notify': False})
     assert started.wait(2)
-    result(desktop, 'cancel')
+    result(desktop, 'cancel', taskId=desktop.task.task_id)
     state = join(desktop)
     assert calls == [desktop.task.stop]
     assert state['cancelled'] and not state.get('failed') and not state['done']
@@ -822,7 +893,7 @@ def test_monitor_stops_and_respects_interval(desktop, monkeypatch):
     assert desktop._targets()[0].image_mode == 'folder'
     result(desktop, 'watch', options={'watch_interval': 18, 'notify': False})
     assert active.wait(2)
-    result(desktop, 'cancel')
+    result(desktop, 'cancel', taskId=desktop.task.task_id)
     assert join(desktop)['message'] == '已停止监控'
 
 

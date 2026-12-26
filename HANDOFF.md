@@ -1,6 +1,6 @@
 # 项目技术说明
 
-> 本文对应 2026-12-26 的 v0.26.0，汇总项目架构、模块职责、测试与构建信息。
+> 本文对应 2026-12-26 的 v0.26.1，汇总项目架构、模块职责、测试与构建信息。
 
 ## 一、项目概述
 
@@ -40,10 +40,10 @@ EPUB 结构校验通过（`mimetype` 首条且未压缩、manifest 无缺失、6
 监控桌面通知已通过 Windows 桌面环境验证。**界面已按 v0.5.0 重做**（两栏布局 + 统一主题 + 自绘控件），
 改界面前先读 `MAINTENANCE.md` 的「界面架构」一节。
 
-单元测试 4556 项，数量以 `pytest --collect-only` 的收集结果为准。
+单元测试 4576 项，数量以 `pytest --collect-only` 的收集结果为准。
 其中 11 个真机或权限用例按条件跳过（需显式开启 `XDAO_BROWSER_TEST=1` /
 `XDAO_LIVE_NOTIFY=1` / `XDAO_PDF_TEST=1`，或当前账户不具备符号链接权限）；另有 1 个版本 PE 资源测试需在默认 dist/ 目录下存在当前版本 exe。
-其中经典界面相关的 507 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
+其中经典界面相关的 511 项（`test_theme.py` / `test_window.py` / `test_gui_browser_login.py` / `test_activity_layout.py` / `test_classic_progress.py` / `test_login_layout.py` / `test_settings_layout.py` / `test_watch_layout.py` / `test_watch_dialog.py`）
 在声明 `XDAO_HEADLESS=1` 的无显示环境中允许跳过。Windows CI 必须实际运行 Tk。`tests/test_docs_facts.py` 会核对下表中的文件名和测试数量。增删测试时请同步更新表格。
 
 打包版随 v0.13.0 重新构建。v0.13.0 加了**一键升级**（`xdao/updater.py`：下载到 `%TEMP%\xdao-export-update` → 只解顶层 `xdao-export-v*` 目录 → 拿**候选版本**跑`--selftest --offline` → 主线程二次确认 → 用**升级包里的那个 exe** 当帮手（`main.py --apply-update <目录> <payload> <pid> <启动程序>`，不依赖系统 Python/PowerShell）等老进程退出后换目录、启动新版、清暂存；旧目录改名成 `<名>.old-<时间戳>` 留 24 小时，每次启动同时清理；三条设计取舍＝先自检再替换、旧版本不删只改名、帮手用升级包里的 exe）。v0.12.0 加了**新版本检查**（`xdao/update_check.py`：命令行
@@ -97,6 +97,7 @@ xdao-export/
 │  ├─ __init__.py          共享夹具：FakeClient、make_post、sample_thread
 │  ├─ conftest.py          测试夹具 + 两侧硬守卫：用户配置只读、白名单外跳过即失败
 │  ├─ test_bog_cache.py    B 岛分页归一化、尾页刷新、多图缓存与跨站点键隔离（13）
+│  ├─ test_fetch_progress.py 页级抓取、缓存、预取与补抓进度（12）
 │  ├─ test_cache.py        缓存/断点续传/增量更新/失败页补抓、并行抓页（默认两路）、单页出错不中止整趟、乱序串号上限、尾页更新与缩页（217）
 │  ├─ test_cache_cleanup.py 经典版缓存识别、混合目录和监控记录保护（15）
 │  ├─ test_cdp.py          CDP 协议层：帧编解码、握手校验、调试接口重试、挑页面标签、命令配对与断线（111）
@@ -111,7 +112,7 @@ xdao-export/
 │  ├─ test_version_consistency.py 版本号四处一致（5）
 │  ├─ test_cli_docs.py     文档里的命令行开关与解析器互相覆盖（3）
 │  ├─ test_desktop.py      桌面桥接、打包、预览隔离、临时目录清理与启动探针（62）
-│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（101）
+│  ├─ test_desktop_service.py 桌面任务、预览范围与楼层上限、监控取消、重复检查、同名批量导出与配置隔离（105）
 │  ├─ test_desktop_tasks.py 临时登录复用、缺页与缺图、取消及导出汇总（28）
 │  ├─ test_docs_facts.py   测试统计及发布索引与实际文件一致（4）
 │  ├─ test_browser_check.py 「浏览器实际行不行」的探测（10）
@@ -162,6 +163,7 @@ xdao-export/
 │  ├─ test_sites.py        站点 URL 识别与协议归一化（55）
 │  ├─ test_threadlist.py   清单文件：解析、去重、注释、认不出就报错（16）
 │  ├─ test_window.py       主窗口布局、队列轮询、登录对话框、常用动作、监控与保存日志、登录窗失败分支、挑选饼干与从串里读饼干、一键升级链路、登录窗坏分支与握手、读饼干兜底、导出线程内层、登录窗与大串限制的角落分支、底部按钮不再压住滚动区、图片下拉框随格式变、单轮检查与监控收尾（252，需真 Tk）
+│  ├─ test_classic_progress.py 经典版页进度、批量计数、取消与窗口重建（4）
 │  ├─ test_activity_layout.py 进度详情、日志筛选与错误定位（20）
 │  ├─ test_watch_layout.py 监控窗口布局、选择状态和规则保存（48）
 │  ├─ test_watch_dialog.py 监控规则展示、添加反馈和检查间隔（11）

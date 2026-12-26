@@ -55,8 +55,11 @@ class ActivityView:
         if state is None or state[0] == "待命":
             self._show_input_activity()
         else:
-            self._present_activity(*state)
-        self.progress_bar.set_value(*self._activity_state[3:5])
+            self._present_activity(*state, percent=self._activity_percent)
+        if self._activity_percent is not None:
+            self.progress_bar.set_value(self._activity_percent, 100)
+        else:
+            self.progress_bar.set_value(*self._activity_state[3:5])
 
         card = Card(column, stretch=True, padding=theme.gap(3))
         card.grid(row=1, column=0, sticky="nsew")
@@ -205,9 +208,12 @@ class ActivityView:
         self._present_activity("待命", detail, "muted")
 
     def _present_activity(
-        self, phase: str, detail: str, tone: str, done: int = 0, total: int = 0, eta: float = 0
+        self, phase: str, detail: str, tone: str, done: int = 0, total: int = 0, eta: float = 0,
+        *, percent: int | None = None,
     ) -> None:
         self._activity_state = (phase, detail, tone, done, total, eta)
+        # 已处理串数只在切换串时增加，百分比还包含当前串的页进度。
+        self._activity_percent = percent
         if getattr(self, "_activity_pill", None) is None:
             return
         self._activity_pill.set(phase, tone=tone)
@@ -228,7 +234,9 @@ class ActivityView:
 
         limit = available - theme.gap(1)
         metric = "导出进度" if compact else phase
-        if total > 0:
+        if self._activity_percent is not None:
+            metric = f"{self._activity_percent}%"
+        elif total > 0:
             metric = "100%" if done >= total else f"{min(done / total, 0.99):.0%}"
         elif phase == "待命":
             count = getattr(self, "_input_count", 0)
@@ -247,12 +255,14 @@ class ActivityView:
             room -= self._activity_pill.winfo_reqwidth() + theme.gap(3)
 
         text = f"{done} / {total}" if total > 0 else ""
+        if self._activity_percent is not None:
+            text = f"已处理 {done}/{total} 串" if total > 1 else ""
         remaining = f"约剩 {human_duration(eta)}" if text and done > 0 and eta > 1 else ""
         separate = False
         if compact:
             # 先收拢斜杠两侧的空格。长状态仍留不下完整计数时，整组另起一行。
             if text and measure(text) > room:
-                text = f"{done}/{total}"
+                text = f"已处理{done}/{total}" if self._activity_percent is not None else f"{done}/{total}"
             separate = bool(text) and max(measure(text), measure(remaining.replace(" ", ""))) > room
             if separate:
                 label.grid(row=1, column=0, columnspan=3, sticky="e", padx=0, pady=0)

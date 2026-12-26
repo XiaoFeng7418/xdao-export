@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import messagebox
@@ -12,6 +13,7 @@ from .. import pdf_opts
 from ..cache import filter_until_thread_id
 from ..cancel import ExportCancelled
 from ..client import XdaoError
+from ..export_progress import export_progress
 from ..export_report import (
     ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
     take_missing_images, thread_label, write_report,
@@ -186,6 +188,8 @@ class ExportController:
         pdf_options = pdf_opts.from_settings(self.settings)
         client = self.client
         send = self._export_queue.put
+        # 命中缓存时一轮轮询可能读完数千页。进度只保留最新值，不挤占日志和完成通知。
+        latest = self._export_progress = deque(maxlen=1)
 
         self._exporting = True
         # 抓取器与导出器共用取消信号。
@@ -200,11 +204,18 @@ class ExportController:
             send(("log", message))
 
         def worker_body() -> None:
+            def page_progress(done: int, total: int, stage: str) -> None:
+                percent, detail = export_progress(index, len(urls), done, total, stage)
+                if stage != "merge":
+                    detail = f"{detail} · {label}"
+                latest.append((done_before, len(urls), detail, eta, percent))
+
             merge_export = merge_requested
             fetcher = gui.CachedThreadFetcher(
                 client,
                 cache_dir=cache_dir,
                 progress=queue_log,
+                page_progress=page_progress,
                 use_cache=use_cache,
                 stop=stop_event,
                 page_workers=page_workers,
@@ -258,12 +269,11 @@ class ExportController:
                 if done_before > 0:
                     spent = time.time() - started
                     eta = spent / done_before * (len(urls) - done_before)
-                send(
-                    (
-                        "progress",
-                        (done_before, len(urls), f"[{index}/{len(urls)}] {url}", eta),
-                    )
-                )
+                label = thread_label(url)
+                if len(urls) > 1:
+                    label = f"[{index}/{len(urls)}] {label}"
+                percent, _ = export_progress(index, len(urls), 0, 1, "fetch")
+                latest.append((done_before, len(urls), label, eta, percent))
                 try:
                     result = fetcher.fetch(url, max_pages=max_pages)
                     limited = reached_requested_limit(result, max_pages)
@@ -295,6 +305,7 @@ class ExportController:
                             merged_rows.append(index)
                         queue_log(f"[{index}/{len(urls)}] 已加入合并队列")
                     else:
+                        page_progress(0, 0, "save")
                         path = exporter.save(
                             thread, scope, Path(output_dir), include_hashes=include_hashes
                         )
@@ -341,6 +352,7 @@ class ExportController:
                 try:
                     if cancelled or stop_event.is_set():
                         raise ExportCancelled
+                    page_progress(0, 0, "merge")
                     merged_path = exporter.save_many(
                         prepare_merge(merged_threads, report_entries, failed),
                         scope,
@@ -493,25 +505,32 @@ class ExportController:
     def _poll_export(self) -> None:
         from .. import gui
 
+        latest = getattr(self, "_export_progress", None)
         for _ in range(EVENT_BATCH_SIZE):
-            try:
-                kind, payload = self._export_queue.get_nowait()
-            except queue.Empty:
-                break
+            if latest:
+                kind, payload = "progress", latest.pop()
+                latest = None
+            else:
+                try:
+                    kind, payload = self._export_queue.get_nowait()
+                except queue.Empty:
+                    break
             if kind == "progress":
-                # 兼容不含预计剩余秒数的旧版进度消息。
-                if len(payload) == 4:
-                    done, total, label, eta = payload
-                else:
-                    done, total, label = payload
-                    eta = 0.0
-                text = f"{label}（{done}/{total}）"
+                stop = getattr(self, "_export_stop", None)
+                if stop is not None and stop.is_set():
+                    continue
+                done, total, label = payload[:3]
+                eta = payload[3] if len(payload) >= 4 else 0.0
+                percent = payload[4] if len(payload) >= 5 else None
+                text = f"{label}（{done}/{total}）" if percent is None else label
                 if done > 0 and eta > 1:
                     text += f"，约剩 {human_duration(eta)}"
-                self.progress_bar.set_value(done, total)
+                if percent is not None:
+                    self.progress_bar.set_value(percent, 100)
+                else:
+                    self.progress_bar.set_value(done, total)
                 self.progress_var.set(text)
-                if not getattr(self, "_export_stop", None) or not self._export_stop.is_set():
-                    gui.App._present_activity(self, "导出中", label, "accent", done, total, eta)
+                gui.App._present_activity(self, "导出中", label, "accent", done, total, eta, percent=percent)
             elif kind == "log":
                 try:
                     self.log(payload)
@@ -525,6 +544,7 @@ class ExportController:
                 self.persist_prefs()
                 self.log(f"站点限流，已将「同时抓页数」调为 {payload}。")
             elif kind == "done":
+                self._export_progress = None
                 self._finish(*payload)
                 return
         if self._exporting:

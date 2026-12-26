@@ -19,6 +19,7 @@
 ## 版本与维护记录
 
 - [更新记录](../CHANGELOG.md) · [贡献指南](../CONTRIBUTING.md) · [安全反馈](../SECURITY.md)
+- [v0.26.1 发布说明](releases/RELEASE_NOTES_v0.26.1.md)介绍长串导出进度和工作区取消操作。
 - [v0.26.0 发布说明](releases/RELEASE_NOTES_v0.26.0.md)介绍长串缺页处理、经典版界面和工作区登录。
 - [v0.25.11 发布说明](releases/RELEASE_NOTES_v0.25.11.md)介绍同批重名文件保护与续跑。
 - [v0.23.0 发布说明](releases/RELEASE_NOTES_v0.23.0.md)：历史版本的界面与文件名修复记录。

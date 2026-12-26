@@ -98,7 +98,7 @@ function lock(active) {
 let prefs;
 let revision = 0;
 let retry = null;
-let pendingCancel = null;
+let currentTaskId = null;
 function checkRetryTarget() {
   if (!retry) return;
   if (retry.text === $("#thread").value && retry.cutoff === $("#export").elements.until_thread_id.value) return;
@@ -160,7 +160,8 @@ async function beginTask(kind, data) {
   $("progress").removeAttribute("value");
   try {
     const result = await request(kind,data);
-    if (!result?.started) throw Error("任务未启动，请重试。");
+    if (!result?.started || !result.taskId) throw Error("任务未启动，请重试。");
+    return result.taskId;
   } catch (error) {
     status.hidden = previous.hidden;
     output.textContent = previous.message;
@@ -181,7 +182,7 @@ async function start(kind) {
   const version = revision;
   lock(true);
   try {
-    await beginTask(kind,data);
+    currentTaskId = await beginTask(kind,data);
     $("#monitor").close();
     tab(kind !== "preview");
     if (kind === "preview") showPreview(null);
@@ -201,7 +202,10 @@ async function start(kind) {
       }
       $("output").textContent = state.running && $("#cancel").disabled
         ? "正在停止…" : state.message;
-      if (state.total) {
+      if (state.progress != null) {
+        $("progress").max = 100;
+        $("progress").value = state.progress;
+      } else if (state.total) {
         $("progress").max = state.total;
         $("progress").value = state.done;
       }
@@ -223,13 +227,26 @@ async function start(kind) {
       await new Promise(resolve => setTimeout(resolve,kind === "watch" ? 900 : 220));
     }
   } finally {
-    // 取消命令作用于当前任务。等它返回后再开放启动入口，避免误停下一项。
-    if (pendingCancel) {
-      $("#cancel").hidden = $("progress").hidden = true;
-      await pendingCancel;
-      pendingCancel = null;
-    }
+    currentTaskId = null;
     lock(false);
+  }
+}
+async function cancelTask() {
+  const button = $("#cancel"), taskId = currentTaskId;
+  if (!taskId || button.hidden || button.disabled) return;
+  button.disabled = true;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Error("取消请求超时，请重试。")), 5000);
+  });
+  try {
+    await Promise.race([request("cancel", {taskId}), timeout]);
+  } catch (error) {
+    if (taskId !== currentTaskId) return;
+    button.disabled = false;
+    report(error);
+  } finally {
+    clearTimeout(timer);
   }
 }
 async function connect() {
@@ -282,16 +299,6 @@ async function connect() {
   bind("add",() => editList("add",payload()));
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
-  bind("cancel",() => {
-    const button = $("#cancel");
-    if (button.hidden || button.disabled) return;
-    button.disabled = true;
-    pendingCancel = request("cancel").catch(error => {
-      if (button.hidden) return;
-      button.disabled = false;
-      report(error);
-    });
-    return pendingCancel;
-  });
+  bind("cancel",cancelTask);
   lock(false);
 }

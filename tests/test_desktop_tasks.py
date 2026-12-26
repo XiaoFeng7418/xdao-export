@@ -71,7 +71,7 @@ def check_rules(artifacts_dir, monkeypatch):
 
     def run(*targets):
         service.settings.watch_targets = [target.to_dict() for target in targets]
-        assert service.command('once', {'options': {}}) == {'result': {'started': True}}
+        assert service.command('once', {'options': {}})['result']['started'] is True
         service.worker.join(5)
         assert not service.worker.is_alive()
         state = service.command('poll', {})['result']
@@ -184,7 +184,7 @@ def test_cancel_after_no_matching_posts_preserves_the_warning(artifacts_dir, mon
                            format_key='txt', filename_template='{id}', include_hashes='B')
     (artifacts_dir / '1000.txt').write_bytes(b'keep')
     service = Service(settings, lambda action: None)
-    assert service.command('export', {'text': '1000\n1001', 'options': {}}) == {'result': {'started': True}}
+    assert service.command('export', {'text': '1000\n1001', 'options': {}})['result']['started'] is True
     service.worker.join(5)
     state = service.command('poll', {})['result']
     assert not state['running'] and state['cancelled'] and not state.get('failed')
