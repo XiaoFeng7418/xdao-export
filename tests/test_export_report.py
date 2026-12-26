@@ -1,9 +1,4 @@
-"""导出报告的测试：只记「真正有问题」的那几个串，干净的一次不留文件。
-
-报告是给事后核对用的：程序一关，日志区里滚过去的「缺了第 3 页」就查不到了，
-所以这里重点断言「写进文件的内容够不够判断要不要补抓」，以及「别给干净的导出
-目录里丢一个空文件」。
-"""
+"""检查导出报告对缺页、缺图的记录，以及正常导出和写入中断后的目录内容。"""
 
 from __future__ import annotations
 
@@ -56,7 +51,7 @@ def test_report_lists_pages_and_images(tmp_path):
     assert "缺页：第 3 页抓了 2 次都没成功" in text
     assert "缺图：1 张（正文里保留了原链接）" in text
     assert "https://cdn.example/a.jpg" in text
-    assert "7002" not in text  # 干净的串不进报告
+    assert "7002" not in text  # 已完整导出的串不列入报告。
     assert "补抓提示" in text
 
 
@@ -75,7 +70,8 @@ def test_epub_missing_image_is_not_promised_as_a_link():
     assert "正文里保留了原链接" not in text and "未收录" in text
 
 
-def test_interrupted_report_does_not_leave_a_partial_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error", [OSError("磁盘满了"), UnicodeError("无法编码")])
+def test_interrupted_report_does_not_leave_a_partial_file(tmp_path, monkeypatch, error):
     original = Path.open
 
     class FullDisk:
@@ -83,7 +79,7 @@ def test_interrupted_report_does_not_leave_a_partial_file(tmp_path, monkeypatch)
             return self
 
         def write(self, text):
-            raise OSError("磁盘满了")
+            raise error
 
         def __exit__(self, *args):
             pass
@@ -95,7 +91,7 @@ def test_interrupted_report_does_not_leave_a_partial_file(tmp_path, monkeypatch)
         return original(path, mode, **kwargs)
 
     monkeypatch.setattr(Path, "open", open_file)
-    with pytest.raises(OSError, match="磁盘满了"):
+    with pytest.raises(type(error), match=str(error)):
         write_report(tmp_path, [ReportEntry("7001", note="缺页")])
     assert not list(tmp_path.iterdir())
 
@@ -108,7 +104,6 @@ def test_too_many_images_are_capped():
     )
     assert f"缺图：{MAX_IMAGES + 5} 张" in text
     assert f"…等 {MAX_IMAGES + 5} 张" in text
-    # 只列前 MAX_IMAGES 条，省得报告本身几十页。
     assert text.count("https://cdn.example/") == MAX_IMAGES
 
 
@@ -126,7 +121,7 @@ def test_take_missing_images_dedupes_and_clears():
         "https://cdn.example/a.jpg",
         "https://cdn.example/b.jpg",
     )
-    # 取完必须清空：同一个导出器接着导出下一个串，不能把上一个串的缺图算进来。
+    # 下一串会复用同一个导出器。
     assert exporter.missing_images == []
     assert take_missing_images(exporter) == ()
 

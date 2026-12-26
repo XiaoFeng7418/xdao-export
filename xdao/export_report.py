@@ -214,7 +214,7 @@ def write_report(
         try:
             with stream:
                 stream.write(text)
-        except OSError:
+        except Exception:
             with suppress(OSError):
                 path.unlink(missing_ok=True)
             raise
