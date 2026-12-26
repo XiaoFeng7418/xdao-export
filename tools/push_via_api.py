@@ -22,8 +22,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# 「怎么问 GitHub」的真源在 xdao/github_api.py；脚本要能直接
-# `python tools/push_via_api.py` 跑，所以先把仓库根挂进 sys.path 再 import。
+# 直接运行脚本时，需将仓库根目录加入模块搜索路径才能导入 xdao.github_api。
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -82,8 +81,7 @@ def api(token: str, method: str, path: str, payload: dict | None = None,
     return json.loads(body) if body else {}
 
 
-#: ``git`` 子进程封装与 sync_from_api 那份是同一段逻辑，合并到 github_api 了。
-#: 名字留在本模块：调用方与测试认的都是 ``push_via_api.git``。
+#: 保留 push_via_api.git 供现有调用方和测试使用。
 git = _git
 
 
@@ -108,7 +106,7 @@ def local_commits() -> list[dict]:
             "--format=%T%n%P%n%an%n%ae%n%aI%n%cn%n%ce%n%cI",
             sha,
         ).decode("utf-8").split("\n")
-        # 提交说明必须原样取（见 commit_message 的注释：%B 会补换行，不能用来拼对象）。
+        # 单独读取提交说明，避免 git show 的格式化输出改变末尾换行。
         message = commit_message(sha)
         tree_shas = git("ls-tree", "-r", "-z", sha)
         entries = []
@@ -131,8 +129,7 @@ def local_commits() -> list[dict]:
                 "committer_name": meta[5],
                 "committer_email": meta[6],
                 "committer_date": meta[7],
-                # git 提交对象的原始写法（`{epoch} {±HHMM}`），拼对象字节时用它；
-                # 送 Git Data API 仍用上面的 ISO 写法（两种写法接口都收）。
+                # Git Data API 使用 ISO 日期，重建提交对象时使用 Git 原始格式 {epoch} {±HHMM}。
                 "author_date_git": git_date(meta[4]),
                 "committer_date_git": git_date(meta[7]),
                 "message": message,
@@ -235,11 +232,8 @@ def git_commit_object(commit: dict, *, tree: str, parents: list[str], message: s
     lines.append(
         f"committer {commit['committer_name']} <{commit['committer_email']}> {committer_date}"
     )
-    # 提交对象 = 头部 + 一个空行 + 提交说明，说明按原样拼，**不要补也不要删换行**。
-    # 实测（2026-09-30）本地历史里两种形态都有：多数提交的说明以 `\n` 收尾，
-    # 但有 7 条没有（`6749e5bc`、`67847a7b`、`a7e00042`、`bc94f2fa`、`93fb0f53`、
-    # `6d0b59aa`、`5e7713e3`）。所以消息必须来自 `git cat-file commit`（逐字节原样），
-    # 不能用 `git log --pretty=%B` —— 后者会擅自补一个换行，导致 sha 算不对。
+    # 头部后留一个空行，再原样追加 git cat-file commit 读取的提交说明。
+    # git log --pretty=%B 可能补上末尾换行，导致提交对象 ID 改变。
     return ("\n".join(lines) + "\n\n" + message).encode("utf-8")
 
 
@@ -332,7 +326,7 @@ def pushed_count_from_git(head: str, total: int) -> int | None:
     try:
         git("merge-base", "--is-ancestor", head, "HEAD")
     except ApiError:
-        return None  # 本地没有这个对象，或它根本不是 HEAD 的祖先
+        return None  # 本地缺少该对象或无法确认它是 HEAD 的祖先。
     try:
         pending = int(git("rev-list", "--count", f"{head}..HEAD").decode().strip() or "0")
     except (ApiError, ValueError, UnicodeDecodeError):
@@ -342,9 +336,7 @@ def pushed_count_from_git(head: str, total: int) -> int | None:
     return total - pending
 
 
-#: 从远端顶端往回「抽检」多少条父链。GitHub 每个提交对象要一次 HTTP 请求，
-#: 已验证 2.2 秒/次（2026-10-25），逐条校验两百多条提交要八分钟 —— 所以只抽检
-#: 最近几条确认没有改写，其余按 git 的祖先关系信任，靠调用的「快路」兜住常见情况。
+#: 每个远端提交需单独请求。校验深度包含分支顶端，限制沿第一父提交链回溯的请求数。
 VERIFY_DEPTH = 4
 
 
@@ -368,7 +360,7 @@ def pushed_count_from_head(
     if not local or not head:
         return 0
     limit = limit if limit > 0 else len(local)
-    # 快路：远端顶端就是本地 HEAD —— 一条都没落下，零请求。
+    # 远端与本地 HEAD 相同时无需再请求提交详情。
     if head == local[-1].get("sha"):
         return min(len(local), limit)
     try:
@@ -388,7 +380,7 @@ def pushed_count_from_head(
     pushed = start + 1
     if limit < pushed:
         pushed = limit
-    # 抽检：从远端顶端的父提交往回对几条，确认这段历史没被改写。
+    # 沿第一父提交链比对，遇到差异时只计入已匹配的提交。
     matched = 1
     sha = ((top.get("parents") or [{}])[0] or {}).get("sha") or ""
     position = start - 1
@@ -469,7 +461,7 @@ def build_path_tree(entries: list[dict], repo: str, token: str, cache: dict) -> 
                     "sha": create_tree(child),
                 }
             )
-        # Git 的树条目按「名字 + 类型」排序：目录名视同带一个 "/" 后缀。
+        # Git 的树排序规则将目录名视为以 `/` 结尾。
         items.sort(key=lambda item: item["path"] + ("/" if item["type"] == "tree" else ""))
         result = api(token, "POST", f"/repos/{repo}/git/trees", {"tree": items})
         cache.setdefault("trees", set()).add(result["sha"])
@@ -545,14 +537,13 @@ def main(argv: list[str]) -> int:
     commits = local_commits()
     print(f"本地共 {len(commits)} 个提交，目标 {args.repo}@{args.branch}")
 
-    # 先验再动：--exclude 的路径写错时，以前什么都不说，大文件照样被传上去。
+    # 上传前检查排除路径，避免拼写错误导致意外上传大文件。
     unknown = unknown_excludes(commits, exclude)
     if unknown:
         print("× --exclude 里的这些路径在本地历史里根本不存在：" + "、".join(unknown))
         print("  写错一个字母，本该留在本地的大文件就会被传上去 —— 先核对路径再重来。")
         return 1
 
-    # 远端已有对象，避免重复上传
     known_blobs: set[str] = set()
     try:
         head = api(token, "GET", f"/repos/{args.repo}/git/ref/heads/{args.branch}")
@@ -567,7 +558,7 @@ def main(argv: list[str]) -> int:
         else:
             raise
 
-    # 收集远端已有 blob（用最后一个提交的树，避免重复传输大文件）
+    # 复用远端分支当前树中的 blob，避免重复上传大文件。
     if remote_head:
         try:
             remote_tree = api(token, "GET", f"/repos/{args.repo}/git/trees/{remote_head}?recursive=1")
@@ -578,19 +569,16 @@ def main(argv: list[str]) -> int:
         except ApiError as exc:
             print(f"（读取远端树失败，将重新上传全部 blob：{exc}）")
 
-    # 已经推过的提交不再重建，只推送新增部分（否则每次都会产生一套新的 sha）
+    # 以远端分支当前指向的提交为父提交。
     parent = remote_head or None
     pending = commits
     if remote_head:
         try:
-            # 先看最直白的一种：远端顶端就是本地 HEAD（本地历史一长，
-            # remote_chain 的 100 条窗口就装不下最早的提交，比对会误判成「一个都没推」）。
             if commits and remote_head == commits[-1]["sha"]:
                 print("远端分支的顶端就是本地 HEAD，没有需要推送的新提交。")
                 return 0
-            # 先用本地 git 图算（零请求）；本地没有远端对象时才走 API 往回数。
-            # 老实现（remote_chain + find_pushed_prefix）在历史超过 100 条后恒判 0，
-            # 于是每次推送都重建全部提交、重传上千个 blob（2026-10-25 实测一小时）。
+            # 优先在本地判断祖先关系，无法确定时再通过 API 从远端分支顶端回溯。
+            # 远端历史窗口可能不包含本地最早的提交，按前缀匹配会误判为尚未推送。
             pushed = pushed_count_from_git(remote_head, len(commits))
             if pushed is None:
                 pushed = pushed_count_from_head(args.repo, token, remote_head, commits)
@@ -642,18 +630,15 @@ def main(argv: list[str]) -> int:
         result = api(token, "POST", f"/repos/{args.repo}/git/commits", payload)
         created = result["sha"]
         if created == commit["sha"]:
-            # 完整复刻：连 sha 都与本地一致。
             print(f"    提交 {created[:8]} 与本地一致 ✓  {commit['message'].splitlines()[0][:46]}")
         elif tree_sha != commit["tree"]:
-            # 有排除项时树内容与本地不同，sha 自然不同，这是预期内的。
+            # 排除路径会改变树的内容，提交对象 ID 也随之改变。
             print(
                 f"    提交 {created[:8]}（本地 {commit['sha'][:8]}，"
                 f"内容因排除项与本地不同）  {commit['message'].splitlines()[0][:40]}"
             )
         else:
-            # 树相同但 sha 不同：以前一律归因为"GitHub 规范化了时区"，
-            # 这是错的——真正的根因多半是对象字节不一致（例如消息末尾换行被吃掉）。
-            # 这里逐字段复算 sha，指出实际差在哪，避免把 bug 藏起来。
+            # 树相同但提交对象 ID 不同，需逐项核对提交信息，包括说明末尾的换行。
             reason = diagnose_commit_mismatch(commit, tree_sha, result, created)
             print(
                 f"    提交 {created[:8]}（本地 {commit['sha'][:8]}，{reason}）"
@@ -678,8 +663,7 @@ def main(argv: list[str]) -> int:
     else:
         api(token, "POST", f"/repos/{args.repo}/git/refs",
             {"ref": f"refs/heads/{args.branch}", "sha": final})
-    # 更新之后必须回读一次再报成功。以前这里直接打印本地算出来的 sha，PATCH 没
-    # 生效（权限不足、并发、令牌被撤）时它照样说「推上去了」，人就被骗过去了。
+    # 回读远端分支引用，确认它仍指向目标提交后再报告成功。
     check = api(token, "GET", f"/repos/{args.repo}/git/ref/heads/{args.branch}")
     actual = ""
     if isinstance(check, dict):

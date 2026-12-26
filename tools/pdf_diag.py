@@ -35,16 +35,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 if __package__ in (None, ""):
-    # 直接 ``python tools/pdf_diag.py`` 跑时，sys.path[0] 是 tools/ 而不是仓库根目录，
-    # 下面的 ``xdao`` 就导不到。经 main.py 的 --pdfdiag 进来时不需要这一步。
+    # 直接运行脚本时，模块搜索路径从 tools/ 开始，需补充仓库根目录才能导入 xdao。
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from xdao.browser_flags import launch_flags
 from xdao.exporters.pdf import find_browser
 
 PDF_MAGIC = b"%PDF"
-# 让浏览器脱离本进程的控制台与句柄继承关系。不用 ``cmd /c``：cmd 的引号规则会把
-# 命令行拆坏（见模块开头的历史说明），实测四种写法都跑不起来。
+# Windows 下使用 DETACHED_PROCESS 让浏览器脱离父进程的控制台。
 DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 
 
@@ -129,20 +127,18 @@ def try_launch(
 
     env = {} if clean_env else dict(os.environ)
     if clean_env:
-        # 干净环境也要保留最基本的系统变量，否则浏览器起不来
+        # 保留浏览器启动所需的系统变量。
         for key in ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
                     "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "COMSPEC",
                     "SystemDrive", "PATHEXT", "OS"):
             if key in os.environ:
                 env[key] = os.environ[key]
     if drop_tcl:
-        # 打包版会把捆绑的 Tcl/Tk 路径塞进环境变量，浏览器子进程继承后会加载
-        # 版本不匹配的 DLL 而崩溃（STATUS_BREAKPOINT）。
+        # 继承打包版的 Tcl/Tk 路径可能使浏览器加载版本不匹配的 DLL，触发 STATUS_BREAKPOINT。
         for key in ("TCL_LIBRARY", "TK_LIBRARY"):
             env.pop(key, None)
     if minimal_path:
-        # 最小 PATH：让浏览器只用自己目录与系统目录，避开打包目录里
-        # 那些同名运行库（python312.dll / VCRUNTIME140.dll 等）。
+        # PATH 只保留浏览器和系统目录，避免加载打包目录中的同名运行库（如 VCRUNTIME140.dll）。
         browser_dir = str(browser.path.parent)
         system_root = os.environ.get("SystemRoot", r"C:\Windows")
         env["PATH"] = ";".join([
@@ -163,8 +159,7 @@ def try_launch(
         "--disable-extensions",
         "--print-to-pdf-no-header",
         f"--print-to-pdf={target}",
-        # 与正式实现保持一致：打包版不带这个开关时浏览器会被系统中断
-        # （STATUS_BREAKPOINT），诊断工具漏掉它就会给出误导性的「启动失败」。
+        # 沿用 PDF 导出的启动参数，避免打包版因缺少参数触发 STATUS_BREAKPOINT 而误报启动失败。
         *launch_flags(),
         source.as_uri(),
     ]
@@ -172,9 +167,7 @@ def try_launch(
     stderr_file = work / "browser.err"
     try:
         if detached:
-            # 不用 cmd.exe：cmd 的引号规则会把命令行拆坏（模块开头有实测记录），
-            # 改用 DETACHED_PROCESS 达到同一个目的 —— 浏览器不继承本进程的控制台
-            # 与句柄，输出仍旧重定向到文件。
+            # cmd /c 会重新解析带引号的路径，直接启动浏览器并将输出重定向到文件。
             with stdout_file.open("wb") as out, stderr_file.open("wb") as err:
                 completed = subprocess.run(
                     command, stdout=out, stderr=err, timeout=180, env=env,
@@ -194,8 +187,7 @@ def try_launch(
             code = completed.returncode
             output = (completed.stderr or completed.stdout or "")
         else:
-            # 不用管道：把浏览器输出重定向到文件。某些环境（例如冻结进程）里
-            # 管道句柄会被子进程继承出问题，表现为浏览器直接崩掉。
+            # 打包环境中，浏览器继承管道句柄后可能崩溃。重定向到文件可排查这一原因。
             with stdout_file.open("wb") as out, stderr_file.open("wb") as err:
                 completed = subprocess.run(
                     command, stdout=out, stderr=err, timeout=180,
