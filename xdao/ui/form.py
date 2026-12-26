@@ -351,13 +351,19 @@ class ExportForm:
         """按非空行计数，串号的有效性在导出时检查。"""
         if event.widget.edit_modified():
             event.widget.edit_modified(False)
-            self._input_count = len(self._collect_urls())
+            count = len(self._collect_urls())
+            if count == self._input_count:
+                return
+            self._input_count = count
             self._fit_input_hint()
+            # 任务结束后仍保留上次结果，不能只看导出是否正在运行。
+            if self._activity_state[0] == "待命":
+                self._show_input_activity()
 
     def _fit_input_hint(self, _event=None) -> None:
         count = self._input_count
         if count:
-            options = (f"已输入 {count} 行 · Ctrl+Enter 导出", f"已输入 {count} 行", f"{count} 行")
+            options = (f"{count} 行 · Ctrl+Enter 导出", f"{count} 行")
         else:
             options = ("每行一个网址或串号", "每行一串")
         width = self._input_label.winfo_width() - theme.gap(1)

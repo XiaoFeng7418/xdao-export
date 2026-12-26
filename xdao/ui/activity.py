@@ -51,11 +51,12 @@ class ActivityView:
         self._activity_detail.pack(fill="x", pady=(theme.gap(1.5), 0))
         self._activity_detail.bind("<Button-1>", self._show_activity_detail)
         self._activity_detail.bind("<Return>", self._show_activity_detail)
-        phase, detail, tone, done, total, eta = getattr(
-            self, "_activity_state", ("待命", "输入网址或串号，选择格式后点击「开始导出」。", "muted", 0, 0, 0)
-        )
-        self._present_activity(phase, detail, tone, done, total, eta)
-        self.progress_bar.set_value(done, total)
+        state = getattr(self, "_activity_state", None)
+        if state is None or state[0] == "待命":
+            self._show_input_activity()
+        else:
+            self._present_activity(*state)
+        self.progress_bar.set_value(*self._activity_state[3:5])
 
         card = Card(column, stretch=True, padding=theme.gap(3))
         card.grid(row=1, column=0, sticky="nsew")
@@ -191,6 +192,14 @@ class ActivityView:
         self._error_label.configure(text=f"{count} 条错误", style="CardDanger.TLabel" if count else "CardMuted.TLabel")
         self._error_button.state(["!disabled" if count else "disabled"])
 
+    def _show_input_activity(self) -> None:
+        """只说明清单行数，网址与串号留待导出时校验。"""
+        if getattr(self, "_input_count", 0):
+            detail = "确认格式和导出目录后，点击「开始导出」。"
+        else:
+            detail = "输入网址或串号，也可从文件导入。"
+        self._present_activity("待命", detail, "muted")
+
     def _present_activity(
         self, phase: str, detail: str, tone: str, done: int = 0, total: int = 0, eta: float = 0
     ) -> None:
@@ -209,16 +218,29 @@ class ActivityView:
         compact = self._activity_compact
         label = self._activity_eta
         available = label.master.winfo_width()
-        idle = "导出进度" if compact else ("等待输入" if phase == "待命" else phase)
-        self._activity_metric.configure(text=f"{done / total:.0%}" if total > 0 else idle)
+
+        def measure(value: str, face=gui.SMALL_FONT) -> int:
+            return int(label.tk.call("font", "measure", face, value))
+
+        limit = available - theme.gap(1)
+        metric = "导出进度" if compact else phase
+        if total > 0:
+            metric = f"{done / total:.0%}"
+        elif phase == "待命":
+            count = getattr(self, "_input_count", 0)
+            metric = f"已输入 {count} 行" if count else "等待输入"
+            space = limit - (self._activity_pill.winfo_reqwidth() + theme.gap(4) if compact else 0)
+            face = font(theme.SIZE_SUBHEAD if compact else theme.SIZE_METRIC, bold=True)
+            if count and 0 < space < measure(metric, face):
+                metric = f"{count} 行"
+            if measure(detail) > limit:
+                detail = "点击「开始导出」。" if count else "输入网址或串号。"
+        self._activity_metric.configure(text=metric)
         if available <= 1:
             return
         room = available - self._activity_metric.winfo_reqwidth() - theme.gap(2)
         if compact:
             room -= self._activity_pill.winfo_reqwidth() + theme.gap(3)
-
-        def measure(value: str) -> int:
-            return int(label.tk.call("font", "measure", gui.SMALL_FONT, value))
 
         text = f"{done} / {total}" if total > 0 else ""
         if text and done > 0 and eta > 1:
@@ -230,11 +252,8 @@ class ActivityView:
         label.configure(text=text, wraplength=max(0, room))
 
         # Tk 的 wraplength 无法限制行数，超长文件名会把下方整张日志卡挤出窗口。
-        if compact and phase == "待命":
-            detail = "输入网址或串号，点击「开始导出」。"
         tail = " ".join(detail.splitlines())
         lines = []
-        limit = available - theme.gap(1)
         for last in ([True] if compact else [False, True]):
             if measure(tail) <= limit:
                 lines.append(tail)

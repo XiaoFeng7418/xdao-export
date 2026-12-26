@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from tkinter import filedialog, messagebox, ttk
+from unittest.mock import Mock
 
 import pytest
 
@@ -137,9 +138,10 @@ def test_log_placeholder_and_error_button_follow_filter_and_clear(activity):
     assert str(app.log_text.cget("state")) == "disabled"
 
 
-def test_filter_and_error_count_survive_theme_and_font_rebuilds(artifacts_dir):
+@pytest.fixture
+def full_app(artifacts_dir):
     root = make_root()
-    previous = theme.PALETTE, theme.font_scale()
+    previous = theme.PALETTE, theme.font_scale(), theme.dpi_scale(), root.tk.call("tk", "scaling")
     try:
         root.geometry("1060x760+3000+3000")
         settings = AppSettings(
@@ -147,28 +149,103 @@ def test_filter_and_error_count_survive_theme_and_font_rebuilds(artifacts_dir):
             output_dir=str(artifacts_dir / "out"), theme_name="light", ui_font_scale=1.0,
         )
         app = gui.App(root, settings=settings, maintenance=False)
-        app.log("准备开始")
-        app.log("导出失败：第一条")
-        app.log("导出失败：第二条")
-        _filter(app, "仅错误")
-        visible = _visible_text(app)
-        for change, value in ((app.switch_theme, "dark"), (app.switch_font_scale, 1.5)):
-            assert change(value, persist=False)
-            root.update()
-            assert app._log_filter.get() == "仅错误"
-            assert _visible_text(app) == visible
-            assert "准备开始" in app.log_text.get("1.0", "end-1c")
-            assert app._error_label.cget("text") == "2 条错误"
-            assert app._error_button.instate(["!disabled"])
-            assert not app._log_empty.winfo_ismapped()
-        app.log("导出失败：第三条")
-        assert app._error_label.cget("text") == "3 条错误"
+        root.update()
+        yield app
     finally:
         theme.set_palette(previous[0])
         theme.set_font_scale(previous[1])
+        theme.set_dpi_scale(previous[2])
+        root.tk.call("tk", "scaling", previous[3])
         gui.refresh_colors()
         gui.refresh_fonts(root)
         root.destroy()
+
+
+def test_filter_and_error_count_survive_theme_and_font_rebuilds(full_app):
+    app = full_app
+    app.log("准备开始")
+    app.log("导出失败：第一条")
+    app.log("导出失败：第二条")
+    _filter(app, "仅错误")
+    visible = _visible_text(app)
+    for change, value in ((app.switch_theme, "dark"), (app.switch_font_scale, 1.5)):
+        assert change(value, persist=False)
+        app.root.update()
+        assert app._log_filter.get() == "仅错误"
+        assert _visible_text(app) == visible
+        assert "准备开始" in app.log_text.get("1.0", "end-1c")
+        assert app._error_label.cget("text") == "2 条错误"
+        assert app._error_button.instate(["!disabled"])
+        assert not app._log_empty.winfo_ismapped()
+    app.log("导出失败：第三条")
+    assert app._error_label.cget("text") == "3 条错误"
+
+
+def test_idle_activity_follows_nonblank_input_across_rebuilds(full_app, monkeypatch):
+    app = full_app
+    assert app._activity_metric.cget("text") == "等待输入"
+    collect = Mock(wraps=app._collect_urls)
+    monkeypatch.setattr(app, "_collect_urls", collect)
+    app.urls_text.insert("1.0", "7001\n \n待核对\n\t\n7001\n")
+    app.root.update()
+    assert app._activity_metric.cget("text") == "已输入 3 行"
+    assert "开始导出" in app._activity_detail.cget("text")
+    app.root.geometry("940x680")
+    app.root.update()
+    collect.assert_called_once_with()
+    for change, value in ((app.switch_theme, "dark"), (app.switch_font_scale, 1.5)):
+        assert change(value, persist=False)
+        app.root.update()
+        assert app._activity_metric.cget("text") == "已输入 3 行"
+        assert "开始导出" in app._activity_detail.cget("text")
+    app.urls_text.replace("1.0", "end", " \n \t\n")
+    app.root.update()
+    assert app._activity_metric.cget("text") == "等待输入"
+    assert "网址或串号" in app._activity_detail.cget("text")
+
+
+def test_idle_activity_fits_small_window_at_large_scale(full_app):
+    app = full_app
+    app.root.tk.call("tk", "scaling", 2.0)
+    theme.set_dpi_scale(1.5)
+    app.switch_font_scale(1.5, persist=False)
+    app.root.minsize(940, 680)
+    app.root.geometry("940x680")
+    for count in (0, 3, 12345, 0):
+        app.urls_text.replace("1.0", "end", "7001\n" * count)
+        app.root.update()
+        metric = app._activity_metric.cget("text")
+        if count:
+            assert f"{count} 行" in metric
+        else:
+            assert metric == "等待输入"
+        detail = app._activity_detail.cget("text")
+        assert ("开始导出" if count else "网址或串号") in detail
+        assert "…" not in detail and "\n" not in detail and not app._activity_detail.cget("cursor")
+        for widget in (app._activity_metric, app._activity_detail, app._activity_pill):
+            _assert_visible(app, widget)
+        assert app._activity_metric.winfo_rootx() + app._activity_metric.winfo_width() <= app._activity_pill.winfo_rootx()
+
+
+def test_input_edits_preserve_active_and_finished_progress(full_app):
+    app = full_app
+    for index, state in enumerate((
+        ("准备中", "正在准备", "accent", 0, 0, 0),
+        ("导出中", "正在抓取", "accent", 2, 5, 31),
+        ("已完成", "已保存文件", "ok", 5, 5, 0),
+        ("导出失败", "抓取失败", "danger", 0, 5, 0),
+        ("已取消", "保留已完成部分", "warn", 2, 5, 0),
+    )):
+        app._present_activity(*state)
+        app.root.update()
+        metric = app._activity_metric.cget("text")
+        app.urls_text.insert("end", "7001\n")
+        app.root.update()
+        assert app._activity_state == state and app._activity_metric.cget("text") == metric
+        assert app.switch_theme("dark" if index % 2 == 0 else "light", persist=False)
+        app.root.update()
+        assert app._activity_state == state and app._activity_metric.cget("text") == metric
+        assert app._activity_detail.cget("text") == state[1]
 
 
 def test_progress_and_remaining_time_fit_as_task_and_width_change(activity):
