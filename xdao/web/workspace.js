@@ -92,8 +92,7 @@ function disableControls(active) {
 }
 function lock(active) {
   disableControls(active);
-  $("#cancel").hidden = !active;
-  $("#cancel").disabled = false;
+  $("#cancel").hidden = $("#cancel").disabled = true;
   $("progress").hidden = !active;
 }
 let prefs;
@@ -147,6 +146,29 @@ function payload() {
   }
   return {text:$("#thread").value,options:values("#export")};
 }
+async function beginTask(kind, data) {
+  const status = $("#status"), output = $("output"), relogin = $("#relogin");
+  const previous = {hidden:status.hidden, message:output.textContent, level:output.dataset.level,
+    reloginHidden:relogin.hidden, retry};
+  retry = null;
+  relogin.hidden = true;
+  status.hidden = false;
+  delete output.dataset.level;
+  output.textContent = "正在准备…";
+  $("progress").removeAttribute("value");
+  try {
+    const result = await request(kind,data);
+    if (!result?.started) throw Error("任务未启动，请重试。");
+  } catch (error) {
+    status.hidden = previous.hidden;
+    output.textContent = previous.message;
+    if (previous.level) output.dataset.level = previous.level;
+    relogin.hidden = previous.reloginHidden;
+    retry = previous.retry;
+    checkRetryTarget();
+    throw error;
+  }
+}
 async function start(kind) {
   if ($("#start").disabled) return;
   const watching = kind === "once" || kind === "watch";
@@ -157,17 +179,12 @@ async function start(kind) {
   const version = revision;
   lock(true);
   try {
-    await request(kind,data);
-    retry = null;
-    $("#relogin").hidden = true;
+    await beginTask(kind,data);
     $("#monitor").close();
     tab(kind !== "preview");
     if (kind === "preview") showPreview(null);
-    $("#status").hidden = false;
-    delete $("output").dataset.level;
-    $("output").textContent = "正在准备…";
     $("#cancel").textContent = kind === "watch" ? "停止监控" : "取消";
-    $("progress").removeAttribute("value");
+    $("#cancel").hidden = $("#cancel").disabled = false;
     let after = 0;
     for (;;) {
       const state = await request("poll", {after});
@@ -258,6 +275,7 @@ async function connect() {
   for (const id of ["saveWatch","loadWatch"]) bind(id,() => editList(id));
   for (const [id,kind] of Object.entries({start:"export",preview:"preview",once:"once",loop:"watch"})) bind(id,() => start(kind));
   bind("cancel",async () => {
+    if ($("#cancel").hidden || $("#cancel").disabled) return;
     $("#cancel").disabled = true;
     try {
       await request("cancel");
