@@ -321,6 +321,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="将多个串合并为一个文件（支持 HTML、TXT、Markdown 和 PDF）。默认每个串单独保存。",
     )
+    parser.add_argument(
+        "--fail-on-partial",
+        action="store_true",
+        help="普通导出时，若已保存的文件缺页、缺图或合并时有串未收录，返回退出码 1。不影响监控。",
+    )
     authors = parser.add_mutually_exclusive_group()
     authors.add_argument(
         "--hashes", metavar="饼干",
@@ -1096,6 +1101,7 @@ def run_cli(args: argparse.Namespace) -> int:
         for entry in report_entries if entry.has_problem and not entry.merged_file
     )
     has_issues = bool(incomplete or merged_images or omitted)
+    partial_failure = args.fail_on_partial and has_issues
     if has_issues or reused:
         summary = f"共 {len(export_urls)} 个串" if has_issues else f"新导出 {succeeded} 个串"
         if omitted:
@@ -1113,6 +1119,8 @@ def run_cli(args: argparse.Namespace) -> int:
         summary = f"全部处理完毕：成功 {succeeded} / {len(export_urls)} 个。"
     if 0 < reused == len(export_urls):
         summary += "全部跳过，同名文件未更新。要重导，请先备份，再用 --no-skip-existing 取消跳过。"
+    if partial_failure:
+        summary += "已启用 --fail-on-partial，退出码为 1。"
     print(summary)
     log_lines.append("")
     log_lines.append(summary)
@@ -1130,7 +1138,7 @@ def run_cli(args: argparse.Namespace) -> int:
         if failed:
             print("失败原因已写入导出目录中的 xdao-export.log。", file=sys.stderr)
 
-    if failed:
+    if failed or partial_failure:
         return 1
     return 0
 

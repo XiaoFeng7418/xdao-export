@@ -24,6 +24,11 @@ def out_dir() -> Path:
     return path
 
 
+@pytest.fixture(params=[(), ("--fail-on-partial",)], ids=["default", "fail_on_partial"])
+def partial_flags(request):
+    return request.param
+
+
 def test_parser_knows_all_formats():
     args = build_parser().parse_args(["7001"])
     assert args.format is None
@@ -631,9 +636,9 @@ def test_illegal_pdf_values_stop_before_any_work(monkeypatch, capsys, flag, valu
     assert not target.exists()
 
 
-def test_pdf_flags_are_still_checked_for_other_formats(out_dir, monkeypatch, capsys):
+def test_pdf_flags_are_still_checked_for_other_formats(out_dir, monkeypatch, capsys, partial_flags):
     """导出 HTML 时也要校验显式传入的 PDF 参数。"""
-    code = main(["5011", "-f", "html", "-o", str(out_dir), "--pdf-pages", "5-2"])
+    code = main(["5011", "-f", "html", "-o", str(out_dir), "--pdf-pages", "5-2", *partial_flags])
 
     assert code == 2
     assert "PDF 参数有误" in capsys.readouterr().err
@@ -2042,7 +2047,7 @@ def test_merge_flag_collects_every_thread_into_one_call(out_dir, monkeypatch) ->
 
 
 @pytest.mark.parametrize("missing_page", [False, True])
-def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch, capsys, missing_page):
+def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch, capsys, missing_page, partial_flags):
     exporters, cache = patch_offline(monkeypatch)
     monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页" if missing_page else ""))
     exporter = make_mergeable_exporter()[0]()
@@ -2054,12 +2059,14 @@ def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch, cap
 
     monkeypatch.setattr(exporter, "save_many", save)
     monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
-    assert main(["50000001", "7001002", "--merge", "-o", str(out_dir)]) == 0
+    args = ["50000001", "7001002", "--merge", "-o", str(out_dir), *partial_flags]
+    assert main(args) == (1 if partial_flags else 0)
     for output in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
         saved = next(line for line in output.splitlines() if "合并.html" in line)
         assert "缺图" in saved and ("缺页" in saved) == missing_page
         summary = output.splitlines()[-1]
         assert "合并文件有缺图" in summary and "个串缺图" not in summary
+        assert ("--fail-on-partial" in summary) == bool(partial_flags)
         assert ("2 个串缺页" in summary) == missing_page and "成功" not in summary
     report, = out_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
@@ -2070,7 +2077,7 @@ def test_cli_merged_images_are_collected_after_writing(out_dir, monkeypatch, cap
 
 
 @pytest.mark.parametrize("missing_page", [False, True])
-def test_cli_per_file_images_warn_once_per_thread(out_dir, monkeypatch, capsys, missing_page):
+def test_cli_per_file_images_warn_once_per_thread(out_dir, monkeypatch, capsys, missing_page, partial_flags):
     exporters, cache = patch_offline(monkeypatch)
 
     class Fetcher(_fetcher_with_note()):
@@ -2084,13 +2091,19 @@ def test_cli_per_file_images_warn_once_per_thread(out_dir, monkeypatch, capsys, 
     exporter = make_mergeable_exporter()[0]()
     exporter.missing_images = ["https://cdn.example/lost.jpg"] * 2
     monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
-    assert main(["50000001", "7001002", "-o", str(out_dir)]) == 0
+    args = ["50000001", "7001002", "-o", str(out_dir), *partial_flags]
+    assert main(args) == (1 if partial_flags else 0)
     issue = "缺页且缺图" if missing_page else "缺图"
     for output in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
         saved = next(line for line in output.splitlines() if "50000001.html" in line)
         assert issue in saved and "已保存" in saved
         assert "完成" in next(line for line in output.splitlines() if "7001002.html" in line)
-        assert output.splitlines()[-1] == f"共 2 个串，其中 1 个串{issue}。"
+        summary = output.splitlines()[-1]
+        expected = f"共 2 个串，其中 1 个串{issue}。"
+        if partial_flags:
+            assert summary.startswith(expected) and "--fail-on-partial" in summary
+        else:
+            assert summary == expected
     report, = out_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
     assert "这次有 1 个串没能完整导出。" in text and "7001002.html" not in text
@@ -2394,7 +2407,7 @@ def test_cli_writes_no_report_when_the_export_is_clean(out_dir, monkeypatch):
 
 
 @pytest.mark.parametrize("limit", [0, 2, 3])
-def test_cli_incomplete_range_preserves_the_previous_file(out_dir, monkeypatch, limit):
+def test_cli_incomplete_range_preserves_the_previous_file(out_dir, monkeypatch, limit, partial_flags):
     _, cache = patch_offline(monkeypatch)
 
     class ShortFetcher(_fetcher_with_note(truncated=True)):
@@ -2408,18 +2421,18 @@ def test_cli_incomplete_range_preserves_the_previous_file(out_dir, monkeypatch, 
     normal = out_dir / "测试串.txt"
     normal.write_bytes(b"previous export")
     args = ["50000001", "-f", "txt", "--template", "测试串", "--max-pages", str(limit), "-o", str(out_dir)]
-    assert main(args) == 0
+    assert main([*args, *partial_flags]) == (1 if partial_flags and limit != 2 else 0)
     assert (normal.read_bytes() == b"previous export") is (limit != 2)
     assert (out_dir / "测试串（未完整）.txt").is_file() is (limit != 2)
 
 
-def test_cli_recovered_pages_are_informational(out_dir, monkeypatch, capsys):
+def test_cli_recovered_pages_are_informational(out_dir, monkeypatch, capsys, partial_flags):
     note = "有 1 页第一次没抓下来，补抓成功。"
     exporters, cache = patch_offline(monkeypatch)
     monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note(note, truncated=False))
     monkeypatch.setattr(exporters, "create_exporter", make_writing_exporter())
 
-    assert main(["50000001", "-o", str(out_dir)]) == 0
+    assert main(["50000001", "-o", str(out_dir), *partial_flags]) == 0
 
     output = capsys.readouterr()
     assert note in output.out and note not in output.err
@@ -2428,7 +2441,7 @@ def test_cli_recovered_pages_are_informational(out_dir, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("merge", [True, False])
-def test_cli_repeated_pages_are_partial_even_when_saved(out_dir, monkeypatch, capsys, merge):
+def test_cli_repeated_pages_are_partial_even_when_saved(out_dir, monkeypatch, capsys, merge, partial_flags):
     note = "第 101 页重复返回第 100 页的内容。"
     exporters, cache = patch_offline(monkeypatch)
     monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note(note, truncated=True))
@@ -2437,19 +2450,23 @@ def test_cli_repeated_pages_are_partial_even_when_saved(out_dir, monkeypatch, ca
     if merge:
         args.append("--merge")
 
-    assert main(args) == 0
+    assert main([*args, *partial_flags]) == (1 if partial_flags else 0)
 
     output = capsys.readouterr()
     assert note in output.err
     for text in (output.out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
         assert "2 个串缺页" in text and "成功 2 / 2" not in text
+        assert ("--fail-on-partial" in text) == bool(partial_flags)
+        assert ("退出码为 1" in text) == bool(partial_flags)
     report, = out_dir.glob("导出报告-*.txt")
     assert report.read_text(encoding="utf-8").count(note) == 2
 
 
 @pytest.mark.parametrize("skip", [False, True])
 @pytest.mark.parametrize("survivors", [["50000001"], ["50000001", "7001003"]])
-def test_cli_failed_thread_never_overwrites_a_complete_merge(out_dir, monkeypatch, capsys, skip, survivors):
+def test_cli_failed_thread_never_overwrites_a_complete_merge(
+    out_dir, monkeypatch, capsys, skip, survivors, partial_flags,
+):
     _, cache = patch_offline(monkeypatch)
 
     class Fetcher(_fetcher_with_note()):
@@ -2465,12 +2482,13 @@ def test_cli_failed_thread_never_overwrites_a_complete_merge(out_dir, monkeypatc
     args = ["7001002", *survivors, "--merge", "--site", "bog", "-f", "txt", "-o", str(out_dir)]
     if skip:
         args.append("--skip-existing")
-    assert main(args) == 1
+    assert main([*args, *partial_flags]) == 1
     assert original.read_bytes() == b"old"
     output = capsys.readouterr()
     assert "失败 1 个：7001002" in output.err
     assert "合并完成" not in output.out
     if skip:
+        assert "--fail-on-partial" not in output.out
         assert "跳过已有成品" in output.out and "不完整" not in output.out
         assert f"新导出 0 个串，跳过已有成品 {len(survivors)} 个串，失败 1 个" in output.out
         assert list(out_dir.glob("*.txt")) == [original]
@@ -2479,6 +2497,7 @@ def test_cli_failed_thread_never_overwrites_a_complete_merge(out_dir, monkeypatc
     assert copy.is_file()
     for text in (output.out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
         assert copy.name in text and "合并文件不完整" in text and "B岛 No.7001002" in text
+        assert ("--fail-on-partial" in text) == bool(partial_flags)
         assert "个串缺页" not in text
     report, = out_dir.glob("导出报告-*.txt")
     text = report.read_text(encoding="utf-8")
@@ -2510,7 +2529,7 @@ def test_cli_mixed_results_count_only_saved_partial_threads(out_dir, monkeypatch
 
 
 @pytest.mark.parametrize("merge", [True, False])
-def test_cli_skipped_outputs_do_not_inherit_missing_pages(out_dir, monkeypatch, capsys, merge):
+def test_cli_skipped_outputs_do_not_inherit_missing_pages(out_dir, monkeypatch, capsys, merge, partial_flags):
     exporters, cache = patch_offline(monkeypatch)
     monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note("缺第 3 页", truncated=True))
     exporter = make_mergeable_exporter()[0]()
@@ -2520,11 +2539,40 @@ def test_cli_skipped_outputs_do_not_inherit_missing_pages(out_dir, monkeypatch, 
     if merge:
         args.append("--merge")
 
-    assert main(args) == 0
+    assert main([*args, *partial_flags]) == 0
 
     output = capsys.readouterr()
     assert "跳过已有成品" in output.out and "个串缺页" not in output.out
     assert not list(out_dir.glob("导出报告-*.txt"))
+
+
+def test_fail_on_partial_accepts_complete_html_after_pdf_fallback(out_dir, monkeypatch, capsys):
+    exporters, cache = patch_offline(monkeypatch)
+    monkeypatch.setattr(cache, "CachedThreadFetcher", _fetcher_with_note())
+    exporter = make_writing_exporter()()
+    exporter.fallback_note = "PDF 渲染失败，已改存 HTML。"
+    monkeypatch.setattr(exporters, "create_exporter", lambda *a, **kw: exporter)
+
+    assert main(["50000001", "-f", "pdf", "--fail-on-partial", "-o", str(out_dir)]) == 0
+    assert (out_dir / "结果.html").is_file()
+    for text in (capsys.readouterr().out, (out_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        assert exporter.fallback_note in text and "--fail-on-partial" not in text
+
+
+def test_fail_on_partial_does_not_stop_watch(out_dir, monkeypatch, capsys):
+    from xdao import watcher
+
+    patch_offline(monkeypatch)
+    calls = []
+
+    def check(client, target, out, **kwargs):
+        return watcher.WatchResult(target, error="缺第 101 页")
+
+    monkeypatch.setattr(watcher, "check_once", check)
+    monkeypatch.setattr(watcher, "watch_forever", lambda *a, **kw: calls.append("watch"))
+    assert main(["50000001", "--watch", "--fail-on-partial", "-o", str(out_dir)]) == 0
+    assert calls == ["watch"]
+    assert "缺第 101 页" in capsys.readouterr().out
 
 
 def test_cli_says_when_the_fetch_fell_back_to_one_lane(out_dir, monkeypatch, capsys):

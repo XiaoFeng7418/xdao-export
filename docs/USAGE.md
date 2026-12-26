@@ -205,6 +205,7 @@ HTML 和 Markdown 可以共用配图目录。监控会复用内容一致的图�
 | `--template` | 文件名模板 |
 | `--skip-existing` / `--no-skip-existing` | 跳过同名非空文件 / 本次取消跳过。不指定时沿用设置 |
 | `--merge` | 合并多串导出，默认关闭 |
+| `--fail-on-partial` | 普通导出已写入的文件有缺页、缺图或合并漏串时返回退出码 `1`，保留文件和报告。默认关闭，不影响监控 |
 | `--image-mode` | `embed` / `url` / `drop` / `folder`，适用格式见上表 |
 | `--no-cache` / `--use-cache` / `--cache-dir` | 完整重抓 / 本次启用缓存 / 指定缓存目录 |
 | `--cookie` | 本次登录 userhash，覆盖本机保存值 |
@@ -256,6 +257,10 @@ HTML 和 Markdown 可以共用配图目录。监控会复用内容一致的图�
 ```powershell
 python main.py 50000001 --scope all --no-hashes --until 0 --max-pages 0 --use-cache --no-skip-existing
 ```
+
+自动化脚本可以在上面的命令末尾加 `--fail-on-partial`。默认情况下，成功写出缺页副本或缺图文件仍返回 `0`。加上此参数后，这两种情况返回 `1`。整串导出失败始终返回 `1`，参数错误返回 `2`。
+
+主动限页且抓满指定范围、补抓成功、PDF 改存完整 HTML 时，仍按成功处理。跳过已有文件时不会检查它是否完整。要核对本次实际导出的结果，请先备份，再配合 `--no-skip-existing` 使用。
 
 | 结果 | 文件与报告 |
 | --- | --- |
