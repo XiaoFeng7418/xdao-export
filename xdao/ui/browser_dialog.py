@@ -137,7 +137,7 @@ class BrowserDialogView(tk.Toplevel):
         self.retry_button.config(state="disabled")
 
         self.bind("<Escape>", lambda _event: self._on_cancel())
-        self.after(20, self.start)
+        self._ui_job = self.after(20, self.start)
 
     def _toggle_details(self) -> None:
         if self.details.winfo_manager():
@@ -235,8 +235,16 @@ class BrowserDialogView(tk.Toplevel):
         self.paste_button.configure(style="Ghost.TButton")
         self._set_status("正在打开浏览器…")
         self.retry_button.config(state="disabled")
-        self._thread = gui.threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
+        try:
+            self._thread = gui.threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+        except RuntimeError:
+            self._thread = None
+            self.failure = "无法启动浏览器登录。"
+            self._set_status(self.failure)
+            self.tip_var.set("请稍后点「重新打开浏览器」重试。")
+            self.retry_button.config(state="normal")
+            return
         if self._ui_job is None:
             self._ui_job = self.after(gui.BROWSER_UI_POLL_MS, self._poll)
 

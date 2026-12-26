@@ -277,6 +277,97 @@ def login_flow(monkeypatch, tmp_path):
         root.destroy()
 
 
+@pytest.fixture(params=["construct", "start"])
+def failed_thread(request):
+    factory = Mock()
+    where = factory if request.param == "construct" else factory.return_value.start
+    where.side_effect = RuntimeError("cannot start thread")
+    return factory
+
+
+def test_captcha_thread_failure_allows_one_manual_retry(login_flow, failed_thread, monkeypatch):
+    flow = login_flow
+    dialog = flow.dialog
+    with monkeypatch.context() as patch:
+        patch.setattr(gui.threading, "Thread", failed_thread)
+        flow.tick()
+    assert not flow.pending and not flow.workers and not dialog._busy
+    assert dialog._pending_poll is None and dialog.form is None
+    assert dialog.captcha_button.instate(["!disabled"]) and dialog.login_button.instate(["disabled"])
+    gui.messagebox.showerror.assert_called_once()
+    dialog.captcha_button.invoke()
+    dialog.captcha_button.invoke()
+    flow.finish()
+    assert dialog.login_button.instate(["!disabled"]) and not flow.pending
+    flow.client.fetch_login_form.assert_called_once_with()
+
+
+def test_login_thread_failure_preserves_form_for_one_manual_retry(login_flow, failed_thread, monkeypatch):
+    flow = login_flow
+    dialog = flow.dialog
+    flow.tick()
+    flow.finish()
+    dialog.verify_var.set("test")
+    with monkeypatch.context() as patch:
+        patch.setattr(gui.threading, "Thread", failed_thread)
+        flow.enter()
+    assert not flow.pending and not flow.workers and not dialog._busy
+    assert dialog._pending_poll is None and dialog.userhash is None
+    for button in (dialog.captcha_button, dialog.login_button, dialog.browser_button, dialog.paste_button):
+        assert button.instate(["!disabled"])
+    assert dialog.login_button.cget("text") == "登录"
+    gui.messagebox.showerror.assert_called_once()
+    flow.client.login.assert_not_called()
+    dialog.login_button.invoke()
+    flow.enter()
+    flow.finish()
+    flow.client.fetch_login_form.assert_called_once_with()
+    flow.client.login.assert_called_once_with("example@example.invalid", "example", "test", "first")
+    assert dialog.userhash == "sample" and not dialog.winfo_exists() and not flow.pending
+
+
+@pytest.mark.parametrize("early_start", [False, True], ids=["scheduled", "immediate"])
+def test_browser_thread_failure_waits_for_manual_retry(failed_thread, monkeypatch, tmp_path, early_start):
+    pending = {}
+
+    def schedule(self, delay, callback):
+        token = object()
+        pending[token] = callback
+        return token
+
+    monkeypatch.setattr(gui, "threading", SimpleNamespace(Thread=failed_thread, Event=gui.threading.Event))
+    monkeypatch.setattr(gui.BrowserLoginDialog, "after", schedule)
+    monkeypatch.setattr(gui.BrowserLoginDialog, "after_cancel", lambda self, token: pending.pop(token, None))
+    root = make_root()
+    root.withdraw()
+    try:
+        dialog = gui.BrowserLoginDialog(root, object(), AppSettings(_path=tmp_path / "config.json"))
+        if early_start:
+            dialog.start()  # 提前启动时须取消预定的回调。
+        else:
+            pending.popitem()[1]()
+        assert not pending and dialog._thread is None and dialog._ui_job is None
+        assert dialog.failure and dialog.failure in dialog.status_var.get()
+        assert dialog.retry_button.instate(["!disabled"]) and dialog.paste_button.instate(["!disabled"])
+        thread = Mock()
+        thread.is_alive.return_value = True
+        gui.threading.Thread = Mock(return_value=thread)
+        dialog.retry_button.invoke()
+        dialog.retry_button.invoke()
+        dialog.start()
+        assert not dialog.failure and dialog.retry_button.instate(["disabled"])
+        thread.start.assert_called_once_with()
+        assert len(pending) == 1
+        dialog._queue.put(("ready", "已打开测试窗口"))
+        pending.popitem()[1]()
+        assert dialog.status_var.get() == "已打开测试窗口"
+        thread.is_alive.return_value = False
+        dialog._on_cancel()
+        assert not pending
+    finally:
+        root.destroy()
+
+
 def test_refresh_and_return_cannot_start_overlapping_jobs(login_flow):
     flow = login_flow
     dialog = flow.dialog

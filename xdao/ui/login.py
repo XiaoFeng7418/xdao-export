@@ -424,7 +424,14 @@ class LoginDialog(tk.Toplevel):
             except Exception as exc:
                 results.put(("form_error", str(exc)))
 
-        gui.threading.Thread(target=work, daemon=True).start()
+        try:
+            gui.threading.Thread(target=work, daemon=True).start()
+        except RuntimeError:
+            self._pending_poll = None
+            self._busy = False
+            self.captcha_button.config(state="normal", text="刷新")
+            messagebox.showerror("加载验证码失败", "无法启动验证码请求，请稍后点「刷新」重试。", parent=self)
+            return
         self._pending_poll = self.after(50, self._poll_form)
 
     def _load_form(self) -> None:
@@ -486,7 +493,18 @@ class LoginDialog(tk.Toplevel):
             except Exception as exc:
                 results.put(("fail", str(exc)))
 
-        gui.threading.Thread(target=work, daemon=True).start()
+        try:
+            gui.threading.Thread(target=work, daemon=True).start()
+        except RuntimeError:
+            # 请求尚未发出，保留当前验证码供用户重试。
+            self._pending_poll = None
+            self._busy = False
+            self.login_button.config(state="normal", text="登录")
+            self.captcha_button.config(state="normal")
+            self.browser_button.config(state="normal")
+            self.paste_button.config(state="normal")
+            messagebox.showerror("登录未完成", "无法启动登录请求，请稍后重试。", parent=self)
+            return
         self._pending_poll = self.after(50, self._poll_login)
 
     def _poll_login(self) -> None:
