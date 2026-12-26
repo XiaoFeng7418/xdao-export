@@ -7,6 +7,7 @@ from pathlib import Path
 from .. import cancel, pdf_opts, watcher
 from ..cache import CachedThreadFetcher, filter_until_thread_id, parse_thread_id, resolve_cache_dir
 from ..client import XdaoClient
+from ..export_progress import export_progress
 from ..export_report import (
     ReportEntry, finish_merged_report, incomplete_note, prepare_merge, reached_requested_limit,
     take_missing_images, thread_label, write_report,
@@ -114,8 +115,16 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     output, cache = destinations(settings, output, pinned, task)
     client = _task_client(settings, getattr(task, "client", None))
     client.image_cache_dir = cache / "images" if settings.use_cache else None
+    total = len(entries)
+
+    def show_progress(done: int, pages: int, stage: str) -> None:
+        percent, detail = export_progress(index, total, done, pages, stage)
+        if total > 1 and stage != "merge":
+            detail = f"{index}/{total} 串 · {detail}"
+        task.update(progress=percent, message=detail)
+
     fetcher = CachedThreadFetcher(client, cache_dir=cache, progress=task.log, use_cache=settings.use_cache,
-                                 page_workers=settings.page_workers, stop=task.stop)
+                                 page_workers=settings.page_workers, stop=task.stop, page_progress=show_progress)
     exporter = create_exporter(
         settings.format_key, client, progress=task.log, filename_template=settings.filename_template or None,
         image_mode=settings.image_mode, browser_path=settings.pdf_browser or None,
@@ -134,7 +143,6 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     omitted: tuple[str, ...] = ()
     reused = 0
     html_saved = html_skipped = 0
-    total = len(entries)
     page_warning = ""
     filter_warning = ""
     limited = False
@@ -165,7 +173,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     try:
         for index, entry in enumerate(entries, 1):
             cancel.check(task.stop)
-            task.update(done=index - 1, total=total, message=f"正在处理第 {index} / {total} 个串")
+            task.update(done=index - 1, total=total, progress=None, message=f"正在处理第 {index} / {total} 个串")
             try:
                 result = fetcher.fetch(entry, max_pages=settings.max_pages)
                 meta = result.meta
@@ -193,6 +201,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 if merge:
                     pending.append(thread)
                 else:
+                    show_progress(0, 0, "save")
                     path = exporter.save(thread, settings.scope, output, include_hashes=hashes)
                     report.output = path.name
                     report.missing_images = take_missing_images(exporter)
@@ -209,7 +218,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                 task.log(f"第 {index} 项失败 · {thread_label(entry)} · {exc}", "error")
         if pending:
             cancel.check(task.stop)
-            task.update(message="正在写入合并文件")
+            show_progress(0, 0, "merge")
             try:
                 path = exporter.save_many(
                     prepare_merge(pending, reports, failed), settings.scope, output, include_hashes=hashes,
@@ -270,7 +279,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
                     task.log(f"{label} · {report_path.name}", "warn")
     if not warning and 0 < reused == total:
         summary = f"全部跳过，{reused} 个串的同名文件未更新。要重导，请先备份，再到「高级选项」取消「跳过已有」。"
-        task.update(done=total, message=summary, incomplete=False, failed=False, warning=False)
+        task.update(done=total, progress=None, message=summary, incomplete=False, failed=False, warning=False)
         task.log(summary)
         return
     incomplete = bool(affected)
@@ -294,7 +303,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
         summary += f"。{fallback_note}"
     if filter_warning:
         summary += f"。{filter_warning}"
-    task.update(done=total, message=summary, incomplete=incomplete, failed=errors == total, warning=warning)
+    task.update(done=total, progress=None, message=summary, incomplete=incomplete, failed=errors == total, warning=warning)
     task.log(summary, "error" if errors else "warn" if warning else "ok")
 
 

@@ -26,14 +26,24 @@ async function workspace() {
     if (action === "init") return {result:{settings:{}, targets:[]}};
     if (action === "poll") return {result:{events:[], running:false, done:500, total:500,
       message:"上次结果", warning:true, suggest_login:true}};
-    return {result:{started:true}};
+    return {result:{started:true, taskId:"1"}};
   }};
+  const timers = new Set();
   const context = { $, window:{pywebview:{api}}, reading:null,
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
     notify(text) { notices.push(text); $("#toast").hidden = false; },
     dismissNotice() { $("#toast").hidden = true; },
     icon() {}, formatChanged() {}, showActiveOptions() {}, tab() {}, showPreview() {} };
   await vm.runInNewContext(source + "\nconnect()", context);
-  return {$, api, calls, notices};
+  async function tick() {
+    assert.equal(timers.size, 1);
+    const [timer] = timers;
+    timers.delete(timer);
+    timer();
+    await new Promise(setImmediate);
+  }
+  return {$, api, calls, notices, tick};
 }
 
 for (const id of ["start", "preview"]) {
@@ -108,7 +118,7 @@ test("同步确认后可取消一次，任务结束后停止接受取消", async
   api.desktop = action => {
     calls.push(action);
     if (action === "poll") return new Promise(resolve => { finish = resolve; });
-    return {result:{started:true}};
+    return {result:{started:true, taskId:"1"}};
   };
   const task = click($("#start"));
   await new Promise(setImmediate);
@@ -126,23 +136,21 @@ test("同步确认后可取消一次，任务结束后停止接受取消", async
 for (const error of [null, "取消请求失败"]) {
   test("任务先结束时，迟到的取消请求不会影响下一次预览（" + (error || "成功") + "）", async () => {
     const {$, api, calls, notices} = await workspace();
-    let finishPoll, finishCancel, active = null, cancelTarget;
-    api.desktop = action => {
+    let finishPoll, finishCancel, cancelTarget;
+    api.desktop = (action, data) => {
       calls.push(action);
       if (action === "poll") return new Promise(resolve => {
         finishPoll = () => {
-          active = null;
           resolve({result:{events:[], running:false, message:"已完成"}});
         };
       });
       if (action === "cancel") return new Promise(resolve => {
         finishCancel = () => {
-          cancelTarget = active;
+          cancelTarget = data.taskId;
           resolve(error ? {error} : {result:null});
         };
       });
-      active = action;
-      return {result:{started:true}};
+      return {result:{started:true, taskId:action === "export" ? "1" : "2"}};
     };
     const first = click($("#start"));
     await new Promise(setImmediate);
@@ -151,18 +159,14 @@ for (const error of [null, "取消请求失败"]) {
     await new Promise(setImmediate);
     assert.equal($("output").textContent, "已完成");
     assert.ok($("#cancel").hidden && $("progress").hidden);
-    assert.ok($("#start").disabled && $("#preview").disabled && $("#watch").disabled);
-    const early = click($("#preview"));
-    await new Promise(setImmediate);
-    finishCancel();
-    await Promise.all([first, cancel]);
-    assert.equal(cancelTarget, null);
-    await early;
-    assert.deepEqual(calls, ["init", "export", "poll", "cancel"]);
-    assert.deepEqual(notices, []);
-    assert.ok(!$("#start").disabled && !$("#preview").disabled && $("#cancel").disabled);
+    assert.ok(!$("#start").disabled && !$("#preview").disabled && !$("#watch").disabled);
+    await first;
     const second = click($("#preview"));
     await new Promise(setImmediate);
+    finishCancel();
+    await cancel;
+    assert.equal(cancelTarget, "1");
+    assert.deepEqual(notices, []);
     assert.ok(!$("#cancel").hidden && !$("#cancel").disabled);
     finishPoll();
     await second;
@@ -177,7 +181,7 @@ test("任务运行中取消请求失败，可再次取消并启动下一任务",
     calls.push(action);
     if (action === "poll") return new Promise(resolve => { finishPoll = resolve; });
     if (action === "cancel" && ++attempts === 1) return Promise.reject(new Error("取消请求失败"));
-    return {result:{started:true}};
+    return {result:{started:true, taskId:"1"}};
   };
   const task = click($("#start"));
   await new Promise(setImmediate);
@@ -196,4 +200,67 @@ test("任务运行中取消请求失败，可再次取消并启动下一任务",
   await next;
   assert.equal($("output").textContent, "导出完成");
   assert.equal($("#toast").hidden, true);
+});
+
+test("取消请求没有回应时能重试，迟到的错误不会撤销第二次取消", async () => {
+  const {$, api, notices, tick} = await workspace();
+  let finishPoll, finishCancel;
+  const targets = [];
+  api.desktop = (action, data) => {
+    if (action === "poll") return new Promise(resolve => { finishPoll = resolve; });
+    if (action === "cancel") {
+      targets.push(data.taskId);
+      if (targets.length === 1) return new Promise(resolve => { finishCancel = resolve; });
+      return {result:null};
+    }
+    return {result:{started:true, taskId:"42"}};
+  };
+  const task = click($("#start"));
+  await new Promise(setImmediate);
+  const cancel = click($("#cancel"));
+  assert.ok($("#cancel").disabled);
+  await tick();
+  await cancel;
+  assert.match(notices[0], /超时/);
+  assert.ok(!$("#cancel").disabled && $("#start").disabled);
+  await click($("#cancel"));
+  finishCancel({error:"旧请求失败"});
+  await new Promise(setImmediate);
+  assert.deepEqual(targets, ["42", "42"]);
+  assert.ok($("#cancel").disabled);
+  assert.equal(notices.length, 1);
+  finishPoll({result:{events:[], running:false, cancelled:true, message:"已取消"}});
+  await task;
+  assert.ok(!$("#start").disabled);
+});
+
+test("长串优先显示页级百分比，回到按串计数后可启动新任务", async () => {
+  const {$, api, tick} = await workspace();
+  const states = [
+    {progress:0, message:"开始读取"},
+    {progress:73, message:"正在读取 65 / 100 页"},
+    {progress:null},
+    {running:false, done:3, message:"已完成"},
+  ];
+  api.desktop = action => action === "poll"
+    ? {result:{events:[], running:true, done:1, total:3, ...states.shift()}}
+    : {result:{started:true, taskId:"1"}};
+  const task = click($("#start"));
+  await new Promise(setImmediate);
+  const bar = $("progress");
+  assert.deepEqual([bar.value, bar.max], [0, 100]);
+  await tick();
+  assert.deepEqual([bar.value, bar.max], [73, 100]);
+  assert.equal($("output").textContent, "正在读取 65 / 100 页");
+  await tick();
+  assert.deepEqual([bar.value, bar.max], [1, 3]);
+  await tick();
+  await task;
+  assert.deepEqual([bar.value, bar.max], [3, 3]);
+  api.desktop = action => action === "poll"
+    ? {result:{events:[], running:false, message:"已完成"}}
+    : {result:{started:true, taskId:"2"}};
+  const next = click($("#start"));
+  assert.equal(bar.value, undefined);
+  await next;
 });

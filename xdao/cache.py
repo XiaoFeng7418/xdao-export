@@ -13,7 +13,7 @@ import json
 import math
 import re
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -428,7 +428,11 @@ def filter_until_thread_id(
 
 
 class CachedThreadFetcher:
-    """带缓存的串抓取器。"""
+    """带缓存的串抓取器。
+
+    page_progress(已处理页数, 本次目标页数, 阶段) 在抓取线程中执行。
+    prefetch 包含已收到但待校验的响应，fetch、cache 和 retry 按已通过校验的页数计。
+    """
 
     #: 每轮补抓开始前的等待时间，单位为秒。
     RETRY_DELAY = 2.0
@@ -446,11 +450,14 @@ class CachedThreadFetcher:
         page_workers: int = DEFAULT_PAGE_WORKERS,
         stop=None,
         site: str = "auto",
+        page_progress: Callable[[int, int, str], None] | None = None,
     ) -> None:
         self.site = site
         self._adapter = get_site_adapter("xdao")
         self._client = client
         self._progress = progress
+        self._page_progress = page_progress
+        self._requested_pages = 0
         self.use_cache = use_cache
         # 每次抓取或补抓前检查取消信号。None 表示未设置取消信号。
         self.stop = stop
@@ -483,6 +490,12 @@ class CachedThreadFetcher:
     def _notify(self, message: str) -> None:
         if self._progress:
             self._progress(message)
+
+    def _report_pages(self, done: int, stage: str) -> None:
+        if self._page_progress is not None:
+            check_cancel(self.stop)
+            self._page_progress(done, self._requested_pages, stage)
+            check_cancel(self.stop)
 
     def _fetch_page(self, thread_id: int, page: int = 1):
         check_cancel(self.stop)
@@ -696,6 +709,8 @@ class CachedThreadFetcher:
                     # 首页可能有隐藏回复，用此前最长的一页判断旧末页是否还要更新。
                     longest = max(longest, len(posts))
             cached[number] = payload
+            if number > 1:
+                self._report_pages(len(cached), "cache")
         return cached
 
     def fetch(
@@ -778,6 +793,8 @@ class CachedThreadFetcher:
 
         # 先确定请求范围，防止读取或下载超出上限的页面。
         requested_pages = min(page_count, max_pages if max_pages > 0 else SAFETY_MAX_PAGES)
+        self._requested_pages = requested_pages
+        self._report_pages(1, "fetch")
         self._growth_page, usual_size, self._growth_gap = self._growing_tail(cache, page_count, reply_count)
         cached_pages = self._read_cached_pages(
             cache, first, page_count, requested_pages, refresh_pages=refresh_pages,
@@ -906,9 +923,10 @@ class CachedThreadFetcher:
         if self._adapter.name == "xdao":
             probe = next((page for page in pages_to_fetch if page > _XDAO_PAGE_BOUNDARY), None)
         self._prefetched = {}
+        prefetched_count = 0
         if self.page_workers > 1:
             initial = [p for p in pages_to_fetch if p < probe] if probe else pages_to_fetch
-            self._prefetch_pages(thread_id, initial)
+            prefetched_count = self._prefetch_pages(thread_id, initial, len(payloads))
 
         # 普通失败页留待补抓，继续处理后续页。
         failed: set[int] = set()
@@ -920,6 +938,9 @@ class CachedThreadFetcher:
             status = self._process_page(
                 thread_id, page, payloads, cache=cache, failed=failed, overlaps=overlaps,
             )
+            # 预取已逐页上报，校验整批后再补报新增的进度。
+            if not self._prefetched and len(payloads) > prefetched_count and page in payloads:
+                self._report_pages(len(payloads), "fetch")
             if status == "ok":
                 fetched += 1
             elif status == "end":
@@ -937,8 +958,12 @@ class CachedThreadFetcher:
                 if pending:
                     blocked = page
                     break
+                # 补抓按已校验页数上报，批次结束时还要算上后续通过校验的响应。
+                prefetched_count = len(payloads)
             if page == probe and self.page_workers > 1:
-                self._prefetch_pages(thread_id, [p for p in pages_to_fetch if p > page])
+                prefetched_count = self._prefetch_pages(
+                    thread_id, [p for p in pages_to_fetch if p > page], len(payloads),
+                )
 
         if overlaps:
             # 页首与前页重叠时，原页末的回复可能移到了后页。只在原有范围内核对旧楼号。
@@ -1014,14 +1039,14 @@ class CachedThreadFetcher:
             requested_pages=requested_pages,
         )
 
-    def _prefetch_pages(self, thread_id: int, pages: list[int]) -> None:
+    def _prefetch_pages(self, thread_id: int, pages: list[int], ready: int) -> int:
         """并发下载原始响应。解析、结束判断和缓存写入仍按页号顺序执行。
 
-        预取遇到限流时，后续请求改为串行。
+        预取遇到限流时，后续请求改为串行。返回计入本批预取响应后的页数。
         """
         todo = [page for page in pages if page not in self._prefetched]
         if len(todo) < 2:
-            return
+            return ready
         workers = min(self.page_workers, len(todo))
         total = len(todo)
         # 约每完成十分之一的请求报告一次进度。
@@ -1056,6 +1081,9 @@ class CachedThreadFetcher:
                         throttled = error
                     continue
                 self._prefetched[page] = raw
+                if isinstance(raw, dict) and raw.get("success") is not False:
+                    ready += 1
+                    self._report_pages(ready, "prefetch")
                 if done % step == 0 or done == total:
                     self._notify(f"并行抓取进度：{done}/{total} 页")
         if cancelled:
@@ -1063,6 +1091,7 @@ class CachedThreadFetcher:
         if throttled:
             self.page_workers = PAGE_WORKERS_MIN
             self._notify("服务器已限流，剩余页面将逐页抓取。")
+        return ready
 
     def _process_page(
         self,
@@ -1176,6 +1205,7 @@ class CachedThreadFetcher:
             pending = sorted(page for page in failed if page <= page_count)
             if not pending:
                 break
+            self._report_pages(len(payloads), "retry")
             waiting = "、".join(str(page) for page in pending)
             self._notify(
                 f"第 {waiting} 页抓取失败（共 {len(pending)} 页），"
@@ -1193,6 +1223,8 @@ class CachedThreadFetcher:
                 ) == "ok":
                     fetched += 1
                     self._retried_ok += 1
+                if page in payloads:
+                    self._report_pages(len(payloads), "retry")
         check_cancel(self.stop)
         return fetched
 
