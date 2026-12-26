@@ -578,7 +578,7 @@ class CachedThreadFetcher:
             return 0, 0, None
         gap = count - visible
         if 1 < number < pages and size * number < visible:
-            # 旧监控记录没有末页楼号时，等前面的页面读完再估算页长。
+            # 旧记录缺少末页楼号时，页长暂记为 0，稍后用前几页的回复数估算。
             usual = math.ceil((visible - size) / (number - 1)) if size else 0
             return number, usual, gap
         return 0, 0, gap
@@ -960,7 +960,7 @@ class CachedThreadFetcher:
                 thread_id, page_count, payloads, cache=cache, failed=failed
             )
 
-        # 新页可能已包含全部新增回复。等它们读完，再决定旧末页是否需要补抓。
+        # 新增回复可能全在新页，读完后再判断是否需要补抓旧末页。
         page = self._growth_page
         if page in payloads and not failed and blocked is None and requested_pages == page_count:
             ids = self._unique_replies(page, payloads[page])

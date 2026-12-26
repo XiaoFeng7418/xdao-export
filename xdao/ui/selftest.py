@@ -132,7 +132,7 @@ class SelftestDialog(tk.Toplevel):
         for line in preflight.environment_lines():
             self._append(line)
         self._append("")
-        # 主窗口里刚选的导出目录可能还未保存，重新自检时也要读取当前值。
+        # 自检使用主窗口当前的导出目录，包括未保存的选择。
         output = getattr(self.app, "output_var", None)
         settings = getattr(self.app, "settings", None)
         report = preflight.run_local_checks(

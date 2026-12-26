@@ -337,7 +337,7 @@ _FIND_APPLY_JS = r"""
     rows: 0,
     links: 0,
   };
-  // 站点自己的 success() 页：<a id="href" href="...">；也有写成 meta refresh 的。
+  // 登录成功页可能通过链接或 meta refresh 跳转。
   const anchor = document.querySelector('a#href') || document.getElementById('href');
   let jump = anchor ? (anchor.getAttribute('href') || '') : '';
   if (!jump) {
@@ -353,8 +353,7 @@ _FIND_APPLY_JS = r"""
   // 倒计时结束后主站才会更新登录信息。等待期间不要离开当前页面。
   const bodyText = (document.body ? document.body.innerText : '') || '';
   state.countdown = /等待时间|自动\s*跳转|跳转提示/.test(bodyText);
-  // 列表行的「应用」链接：同一个 id 会有 switchTo 与 export 两个链接，
-  // 只记 switchTo（应用）那个；最新申领的饼干排在列表最后，所以取最后一个 id。
+  // 按页面顺序对 ID 去重，只保存「应用」链接。
   const actions = {};
   for (const link of document.querySelectorAll('a[href]')) {
     const raw = link.getAttribute('href') || '';
@@ -367,7 +366,7 @@ _FIND_APPLY_JS = r"""
     if (/switchTo/i.test(raw) && !actions[id]) actions[id] = absolute(raw);
   }
   if (state.ids.length === 0) {
-    // 兼容只有表格、没有链接的写法：每行第二个单元格是 id。
+    // 没有链接时，从表格第二列读取 ID。
     for (const row of document.querySelectorAll('tr')) {
       const cells = row.querySelectorAll('td');
       if (cells.length < 2) continue;

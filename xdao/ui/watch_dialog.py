@@ -496,7 +496,7 @@ class WatchDialog(tk.Toplevel):
         self.title(f"监控串更新 · {state}")
 
     def _poll(self) -> None:
-        # 不消费共享队列：主窗口负责把结果写进日志，这里只刷新状态列。
+        # 主窗口读取共享队列并记录日志，监控窗口只刷新显示。
         if not self.winfo_exists():
             return
         self._sync_toggle()
