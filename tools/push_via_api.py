@@ -584,7 +584,7 @@ def main(argv: list[str]) -> int:
                 pushed = pushed_count_from_head(args.repo, token, remote_head, commits)
             if pushed:
                 print(f"远端已有 {pushed} 个提交与本地对应，从第 {pushed + 1} 个开始推送")
-                pending = commits[: len(commits) - pushed]
+                pending = commits[pushed:]
             if not pending:
                 print("没有需要推送的新提交，远端已是最新。")
                 return 0

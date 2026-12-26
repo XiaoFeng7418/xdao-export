@@ -773,6 +773,34 @@ def run_main(monkeypatch, capsys, *, api: _FakeApi, commits: list[dict], args: l
     return code, captured.out, captured.err
 
 
+@pytest.mark.parametrize(
+    ("local_count", "remote_head", "expected"),
+    [(2, "b", ["c", "d"]), (None, "c", ["d"])],
+    ids=["local-graph", "remote-history"],
+)
+def test_main_selects_only_the_unpushed_suffix(
+    monkeypatch, capsys, back_to_root, local_count, remote_head, expected
+):
+    commits = [fake_commit(name, "t" * 40, sha=name * 40) for name in "abcd"]
+    api = _FakeApi(head=remote_head * 40)
+
+    class StopAfterSelection(Exception):
+        pass
+
+    def stop_at_upload(pending, *args):
+        assert [commit["message"] for commit in pending] == expected
+        raise StopAfterSelection
+
+    monkeypatch.setattr(push_via_api, "pushed_count_from_git", lambda head, total: local_count)
+    monkeypatch.setattr(push_via_api, "pushed_count_from_head", lambda *args: 3)
+    monkeypatch.setattr(push_via_api, "upload_blobs", stop_at_upload)
+    with pytest.raises(StopAfterSelection):
+        run_main(
+            monkeypatch, capsys, api=api, commits=commits,
+            args=["--repo", "owner/name", "--branch", "master"],
+        )
+
+
 def test_a_dry_run_creates_no_commits_and_moves_no_ref(monkeypatch, capsys, back_to_root):
     api = _FakeApi(head="d" * 40)
     commits = [fake_commit("第一条\n", "t" * 40, sha="a" * 40),
