@@ -59,8 +59,13 @@ def test_export_checks_encoded_file_size_before_replacing_backup(list_file, monk
     assert list_file.read_bytes() == b'previous'
 
 
-def test_nested_json_reports_a_list_error(list_file):
-    list_file.write_text('[' * 5000 + ']' * 5000, encoding='utf-8')
+def test_nested_json_reports_a_list_error(list_file, monkeypatch):
+    # 不同 Python 版本能解析的嵌套层数不同。
+    def too_deep(_text):
+        raise RecursionError
+
+    list_file.write_text('{}', encoding='utf-8')
+    monkeypatch.setattr(watch_list.json, 'loads', too_deep)
     with pytest.raises(watch_list.WatchListError, match='嵌套'):
         watch_list.read_targets(list_file)
 

@@ -219,8 +219,11 @@ def test_compact_progress_keeps_counts_horizontal_and_log_visible(full_app):
         assert label.winfo_height() <= app._activity_pill.winfo_height() * (2 if eta else 1)
         for widget in (app._activity_metric, label, app._activity_pill, app._activity_detail):
             _assert_visible(app, widget)
+    # Tk 默认会把测试窗口限制在运行机的屏幕尺寸以内。
+    app.root.maxsize(1500, 950)
     app.root.geometry("1500x950")
     app.root.update()
+    assert (app.root.winfo_width(), app.root.winfo_height()) == (1500, 950)
     assert "12345 / 30000" in label.cget("text")
     assert "12 小时 34 分" in label.cget("text")
 
@@ -387,8 +390,10 @@ def test_readable_log_when_dpi_and_font_scaling_stack(artifacts_dir, width, dpi)
         )
         app = gui.App(root, settings=settings, maintenance=False)
         root.minsize(1, 1)
+        root.maxsize(width, 688)
         root.geometry(f"{width}x688+3000+3000")
         root.update()
+        assert (root.winfo_width(), root.winfo_height()) == (width, 688)
         line = int(root.tk.call("font", "metrics", gui.MONO_FONT, "-linespace")) + 2 * theme.gap(0.5)
         for label in (None, "下载附件 " + "很长的文件名\n" * 150):
             if label:

@@ -1042,6 +1042,7 @@ def test_theme_switch_repaints_and_keeps_what_the_user_typed(
 
 
 def test_appearance_keeps_an_empty_folder_and_its_cache_location(app: gui.App) -> None:
+    _wait_cache_cleanup(app)
     app.settings.cache_dir = ""
     app.output_var.set("")
     location = app._cache_location()
