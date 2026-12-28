@@ -17,6 +17,7 @@ from ..exporters._shared import plain_text
 from ..exporters.base import NoMatchingPosts
 from ..notifications import Notifier
 from ..paths import choose_writable_dir, ensure_writable
+from ..post_limit import PostLimit, limit_suffix, post_limit_kwargs
 from ..settings import AppSettings
 from ..sites import get_site_adapter, resolve_thread_ref
 from ..sites.base import normalized_page
@@ -48,15 +49,16 @@ def preview(settings: AppSettings, entry: str, *, client: XdaoClient | None = No
     payload = adapter.fetch_page(client, ref.thread_id, 1)
     adapter.raise_for_error(payload, ref.thread_id)
     page = normalized_page(payload)
-    thread = ThreadData(page.thread_id, page.title, page.po_hash, page.posts, ref.site)
+    selected = PostLimit(**post_limit_kwargs(settings)).select(page.posts)
+    thread = ThreadData(page.thread_id, page.title, page.po_hash, selected, ref.site)
     matches = thread.filter_posts(settings.scope, settings.parse_hashes())
     shown = {id(p) for p in matches}
     posts = []
-    for floor, post in enumerate(page.posts, 1):
+    for floor, post in enumerate(selected, 1):
         if id(post) not in shown:
             continue
         text = plain_text(post.content[:16000])
-        posts.append(dict(floor=floor, author=post.user_hash[:32], po=thread.is_po_post(post),
+        posts.append(dict(floor=floor, id=str(post.id), author=post.user_hash[:32], po=thread.is_po_post(post),
                           time=post.now[:32], images=len(post.images) or int(bool(post.img)),
                           text=text[:4000] + ("…" if len(text) > 4000 or len(post.content) > 16000 else "")))
         if len(posts) == 30:
@@ -146,6 +148,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     page_warning = ""
     filter_warning = ""
     limited = False
+    limit_note = ""
     suggest_login = False
 
     def record_output(path: Path, incomplete: bool, *, merged: bool = False) -> bool:
@@ -175,17 +178,20 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             cancel.check(task.stop)
             task.update(done=index - 1, total=total, progress=None, message=f"正在处理第 {index} / {total} 个串")
             try:
-                result = fetcher.fetch(entry, max_pages=settings.max_pages)
+                result = fetcher.fetch(entry, max_pages=settings.max_pages, **post_limit_kwargs(settings))
                 meta = result.meta
                 missing = getattr(result, "failed_pages", None)
                 limited = reached_requested_limit(result, settings.max_pages)
+                limit_note = getattr(result, "limit_note", "")
                 note = "" if limited else incomplete_note(result)
                 thread = ThreadData(meta.thread_id, meta.title, meta.po_hash, list(result.posts), meta.site,
-                                    has_failed_pages=bool(note))
+                                    has_failed_pages=bool(note), limit_suffix=limit_suffix(settings))
                 report = ReportEntry.for_thread(
                     thread, settings.scope, hashes, label=thread_label(thread.thread_id, thread.site), note=note,
                 )
                 task.log(f"[{index}/{total}] No.{thread.thread_id} · {report.post_summary} · {result.reason}")
+                if limit_note:
+                    task.log(limit_note)
                 if limited:
                     task.log(f"已按设置读取前 {settings.max_pages} 页。")
                 elif note:
@@ -289,6 +295,8 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
             task.log(reports[0].note, "warn")
     elif total == 1 and limited and not (errors or reused):
         summary = f"已按设置的页数上限导出到第 {settings.max_pages} 页"
+    elif total == 1 and limit_note and not (errors or reused):
+        summary = limit_note
     elif merged_images or omitted:
         summary += f"，失败 {errors} 个"
     elif filter_warning and errors == total:
@@ -300,7 +308,7 @@ def export(settings: AppSettings, entries: list[str], output: Path, pinned: bool
     if reused:
         summary += f"，跳过已有成品 {reused} 个串"
     if fallback_note:
-        summary += f"。{fallback_note}"
+        summary = f"{summary.rstrip('。')}。{fallback_note}"
     if filter_warning:
         summary += f"。{filter_warning}"
     task.update(done=total, progress=None, message=summary, incomplete=incomplete, failed=errors == total, warning=warning)

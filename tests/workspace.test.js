@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const source = readFileSync(join(__dirname, "../xdao/web/workspace.js"), "utf8");
 const click = button => button.onclick({preventDefault() {}});
 
-async function workspace() {
+async function workspace(settings = {}) {
   const controls = {}, calls = [], notices = [];
   function $(selector) {
     if (selector === "#advanced input:invalid") return null;
@@ -18,12 +18,14 @@ async function workspace() {
   }
   $("#thread").value = "1001";
   $("#status").hidden = true;
-  const cutoff = { name: "until_thread_id", value: "" };
-  $("#export").elements.push(cutoff);
-  $("#export").elements.until_thread_id = cutoff;
+  for (const name of ["until_thread_id", "until_floor", "until_post_id"]) {
+    const cutoff = {name, type: "text", value: "", setCustomValidity(text) {this.validationMessage = text;}};
+    $("#export").elements.push(cutoff);
+    $("#export").elements[name] = controls["[name=" + name + "]"] = cutoff;
+  }
   const api = {desktop: action => {
     calls.push(action);
-    if (action === "init") return {result:{settings:{}, targets:[]}};
+    if (action === "init") return {result:{settings, targets:[]}};
     if (action === "poll") return {result:{events:[], running:false, done:500, total:500,
       message:"上次结果", warning:true, suggest_login:true}};
     return {result:{started:true, taskId:"1"}};
@@ -34,6 +36,7 @@ async function workspace() {
     clearTimeout(fn) { timers.delete(fn); },
     notify(text) { notices.push(text); $("#toast").hidden = false; },
     dismissNotice() { $("#toast").hidden = true; },
+    focusRange(field) { field.focused = true; },
     icon() {}, formatChanged() {}, showActiveOptions() {}, tab() {}, showPreview() {} };
   await vm.runInNewContext(source + "\nconnect()", context);
   async function tick() {
@@ -44,6 +47,77 @@ async function workspace() {
     await new Promise(setImmediate);
   }
   return {$, api, calls, notices, tick};
+}
+
+test("预览和导出保留截止条件原文，未设置的楼层留空", async () => {
+  const {$, api} = await workspace({until_floor:0, until_post_id:"9007199254740993"});
+  const fields = $("#export").elements;
+  assert.equal(fields.until_floor.value, "");
+  assert.equal(fields.until_post_id.value, "9007199254740993");
+  fields.until_floor.value = "#120";
+  fields.until_post_id.value = "No.12345678";
+  const submissions = [];
+  api.desktop = (action, data) => {
+    submissions.push([action, data.options.until_floor, data.options.until_post_id]);
+    return {error:"模拟拒绝"};
+  };
+  await click($("#preview"));
+  await click($("#start"));
+  assert.deepEqual(submissions, [["preview", "#120", "No.12345678"], ["export", "#120", "No.12345678"]]);
+});
+
+test("高级选项摘要区分楼层和回复号，修正后清除错误，填 0 不显示限制", () => {
+  const controls = {};
+  const $ = selector => controls[selector] ??= {
+    elements:{}, addEventListener(type, handler) { this[type] = handler; },
+    replaceChildren(...tags) { this.labels = tags.map(tag => tag.textContent); }
+  };
+  const fields = $("#export").elements;
+  for (const name of ["include_hashes", "skip_existing", "use_cache", "merge_export", "max_pages",
+                      "until_thread_id", "until_floor", "until_post_id"]) {
+    fields[name] = {name, value:"", dataset:{limit:"1000000"}, validity:{valid:true},
+      setCustomValidity(text) { this.validity.valid = !text; }};
+  }
+  fields.use_cache.checked = true;
+  const context = {
+    document:{documentElement:{dataset:{}}, querySelector:$, querySelectorAll:() => [], createElement:() => ({dataset:{}})},
+    window:{addEventListener() {}}, matchMedia:() => ({matches:false})
+  };
+  const app = readFileSync(join(__dirname, "../xdao/web/app.js"), "utf8").replace("{{reader.css}}", '""');
+  vm.runInNewContext(app + "\n" + source, context);
+  fields.until_floor.value = "#120";
+  fields.until_post_id.value = "No.12345678";
+  context.showActiveOptions();
+  assert.deepEqual($("#activeOptions").labels, ["到第 120 楼", "到 No.12345678"]);
+  fields.until_floor.setCustomValidity("无效");
+  context.showActiveOptions();
+  assert.deepEqual($("#activeOptions").labels, ["截止楼层无效", "到 No.12345678"]);
+  fields.until_floor.value = "＃０";
+  $("#advanced").input({target:fields.until_floor});
+  assert.deepEqual($("#activeOptions").labels, ["到 No.12345678"]);
+});
+
+for (const name of ["until_thread_id", "until_floor", "until_post_id"]) {
+  test(name + " 更改后清除重登提示，迟到的错误不影响新输入", async () => {
+    const {$, api} = await workspace();
+    const field = $("#export").elements[name];
+    await click($("#start"));
+    assert.equal($("#relogin").hidden, false);
+    field.value = "abc";
+    field.oninput();
+    assert.equal($("#relogin").hidden, true);
+    api.desktop = () => ({field:name, error:"无效的截止条件"});
+    const preview = click($("#preview"));
+    field.value = "123";
+    field.oninput();
+    await preview;
+    assert.equal(field.validationMessage, undefined);
+    assert.equal(field.focused, undefined);
+    field.value = "abc";
+    await click($("#start"));
+    assert.equal(field.validationMessage, "无效的截止条件");
+    assert.equal(field.focused, true);
+  });
 }
 
 for (const id of ["start", "preview"]) {

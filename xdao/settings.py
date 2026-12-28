@@ -179,6 +179,8 @@ class AppSettings:
     # 导出范围
     max_pages: int = DEFAULT_MAX_PAGES
     until_thread_id: str = DEFAULT_UNTIL_THREAD_ID
+    until_floor: int = 0
+    until_post_id: int = 0
 
     # 正文字号（px）仅用于 HTML、PDF 和 EPUB。
     export_font_size: int = DEFAULT_EXPORT_FONT_SIZE
@@ -277,6 +279,14 @@ class AppSettings:
         self.until_thread_id = _until_thread_id(
             data.get("until_thread_id"), DEFAULT_UNTIL_THREAD_ID
         )
+        from .post_limit import parse_post_limit
+
+        for key in ("until_floor", "until_post_id"):
+            try:
+                value = parse_post_limit(data.get(key), floor=key == "until_floor")
+            except ValueError:
+                value = 0
+            setattr(self, key, value)
         self.export_font_size = _export_font_size(
             data.get("export_font_size"), DEFAULT_EXPORT_FONT_SIZE
         )
@@ -343,6 +353,8 @@ class AppSettings:
                 "pdf_browser": self.pdf_browser,
                 "max_pages": self.max_pages,
                 "until_thread_id": self.until_thread_id,
+                "until_floor": self.until_floor,
+                "until_post_id": self.until_post_id,
                 "export_font_size": self.export_font_size,
                 "ui_font_scale": self.ui_font_scale,
                 "skip_existing": bool(self.skip_existing),

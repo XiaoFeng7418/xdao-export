@@ -863,6 +863,8 @@ class _FakeApp:
         self.progress_bar = _FakeWidget()
         self.progress_var = _FakeVar("")
         self.scope_var = _FakeVar("all")
+        self.until_floor_var = _FakeVar("")
+        self.until_post_id_var = _FakeVar("")
         self.use_cache_var = _FakeVar(False)
         self.root = SimpleNamespace(after=lambda delay, func=None: None)
         self.logs: list[str] = []
@@ -1123,6 +1125,42 @@ def test_invalid_range_stops_before_login_or_directory_setup(live_app, monkeypat
     assert live_app._advanced_options_open
     entry = live_app.max_pages_entry if pages else live_app.until_thread_entry
     assert entry.get() == (pages or until) and entry.selection_present()
+
+
+@pytest.mark.parametrize(("name", "value", "field"), [
+    ("until_floor", "No.12345678", "截止楼层"), ("until_post_id", "#3210", "截止回复号"),
+])
+def test_post_limit_error_selects_offending_entry_before_fetch(live_app, monkeypatch, name, value, field):
+    calls = _patch_gui_export(monkeypatch)
+    warnings = _messagebox_calls(monkeypatch)
+    getattr(live_app, name + "_var").set(value)
+    assert f"{field}无效" in live_app._advanced_toggle_var.get()
+    live_app.start(["7001001"])
+    assert not live_app._exporting and not calls
+    assert len(warnings) == 1 and field in warnings[0][2]
+    assert live_app._advanced_options_open and getattr(live_app, name + "_entry").selection_present()
+
+
+def test_post_limits_persist_only_valid_values_and_reach_each_fetch(live_app, artifacts_dir, monkeypatch):
+    calls = _patch_gui_export(monkeypatch)
+    live_app.settings.userhash = "TESTHASH"
+    live_app.output_var.set(str(artifacts_dir))
+    live_app.until_floor_var.set("#3210")
+    live_app.until_post_id_var.set("No.12345678")
+    live_app.until_thread_var.set("7001002")
+    live_app.start(["7001001", "7001002", "7001003"])
+    expected = {"max_pages": 0, "until_floor": 3210, "until_post_id": 12345678}
+    assert calls == [("7001001", expected), ("7001002", expected)]
+
+    live_app.until_floor_var.set("#")
+    live_app.until_post_id_var.set("No.")
+    live_app.switch_font_scale(1.3)
+    assert live_app.until_floor_var.get() == "#" and live_app.until_post_id_var.get() == "No."
+    assert live_app.settings.until_floor == 3210 and live_app.settings.until_post_id == 12345678
+    live_app.until_floor_var.set("")
+    live_app.until_post_id_var.set("0")
+    live_app.persist_prefs()
+    assert live_app.settings.until_floor == live_app.settings.until_post_id == 0
 
 
 def test_range_summary_and_prefs_follow_valid_inputs_across_rebuild(live_app):
@@ -1386,6 +1424,8 @@ class _AddTargetApp(_WatchApp):
         super().__init__(settings, targets, root)
         self._max_pages = max_pages
         self.scope_var = _FakeVar("all")
+        self.until_floor_var = _FakeVar("")
+        self.until_post_id_var = _FakeVar("")
 
     def _collect_urls(self):
         return ["https://www.nmbxd1.com/t/7001337"]
@@ -4241,6 +4281,7 @@ def _picker_app(monkeypatch, *urls, cutoff="", pages=""):
         root=FakeRoot(), _cookie_queue=queue.Queue(), pick_cookie_button=_Button(),
         _collect_urls=lambda: list(urls), apply_settings_to_client=lambda: None,
         max_pages_var=_Var(pages), until_thread_var=_Var(cutoff),
+        until_floor_var=_Var(""), until_post_id_var=_Var(""),
         hashes_var=_Var("Beta"), scope_var=_Var("po"),
         client=SimpleNamespace(parse_thread_page=gui.XdaoClient().parse_thread_page),
     )
@@ -4281,6 +4322,20 @@ def test_pick_cookies_reads_only_first_page_in_range(monkeypatch, pages) -> None
     kind, posts = app._cookie_queue.get_nowait()
     assert kind == "ok"
     assert [post.user_hash for post in posts] == ["Alpha", "Beta"]
+
+
+@pytest.mark.parametrize(("floor", "post"), [("#2", ""), ("", "No.1111")])
+def test_pick_cookies_limits_first_page_to_live_form_input(monkeypatch, floor, post):
+    app = _picker_app(monkeypatch, "1001")
+    app.until_floor_var.set(floor)
+    app.until_post_id_var.set(post)
+    app.client.fetch_thread_page = lambda *args: {
+        "id": 1001, "user_hash": "Alpha", "PageCount": 10,
+        "Replies": [{"id": 1111, "user_hash": "Beta"}, {"id": 1122, "user_hash": "Later"}],
+    }
+    app.pick_cookies()
+    kind, posts = app._cookie_queue.get_nowait()
+    assert kind == "ok" and [post.user_hash for post in posts] == ["Alpha", "Beta"]
 
 
 @pytest.mark.parametrize("number", [12, 7001])

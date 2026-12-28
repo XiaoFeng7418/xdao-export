@@ -361,6 +361,66 @@ def test_classic_only_treats_the_requested_page_range_as_complete(
         assert list(artifacts_dir.glob("导出报告-*.txt"))
 
 
+@pytest.mark.parametrize("limits", [
+    {"until_floor": 2}, {"until_post_id": 7001002}, {"until_floor": 2, "until_post_id": 7001003},
+])
+def test_classic_post_limit_saves_separately_without_a_missing_page_warning(
+    partial_export, artifacts_dir, limits
+):
+    from .test_cache import FakeApi, make_page, make_reply
+
+    app, _ = partial_export
+    for field, value in limits.items():
+        setattr(app.settings, field, value)
+        getattr(app, field + "_var").set(f"#{value}" if field == "until_floor" else f"No.{value}")
+    api = FakeApi({
+        1: make_page(7001001, 1, [make_reply(7001002), make_reply(7001003)],
+                     reply_count=3, page_count=2, title="测试串"),
+        2: make_page(7001001, 2, [make_reply(7001004)], reply_count=3, page_count=2, title="测试串"),
+    })
+    fetcher = CachedThreadFetcher(api, cache_dir=artifacts_dir, use_cache=False, page_workers=1)
+    fetch = gui.CachedThreadFetcher.return_value.fetch
+    fetch.side_effect = fetcher.fetch
+    full = artifacts_dir / "测试串.txt"
+    full.write_bytes(b"full")
+
+    gui.App.start(app, ["7001001"])
+    gui.App._poll_export(app)
+
+    fetch.assert_called_once_with("7001001", max_pages=0, **limits)
+    assert api.requests == [(7001001, 1)]
+    logs = "\n".join(app.logs)
+    assert "第 2 楼（No.7001002）" in logs and "缺页" not in logs
+    assert app._activity_state[2:5] == ("ok", 1, 1)
+    gui.messagebox.showwarning.assert_not_called()
+    gui.messagebox.askyesno.assert_not_called()
+    assert full.read_bytes() == b"full"
+    limited, = (path for path in artifacts_dir.glob("*.txt") if path != full)
+    assert "未完整" not in limited.name
+    text = limited.read_text(encoding="utf-8")
+    assert "楼层数：2" in text and "No.7001002" in text and "No.7001003" not in text
+
+
+def test_classic_post_limit_does_not_hide_an_interrupted_fetch(partial_export, artifacts_dir, filtered_thread):
+    app, result = partial_export
+    app.settings.until_floor = 3210
+    app.until_floor_var.set("#3210")
+    result.posts = filtered_thread.posts
+    result.limit_note = "尚未到达指定的第 3210 楼。"
+    result.suggest_login = False
+
+    gui.App.start(app, ["7001001"])
+    gui.App._poll_export(app)
+
+    logs = "\n".join(app.logs)
+    assert result.limit_note in logs and result.retry_note in logs
+    gui.messagebox.showwarning.assert_called_once()
+    assert app._activity_state[2:5] == ("warn", 0, 1)
+    assert list(artifacts_dir.glob("*（未完整）.txt"))
+    report, = artifacts_dir.glob("导出报告-*.txt")
+    assert result.retry_note in report.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("skip", [False, True])
 def test_classic_page_limit_keeps_the_missing_images_report(partial_export, artifacts_dir, monkeypatch, skip):
     app, result = partial_export

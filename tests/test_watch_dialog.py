@@ -40,6 +40,8 @@ def dialog(request, monkeypatch):
             parse_hashes=lambda: [],
             max_pages_limit=lambda: 0,
             until_thread_id=lambda: None,
+            until_floor_var=tk.StringVar(root),
+            until_post_id_var=tk.StringVar(root),
         )
         monkeypatch.setattr(gui.messagebox, "showinfo", Mock())
         window = gui.WatchDialog(app)
@@ -79,12 +81,14 @@ def test_add_reports_unrecognized_lines_without_showing_their_contents(dialog):
 def test_add_distinguishes_cutoff_and_invalid_entries_when_saving_fails(dialog):
     dialog.app._collect_urls = lambda: ["7002", "???", "7003"]
     dialog.app.until_thread_id = lambda: 7002
+    dialog.app.until_post_id_var.set("No.12345678")
     dialog.app.persist_watch_targets.return_value = False
     dialog._add_from_input()
     dialog._poll()
     dialog.update()
     message = gui.messagebox.showinfo.call_args.args[1]
     assert "未识别 1 项" in message and "跳过 1 项" in message and "当前窗口" in message
+    assert "监控不使用截止楼层和截止回复号" in message
     note = dialog._list_note
     assert "当前窗口" in note.cget("text")
     assert note.winfo_height() >= note.winfo_reqheight()

@@ -17,26 +17,26 @@
 
 Windows desktop workspace with sample posts. [Desktop guide (中文)](docs/desktop.md) · [Light](docs/screenshot.png) · [Dark](docs/screenshot-dark.png)
 
-[Version 0.26.1](docs/releases/RELEASE_NOTES_v0.26.1.md) shows page counts during long exports in both interfaces. A delayed cancellation in the workspace can no longer block or stop the next task. Windows opens the WebView2 workspace by default and falls back to the classic interface if the runtime is unavailable. You can also [set classic mode as the startup preference](docs/desktop.md#打开工作区). The desktop UI is in Chinese.
+[Version 0.27.0](docs/releases/RELEASE_NOTES_v0.27.0.md) lets you stop an export at a specific post number or reply ID. The export includes the selected post. Windows opens the WebView2 workspace by default and falls back to the classic interface if the runtime is unavailable. You can also [set classic mode as the startup preference](docs/desktop.md#打开工作区). The desktop UI is in Chinese.
 
 ## Your first export in three steps
 
-1. **Verify and unzip.** Use the archive and checksum file for the same version. For v0.26.1, download `xdao-export-v0.26.1-win64.zip` and `xdao-export-v0.26.1-win64.zip.sha256`. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
+1. **Verify and unzip.** Use the archive and checksum file for the same version. For v0.27.0, download `xdao-export-v0.27.0-win64.zip` and `xdao-export-v0.27.0-win64.zip.sha256`. Verify the checksum, extract to a writable folder and run `xdao-export.exe` alongside its `_internal` folder.
 2. **Paste a thread URL.** Enter one X island (nmbxd1.com) or public B island (bog.ac) URL per line. Numeric IDs default to X island. Public B island threads require no login. To sign in to X island, select “登录 X 岛” at the top of the workspace. The native dialog opens without losing your list or settings. In classic mode, select “登录 / 设置饼干”.
 3. **Choose a format and destination.** In WebView2, click “预览” to preview the first page. Choose HTML with embedded images for a single offline file. Click “开始导出” or press `Ctrl+Enter` in the thread list to export.
 
-**If a long thread ends early**, check the log and export report. The app detects repeated pages in older caches and fetches them again. If pages are still missing, it adds “（未完整）” to the new filename and preserves the existing document. The app and your everyday browser use separate logins. Check your login in the app, review the page limit, keep caching enabled and turn off “跳过已有” (skip existing files) before retrying. See the [recovery steps in Chinese](docs/USAGE.md#长串只导出了一部分).
+**If a long thread ends early**, check the log and export report. The app detects repeated pages in older caches and fetches them again. If pages are still missing, it adds “（未完整）” to the new filename and preserves the existing document. The app and your everyday browser use separate logins. Check your login in the app, review the post and page limits, keep caching enabled and turn off “跳过已有” (skip existing files) before retrying. See the [recovery steps in Chinese](docs/USAGE.md#长串只导出了一部分).
 
 The portable build is unsigned. Check its source before opening it. Selecting “记住登录状态” saves the login cookie **unencrypted** on your device.
 
 <details>
 <summary>Verify the SHA256 checksum and review signing status</summary>
 
-Put the archive and checksum file in the same folder. These PowerShell commands use the v0.26.1 filenames. Substitute the filenames for your version.
+Put the archive and checksum file in the same folder. These PowerShell commands use the v0.27.0 filenames. Substitute the filenames for your version.
 
 ```powershell
-Get-FileHash .\xdao-export-v0.26.1-win64.zip -Algorithm SHA256
-Get-Content .\xdao-export-v0.26.1-win64.zip.sha256
+Get-FileHash .\xdao-export-v0.27.0-win64.zip -Algorithm SHA256
+Get-Content .\xdao-export-v0.27.0-win64.zip.sha256
 ```
 
 The SHA256 values should match. This checks the archive against the checksum file. Verify the source separately, as a matching pair of files could both have been replaced.
@@ -76,6 +76,7 @@ python main.py
 ```
 
 - Select “预览” to fetch the first page of the first thread within the ID limit, without attachments. The list stays in input order. Filter by author or original poster, expand the reading pane or press `Ctrl+Enter` to export.
+- To stop at a specific post, open “高级选项” in the workspace or “筛选与范围” in classic mode. Set “截止楼层” to a position such as `120` or “截止回复号” to a reply ID such as `No.50577215`. The opening post counts as 1. The export includes the selected post and stops before the next reply.
 - Copy any unsaved input before switching to classic mode via “设置 → 切换到经典版” for proxy settings, diagnostics or updates. Both interfaces share saved preferences.
 - To start in classic mode, check “启动时优先打开经典版” at the bottom of the classic settings dialog and save. Clear it to restore the default. Setting `XDAO_UI=tk` or `XDAO_UI=webview` overrides this preference.
 - Preview classic mode in [light](docs/classic.png) or [dark](docs/classic-dark.png) mode.
@@ -89,6 +90,8 @@ The command line supports batches and long-running watches. Numeric IDs and X-is
 ```powershell
 python main.py 50000001 -f html -o exports
 python main.py 50000001 --scope po -f markdown -o exports
+python main.py 50000001 --until-floor 120
+python main.py 50000001 --until-post No.50577215
 python main.py 50000001 --watch --interval 600 -f html
 python main.py https://bog.ac/t/7001234 --site auto -f html -o exports
 python main.py --selftest --offline

@@ -46,12 +46,13 @@ PDF_FIELDS = (
     "pdf_page_ranges",
 )
 
-#: 「导出范围」那两个键：页数上限（0＝不限）与串号截止（空串＝不截止）。
-RANGE_FIELDS = ("max_pages", "until_thread_id")
+RANGE_FIELDS = ("max_pages", "until_thread_id", "until_floor", "until_post_id")
 
 RANGE_DEFAULTS = {
     "max_pages": DEFAULT_MAX_PAGES,
     "until_thread_id": DEFAULT_UNTIL_THREAD_ID,
+    "until_floor": 0,
+    "until_post_id": 0,
 }
 
 #: 「字号」那两个键：导出成品的正文字号（px）与界面字号比例。
@@ -430,11 +431,25 @@ def test_export_range_round_trip(config_path: Path) -> None:
     settings = fresh_config(config_path)
     settings.max_pages = 12
     settings.until_thread_id = "https://www.nmbxd1.com/t/50000001"
+    settings.until_floor = 120
+    settings.until_post_id = 50577215
     settings.save()
 
     loaded = load_config(config_path)
     assert loaded.max_pages == 12
     assert loaded.until_thread_id == "https://www.nmbxd1.com/t/50000001"
+    assert (loaded.until_floor, loaded.until_post_id) == (120, 50577215)
+
+
+@pytest.mark.parametrize('floor,post,expected', [
+    ('#１２０', ' No.50577215 ', (120, 50577215)),
+    (True, 12345, (0, 12345)), (7, -1, (7, 0)), ('3.0', '1' * 50, (0, 0)),
+])
+def test_post_limits_load_independently(config_path, floor, post, expected):
+    write_config(config_path, {'until_floor': floor, 'until_post_id': post, 'until_thread_id': '50000001'})
+    loaded = load_config(config_path)
+    assert (loaded.until_floor, loaded.until_post_id) == expected
+    assert loaded.until_thread_id == '50000001' and not loaded.load_failed
 
 
 def test_export_range_zero_and_empty_survive_a_round_trip(config_path: Path) -> None:
@@ -927,6 +942,8 @@ def test_config_still_loads_when_tkinter_is_missing(tmp_path: Path) -> None:
         "pdf_browser": "edge",
         "max_pages": 3,
         "until_thread_id": "7001234",
+        "until_floor": 12,
+        "until_post_id": 7002345,
         "export_font_size": 18,
         "ui_font_scale": 1.3,
         "skip_existing": True,

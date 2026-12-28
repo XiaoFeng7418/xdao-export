@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from .. import theme, watch_list
 from ..cache import SAFETY_MAX_PAGES, filter_until_thread_id
 from ..exporters import EXPORTERS
+from ..post_limit import parse_post_limit
 from ..settings import normalize_watch_interval
 from ..watcher import WatchTarget, target_key
 from ..widgets import Card, Divider
@@ -343,7 +344,15 @@ class WatchDialog(tk.Toplevel):
             return
         self.app.watch_targets.extend(added)
         saved = self._save_list(note)
-        if skipped:
+        try:
+            manual_limit = parse_post_limit(self.app.until_floor_var.get(), floor=True) or parse_post_limit(
+                self.app.until_post_id_var.get(), floor=False,
+            )
+        except ValueError:
+            manual_limit = True
+        if manual_limit:
+            skipped_note += "监控不使用截止楼层和截止回复号，仍会检查后续更新。"
+        if skipped_note:
             message = f"{'，'.join(parts)}。{skipped_note}"
             messagebox.showinfo("监控列表", message if saved else message + self._SAVE_FAILED, parent=self)
 

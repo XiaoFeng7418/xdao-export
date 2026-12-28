@@ -17,26 +17,26 @@
 
 Windows 桌面版实机截图，串内容为演示数据。[桌面版指南](docs/desktop.md) · [浅色](docs/screenshot.png) · [深色](docs/screenshot-dark.png)
 
-最新版 **v0.26.1** 在两个界面中[显示长串导出页数，并修复了工作区取消后无法开始下一项的问题](docs/releases/RELEASE_NOTES_v0.26.1.md)。Windows 默认打开 WebView2 工作区，缺少 WebView2 Runtime 时自动打开经典版。也可在经典版设置中选择[启动时优先打开经典版](docs/desktop.md#打开工作区)。
+最新版 **v0.27.0** 支持[导出到指定楼层或回复号后停止](docs/releases/RELEASE_NOTES_v0.27.0.md)。Windows 默认打开 WebView2 工作区，缺少 WebView2 Runtime 时自动打开经典版。也可在经典版设置中选择[启动时优先打开经典版](docs/desktop.md#打开工作区)。
 
 ## 三步导出第一串
 
-1. **核对并解压**　使用与版本匹配的压缩包和校验文件。本版的两个附件为 `xdao-export-v0.26.1-win64.zip` 和 `xdao-export-v0.26.1-win64.zip.sha256`。核对后解压至可写目录，保留相邻的 `_internal` 文件夹，双击 `xdao-export.exe`。
+1. **核对并解压**　使用与版本匹配的压缩包和校验文件。本版的两个附件为 `xdao-export-v0.27.0-win64.zip` 和 `xdao-export-v0.27.0-win64.zip.sha256`。核对后解压至可写目录，保留相邻的 `_internal` 文件夹，双击 `xdao-export.exe`。
 2. **粘贴地址**　每行一个 X 岛（nmbxd1.com）或 B 岛（bog.ac）公开串网址。纯串号默认走 X 岛。B 岛公开串免登录。要登录 X 岛，点工作区顶部的「登录 X 岛」即可打开原生登录窗口，清单和选项都会保留。经典版请点「登录 / 设置饼干」。
 3. **选择格式和目录**　WebView2 工作区可点「预览」查看范围内第一串的首页文字。选 HTML 内嵌图片可把正文和图片存进同一个文件。点「开始导出」或在清单里按 `Ctrl+Enter`，在右侧查看进度和日志。
 
-**长串只导出了一部分时**，先查日志和导出报告。程序会检查旧缓存中的重复页并重新抓取。补抓后仍缺页时，新写出的文件名带「（未完整）」，保留已有的正常成品。程序与日常浏览器各自登录。请在程序内确认登录，检查页数上限，保留缓存、关闭「跳过已有」重试。[查看恢复步骤](docs/USAGE.md#长串只导出了一部分)。
+**长串只导出了一部分时**，先查日志和导出报告。程序会检查旧缓存中的重复页并重新抓取。补抓后仍缺页时，新写出的文件名带「（未完整）」，保留已有的正常成品。程序与日常浏览器各自登录。请在程序内确认登录，检查截止位置和页数上限，保留缓存、关闭「跳过已有」重试。[查看恢复步骤](docs/USAGE.md#长串只导出了一部分)。
 
 当前发布包未签名。下载前请确认来源。勾选「记住登录状态」会在本机**明文保存**登录饼干。
 
 <details>
 <summary>如何核对 SHA256 和签名状态</summary>
 
-将压缩包和校验文件放在同一目录。以下命令以 v0.26.1 为例，其他版本请替换文件名。
+将压缩包和校验文件放在同一目录。以下命令以 v0.27.0 为例，其他版本请替换文件名。
 
 ```powershell
-Get-FileHash .\xdao-export-v0.26.1-win64.zip -Algorithm SHA256
-Get-Content .\xdao-export-v0.26.1-win64.zip.sha256
+Get-FileHash .\xdao-export-v0.27.0-win64.zip -Algorithm SHA256
+Get-Content .\xdao-export-v0.27.0-win64.zip.sha256
 ```
 
 比较两处的 SHA256 摘要。相同表示压缩包与校验文件一致。如果两个文件一起被替换，摘要也可能相同，请另行确认来源。
@@ -76,6 +76,7 @@ python main.py
 ```
 
 - 点「预览」才会读取首页文字，不下载附件。填了截止串号时，按清单顺序读取第一条不超过上限的串。可以按 PO 或作者筛选，点右上角展开专注阅读。按 `Ctrl+Enter` 开始导出。
+- [导出到某一楼就停止](docs/USAGE.md#导出到某一楼就停止)时，打开工作区「高级选项」或经典版「筛选与范围」。在「截止楼层」填 `120`，或在「截止回复号」填 `No.50577215`。主帖算第 1 楼，导出包含截止楼。
 - 要设置代理、运行自检或检查更新，请先复制未提交的清单，再点「设置 → 切换到经典版」。两个界面共用已保存的配置。
 - 想让程序下次直接打开经典版，在经典版「设置」底部勾选「启动时优先打开经典版」并保存。取消勾选可恢复默认。显式指定 `XDAO_UI=tk` 或 `XDAO_UI=webview` 时优先使用指定界面。
 - 查看经典版实机截图 [浅色](docs/classic.png) · [深色](docs/classic-dark.png)
@@ -89,6 +90,8 @@ python main.py
 ```powershell
 python main.py 50000001 -f html -o exports
 python main.py 50000001 --scope po -f markdown -o exports
+python main.py 50000001 --until-floor 120
+python main.py 50000001 --until-post No.50577215
 python main.py 50000001 --watch --interval 600 -f html
 python main.py https://bog.ac/t/7001234 --site auto -f html -o exports
 python main.py --selftest --offline
@@ -125,7 +128,7 @@ xdao/desktop/ Windows 宿主、设置校验与后台任务
 xdao/web/     HTML、CSS、JavaScript、SVG 与隔离阅读预览
 docs/         使用指南、发布说明与审计资产
 tools/        构建、截图、仓库检查与维护工具
-tests/        4576 个离线单元测试（4564 通过，另 12 项默认跳过）
+tests/        4659 个离线单元测试（4647 通过，另 12 项默认跳过）
 ```
 
 用例总数由 `pytest --collect-only` 收集，并由文档事实守卫核验；真机、权限及打包产物用例仅在满足各自明确条件时跳过。无显示环境需显式声明无头模式，额外跳过 Tk 用例，不能视作已验证界面。开发检查（pytest / Ruff 仅为开发工具）：

@@ -70,6 +70,33 @@ def test_disk_key_is_separate_from_numeric_id(artifacts_dir):
     assert ThreadCache.load(artifacts_dir, 12345678, site="bog").reply_count == 21
 
 
+def test_bog_stops_after_matching_floor(artifacts_dir, monkeypatch):
+    client, calls = bog_client(monkeypatch)
+    fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir, page_workers=4)
+    result = fetcher.fetch('12345678', site='bog', until_floor=2)
+    assert calls == ['https://bog.ac/api/threads/12345678/1']
+    assert not result.truncated and [p.id for p in result.posts] == [12345678, 7001235]
+
+
+def test_bog_stops_on_target_before_invalid_reply_id(artifacts_dir, monkeypatch):
+    client = XdaoClient(throttle=0, retries=0)
+    calls = []
+
+    def request(url, **kwargs):
+        page = int(url.rsplit('/', 1)[1])
+        calls.append(page)
+        data = bog_page(page)
+        if page == 1:
+            data['info']['reply'].append({'id': 0, 'content': '无有效编号的回复'})
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(client, '_request', request)
+    fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir, page_workers=4)
+    result = fetcher.fetch('12345678', site='bog', until_floor=2)
+    assert calls == [1]
+    assert not result.truncated and [p.id for p in result.posts] == [12345678, 7001235]
+
+
 def test_bog_pages_are_normalized_cached_and_reused(artifacts_dir, monkeypatch):
     client, calls = bog_client(monkeypatch)
     fetcher = CachedThreadFetcher(client, cache_dir=artifacts_dir, retry_delay=0)

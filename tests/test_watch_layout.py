@@ -140,6 +140,7 @@ def app(request):
         yield SimpleNamespace(
             root=root,
             settings=SimpleNamespace(watch_interval=300, verify_cached=False),
+            until_floor_var=tk.StringVar(root), until_post_id_var=tk.StringVar(root),
             _watching=False,
             persist_watch_targets=Mock(),
             refresh_watch_status=Mock(),
@@ -371,6 +372,27 @@ def test_watch_add_compares_settings_and_deduplicates_each_batch(app, monkeypatc
     assert app.persist_watch_targets.call_count == 5
     assert app.refresh_watch_status.call_count == 5
     assert "相同" in info.call_args.args[1]
+
+
+@pytest.mark.parametrize("value", ["#3210", "#", "00"])
+def test_watch_add_ignores_manual_export_limit(app, monkeypatch, value):
+    app._collect_urls = lambda: ["7001001"]
+    app.scope_var = tk.StringVar(app.root, "all")
+    app.current_format = lambda: "html"
+    app.current_image_mode = lambda: "embed"
+    app.parse_hashes = lambda: []
+    app.max_pages_limit = lambda: 0
+    app.until_thread_id = lambda: None
+    app.until_floor_var.set(value)
+    info = Mock()
+    monkeypatch.setattr(gui.messagebox, "showinfo", info)
+    listing = gui.WatchDialog(app)
+    listing._add_from_input()
+    assert app.watch_targets[-1].thread_id == 7001001
+    if value == "00":
+        info.assert_not_called()
+    else:
+        assert "监控不使用截止楼层和截止回复号" in info.call_args.args[1]
 
 
 def test_watch_add_applies_cutoff_only_to_new_entries(app, monkeypatch):

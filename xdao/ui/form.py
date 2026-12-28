@@ -9,6 +9,7 @@ from tkinter import ttk
 
 from .. import theme
 from ..exporters import EXPORTERS
+from ..post_limit import parse_post_limit
 from ..widgets import Card, Divider, FlatText, SectionHeading
 from .scrolling import bind_form_text, bind_scroll_area
 
@@ -222,7 +223,12 @@ class ExportForm:
             self.hashes_var = tk.StringVar(master=self.root, value=self.settings.include_hashes)
             self.max_pages_var = tk.StringVar(master=self.root, value=str(self.settings.max_pages or ""))
             self.until_thread_var = tk.StringVar(master=self.root, value=self.settings.until_thread_id or "")
-            for var in (self.hashes_var, self.max_pages_var, self.until_thread_var):
+            self.until_floor_var = tk.StringVar(master=self.root, value=str(self.settings.until_floor or ""))
+            self.until_post_id_var = tk.StringVar(master=self.root, value=str(self.settings.until_post_id or ""))
+            for var in (
+                self.hashes_var, self.max_pages_var, self.until_thread_var,
+                self.until_floor_var, self.until_post_id_var,
+            ):
                 var.trace_add("write", self._update_filter_label)
 
         cookie_row = field(advanced, 0, "指定饼干")
@@ -245,22 +251,23 @@ class ExportForm:
         self.until_thread_entry = ttk.Entry(until_group, textvariable=self.until_thread_var, font=gui.SMALL_FONT, width=9)
         _pair_fields(until_label, self.until_thread_entry, spacing=0.5)
         _pair_fields(page_group, until_group)
+        post_row = field(advanced, 2, "截止楼层")
+        self.until_floor_entry = ttk.Entry(post_row, textvariable=self.until_floor_var, font=gui.SMALL_FONT, width=6)
+        post_group = ttk.Frame(post_row, style="Card.TFrame")
+        post_label = ttk.Label(post_group, text="截止回复号", style="Card.TLabel")
+        self.until_post_id_entry = ttk.Entry(
+            post_group, textvariable=self.until_post_id_var, font=gui.SMALL_FONT, width=12,
+        )
+        _pair_fields(post_label, self.until_post_id_entry, spacing=0.5)
+        _pair_fields(self.until_floor_entry, post_group)
         self.range_hint = ttk.Label(
             advanced,
-            text=gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT,
+            text="页数" + gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT + "\n" + gui.POST_LIMIT_HINT,
             style="CardFaint.TLabel",
             justify="left",
         )
-        self.range_hint.grid(row=2, column=1, sticky="ew", pady=(theme.gap(0.5), 0))
-
-        def fit_range(event: tk.Event) -> None:
-            width = max(1, event.width - theme.gap(1))
-            both = gui.MAX_PAGES_HINT + gui.UNTIL_THREAD_ID_HINT
-            if int(self.root.tk.call("font", "measure", gui.SMALL_FONT, both)) > width:
-                both = f"{gui.MAX_PAGES_HINT}\n{gui.UNTIL_THREAD_ID_HINT}"
-            self.range_hint.configure(text=both, wraplength=width)
-
-        self.range_hint.bind("<Configure>", fit_range)
+        self.range_hint.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(theme.gap(0.5), 0))
+        gui.wrap_to_width(self.range_hint, minimum=80)
         self._advanced_panel = advanced
         self._sync_advanced_options()
 
@@ -497,12 +504,25 @@ class ExportForm:
         except ValueError:
             until = None
             invalid.append("截止串号")
+        targets = []
+        for var, floor, name, prefix in (
+            (self.until_floor_var, True, "截止楼层", "#"),
+            (self.until_post_id_var, False, "截止回复号", "No."),
+        ):
+            try:
+                value = parse_post_limit(var.get(), floor=floor)
+            except ValueError:
+                invalid.append(name)
+            else:
+                if value:
+                    targets.append(f"{prefix}{value}")
+        post_limit = "截止到 " + " 或 ".join(targets) if targets else ""
         error = "、".join(invalid) + "无效" if invalid else ""
         limit = f"最多 {pages} 页" if pages else ""
         cutoff = f"截止串号 {until}" if until else ""
         selected = f"已选 {authors} 位作者" if authors else ""
-        bounds = " · ".join(filter(None, (error, limit, cutoff)))
-        hint = " · ".join(filter(None, (bounds, selected))) or "指定饼干、页数、截止串号"
+        bounds = " · ".join(filter(None, (error, limit, post_limit, cutoff)))
+        hint = " · ".join(filter(None, (bounds, selected))) or "指定饼干、页数、截止楼层或回复号"
         title = "+  筛选与范围"
         options = [f"{title}  ·  {hint}"]
         if bounds:
@@ -511,6 +531,10 @@ class ExportForm:
             if limit:
                 options.append(f"+ 筛选 · 输入无效 · {limit}")
             options.extend((f"+ 筛选 · {error}", f"{title} · 输入无效"))
+        elif post_limit:
+            if limit:
+                options.append(f"+ 筛选 · {limit} · 已设串内截止")
+            options.extend((f"+ 筛选 · {post_limit}", f"{title} · 已设串内截止"))
         elif limit:
             options.extend((f"{title} · {limit}", f"+ 筛选 · {limit}", f"{title} · 已限页"))
         elif cutoff:

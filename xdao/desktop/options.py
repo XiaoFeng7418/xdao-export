@@ -8,14 +8,15 @@ from dataclasses import replace
 from .. import pdf_opts
 from ..cache import PAGE_WORKERS_MAX, until_thread_text
 from ..exporters import EXPORTERS
+from ..post_limit import parse_post_limit
 from ..settings import (
     EXPORT_FONT_SIZE_MAX, EXPORT_FONT_SIZE_MIN, MAX_WATCH_INTERVAL, AppSettings, _as_bool, normalize_watch_interval,
 )
 from ..threadlist import ThreadListError, parse_thread_list
 from .bridge import identify
 
-EXPORT = ('format_key', 'scope', 'image_mode', 'max_pages', 'until_thread_id', 'include_hashes',
-          'filename_template', 'merge_export', 'skip_existing', 'use_cache')
+EXPORT = ('format_key', 'scope', 'image_mode', 'max_pages', 'until_floor', 'until_post_id', 'until_thread_id',
+          'include_hashes', 'filename_template', 'merge_export', 'skip_existing', 'use_cache')
 PREFERENCES = ('export_font_size', 'cache_dir', 'page_workers', 'retries', 'timeout', 'throttle',
                'pdf_paper', 'pdf_orientation', 'pdf_margin', 'pdf_margin_mm', 'pdf_scale',
                'pdf_page_ranges', 'pdf_background')
@@ -35,7 +36,11 @@ MAX_INPUT = 131072
 
 
 class CutoffError(ValueError):
-    """截止串号输入无效，界面可定位到对应的输入框。"""
+    """截止条件输入无效，界面可定位到对应的输入框。"""
+
+    def __init__(self, message: str, field: str = 'until_thread_id') -> None:
+        super().__init__(message)
+        self.field = field
 
 
 def parse_entries(text: str) -> list[str]:
@@ -69,6 +74,9 @@ def set_mode(settings: AppSettings, mode: str) -> AppSettings:
 
 def public_settings(settings: AppSettings) -> dict:
     data = {key: getattr(settings, key) for key in EXPORT + PREFERENCES + WATCH}
+    for key in ('until_floor', 'until_post_id'):
+        if data[key] >= 2**53:  # 超出 JavaScript 安全整数范围，避免回填输入框时丢失精度。
+            data[key] = str(data[key])
     for key, options in CHOICES.items():
         if data[key] not in options:
             data[key] = options[0]
@@ -81,7 +89,12 @@ def validated(current: AppSettings, data: dict, fields: tuple[str, ...]) -> AppS
         raise ValueError('不支持的设置项。')
     clean = {}
     for key, value in data.items():
-        if key in LIMITS:
+        if key in ('until_floor', 'until_post_id'):
+            try:
+                value = parse_post_limit(value, floor=key == 'until_floor')
+            except ValueError as exc:
+                raise CutoffError(str(exc), key) from exc
+        elif key in LIMITS:
             low, high = LIMITS[key]
             if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
                 raise ValueError(f'「{FIELD_LABELS[key]}」应在 {low} 到 {high} 之间。')
