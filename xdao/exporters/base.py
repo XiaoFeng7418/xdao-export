@@ -195,15 +195,15 @@ class Exporter:
         if getattr(self, "image_mode", None) == "folder":
             yield path.with_suffix(".files")
 
-    def _protect_output(self, path: Path, has_failed_pages: bool, merge_suffix: str = "") -> Path:
+    def _protect_output(self, path: Path, has_failed_pages: bool, suffix: str = "") -> Path:
         """新写入的缺页文件另存为副本，避免下次补齐时被跳过。"""
         if not has_failed_pages or self._should_skip(path):
             return path
         # 重试时可能抓到更少的内容。保留旧副本，并避开同名目录、空文件和失效链接。
-        title = path.stem.removesuffix(merge_suffix)
+        title = path.stem.removesuffix(suffix)
         for index in count(1):
             serial = "" if index == 1 else f" ({index})"
-            tail = merge_suffix + serial + _PARTIAL_MARK
+            tail = suffix + serial + _PARTIAL_MARK
             stem = title[:MAX_STEM_LENGTH - len(tail)]
             partial = path.with_name(stem + tail + self.suffix)
             if partial != path and not any(os.path.lexists(item) for item in self._output_targets(partial)):
@@ -214,14 +214,25 @@ class Exporter:
     ) -> Path:
         """选取不与同批其他串冲突的路径。查询不占名，保存时同时保留原名和未完整副本名。"""
         stem = sanitize_filename(name)
+        # 一批串共用同一截止设置。长标题截短或重试改名时保留串数和截止位置。
+        limit = sanitize_filename(threads[0].limit_suffix, fallback="") if threads else ""
         incomplete = any(thread.has_failed_pages for thread in threads)
         owner = tuple((t.site, t.thread_id) for t in threads) if self._batch else ()
         candidate = stem
         for number in count(1):
-            if suffix and candidate != suffix.lstrip() and not candidate.endswith(suffix):
-                candidate = candidate[:MAX_STEM_LENGTH - len(suffix)] + suffix
+            # 标题仅含空格或点时，清理后的合并文件名从“等”开始。
+            tail = suffix.lstrip() if candidate == suffix.lstrip() else suffix
+            if tail and not candidate.endswith(tail):
+                candidate = candidate[:MAX_STEM_LENGTH - len(tail)] + tail
+            if limit:
+                title = candidate.removesuffix(tail)[:MAX_STEM_LENGTH - len(tail) - len(limit)]
+                tail += limit
+                # 原标题恰好以截止标记结尾时，截短后也不能与全串文件同名。
+                if (title + tail).casefold() == candidate.casefold():
+                    title = title[:-1]
+                candidate = title + tail
             path = Path(output_dir) / (candidate + self.suffix)
-            output = self._protect_output(path, incomplete, suffix)
+            output = self._protect_output(path, incomplete, tail)
             if not self._batch or not threads:
                 return output
             targets = (item for doc in {path, output} for item in self._output_targets(doc))

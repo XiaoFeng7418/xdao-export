@@ -187,6 +187,8 @@ class Service:
             note = f'新增 {len(records) - len(self.settings.watch_targets)} 条监控'
             if skipped:
                 note += f'，按截止串号跳过 {len(skipped)} 个串'
+            if prefs.until_floor or prefs.until_post_id:
+                note += '。监控不使用截止楼层和截止回复号'
         else:
             try:
                 path = self.choose(action)
@@ -357,7 +359,7 @@ class Service:
         except (ValueError, ThreadListError, watch_list.WatchListError, pdf_opts.PdfOptionsError, OSError) as exc:
             message = _clean(exc, (self._temporary_login, self.settings.userhash, self.settings.proxy))[:512]
             if isinstance(exc, options.CutoffError):
-                return dict(error=message, field='until_thread_id')
+                return dict(error=message, field=exc.field)
             return dict(error=message)
         except Exception:
             return dict(error='操作失败，请重试。')

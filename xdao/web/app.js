@@ -73,7 +73,7 @@ function showPreview(data) {
     append(head, "strong", post.author || "无名氏");
     if (post.po) append(head, "b", "PO");
     append(head, "time", post.time);
-    append(head, "span", `#${post.floor}`);
+    append(head, "span", post.id ? `#${post.floor} · No.${post.id}` : `#${post.floor}`);
     const lines = post.text.split("\n");
     let start = 0;
     while (start < lines.length && /^>>(?:No\.|Po\.)?[0-9]+$/i.test(lines[start].trim())) start++;
@@ -144,8 +144,16 @@ function showActiveOptions() {
     ? "每串最多页数请填 1 到 " + fields.max_pages.dataset.limit + " 之间的整数。留空或填 0 使用默认上限。" : "");
   if (pages === null) errors.push("页数无效");
   else if (pages > 0) labels.push("最多 " + pages + " 页");
+  for (const [name,label] of [["until_floor","截止楼层"],["until_post_id","截止回复号"]]) {
+    const value = fields[name].value.trim().replace(name === "until_floor" ? /^[#＃]\s*/ : /^no[.．]\s*/i, "");
+    if (!fields[name].validity.valid) errors.push(label + "无效");
+    else if (/[^0０]/.test(value)) {
+      if (!/^[0-9０-９]{1,19}$/.test(value)) labels.push("已设" + label);
+      else labels.push(name === "until_floor" ? "到第 " + value + " 楼" : "到 No." + value);
+    }
+  }
   if (!fields.until_thread_id.validity.valid) errors.push("截止串号无效");
-  else if (/[^0０]/.test(fields.until_thread_id.value.trim())) labels.push("已设截止串号");
+  else if (/[^0０]/.test(fields.until_thread_id.value.trim())) labels.push("已设截止串号（仅筛清单）");
   if (fields.skip_existing.checked) labels.push("跳过已有");
   if (!fields.use_cache.checked) labels.push("缓存已关");
   if (fields.merge_export.checked) labels.push("合并导出");
@@ -161,7 +169,7 @@ $("#editAuthors").onclick = () => {
   $("[name=include_hashes]").focus();
 };
 $("#advanced").addEventListener("input", event => {
-  if (event.target.name === "until_thread_id") event.target.setCustomValidity("");
+  if (cutoffFields.includes(event.target.name)) event.target.setCustomValidity("");
   showActiveOptions();
 }, true);
 let mergePreference = false;

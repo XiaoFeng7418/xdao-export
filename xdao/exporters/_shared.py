@@ -88,8 +88,10 @@ class ThreadData:
     po_hash: str
     posts: list[Post]
     site: str = "xdao"
-    # 缺页或提前结束时另存。用户指定的范围已全部抓完时沿用正常文件名。
+    # 缺页或提前结束时另存为未完整副本。
     has_failed_pages: bool = False
+    # 指定楼层或回复号时，避免覆盖全串文件和配图目录。
+    limit_suffix: str = ""
 
     @property
     def reply_count(self) -> int:

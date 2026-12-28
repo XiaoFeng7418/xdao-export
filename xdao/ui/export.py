@@ -22,6 +22,7 @@ from ..exporters import ExportBatch, ThreadData
 from ..exporters.base import NoMatchingPosts
 from ..human import duration as human_duration
 from ..paths import OutputDirNotWritable
+from ..post_limit import limit_suffix, post_limit_kwargs
 from ..sites import resolve_thread_ref
 
 # 限制单轮队列消费，给 Tk 的重绘、滚动和取消操作留出机会。
@@ -174,6 +175,8 @@ class ExportController:
 
         # Tk 控件和可变设置只在主线程读取，日志与后台任务共用本次选择。
         scope = self.scope_var.get()
+        post_limits = post_limit_kwargs(self.settings)
+        suffix = limit_suffix(self.settings)
         format_key = self.current_format()
         image_mode = self.current_image_mode()
         include_hashes = self.parse_hashes()
@@ -275,7 +278,7 @@ class ExportController:
                 percent, _ = export_progress(index, len(urls), 0, 1, "fetch")
                 latest.append((done_before, len(urls), label, eta, percent))
                 try:
-                    result = fetcher.fetch(url, max_pages=max_pages)
+                    result = fetcher.fetch(url, max_pages=max_pages, **post_limits)
                     limited = reached_requested_limit(result, max_pages)
                     missing = "" if limited else incomplete_note(result)
                     thread = ThreadData(
@@ -285,11 +288,14 @@ class ExportController:
                         posts=list(result.posts),
                         site=getattr(result.meta, "site", "xdao"),
                         has_failed_pages=bool(missing),
+                        limit_suffix=suffix,
                     )
                     report = ReportEntry.for_thread(
                         thread, scope, include_hashes, label=thread_label(thread.thread_id, thread.site), note=missing,
                     )
                     queue_log(f"[{index}/{len(urls)}] No.{thread.thread_id} · {report.post_summary} · {result.reason}")
+                    if getattr(result, "limit_note", ""):
+                        queue_log(f"[{index}/{len(urls)}] {result.limit_note}")
                     if limited:
                         queue_log(f"[{index}/{len(urls)}] 已按设置抓取前 {max_pages} 页。")
                     elif missing:
@@ -458,6 +464,8 @@ class ExportController:
         )
         self.log(f"导出目录：{output_dir}")
         self.log(gui._describe_export_range(max_pages, until_thread_id, skipped))
+        if post_limits:
+            self.log(f"每串按原楼层顺序截取{suffix}，包含目标楼层，再筛选作者。")
         if format_key in ("html", "pdf", "epub"):
             self.log(f"正文字号：{font_size} CSS 像素。")
         if skip_existing:

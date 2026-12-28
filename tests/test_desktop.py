@@ -169,6 +169,12 @@ def test_export_range_matches_fetcher_default(monkeypatch):
     assert "{{max_pages}}" not in doc
     assert "每串最多抓取 1234 页，含首页" in doc
     assert "含该串，跳过更大串号" in doc
+    assert "截止串号（仅筛清单）" in doc
+    assert "主帖算第 1 楼" in doc and "包含该楼" in doc and "先到先停" in doc
+    for name in ("until_floor", "until_post_id"):
+        field, = re.findall(fr'<input [^>]*name="{name}"[^>]*>', doc)
+        assert 'type="text"' in field and 'inputmode="numeric"' in field
+        assert 'aria-describedby="postLimitHelp"' in field
 
 
 def test_page_limit_preserves_input_until_integer_validation():
@@ -201,12 +207,12 @@ def test_only_successful_preview_hides_the_live_status():
 def test_relogin_tracks_the_submitted_list_and_cutoff():
     doc = launcher.document()
     result = doc.partition('if (kind === "export" && state.suggest_login && !state.cancelled && !state.failed) {')[2]
-    assert 'text:data.text' in result and 'cutoff:data.options.until_thread_id' in result
+    assert 'text:data.text' in result and 'options:data.options' in result
     assert 'checkRetryTarget()' in result.partition('if (state.failed)')[0]
     assert 'checkRetryTarget()' in doc.partition('function invalidate() {')[2].partition('}')[0]
     assert 'invalidate()' in doc.partition('field.value = combined')[2].partition('}')[0]
     check = doc.partition('function checkRetryTarget() {')[2].partition('}')[0]
-    assert '$("#thread").value' in check and 'elements.until_thread_id.value' in check
+    assert '$("#thread").value' in check and 'cutoffFields.every' in check
     assert '$("#relogin").hidden = true' in check and 'retry.message' in check
 
 

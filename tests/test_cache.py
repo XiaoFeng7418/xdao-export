@@ -115,6 +115,183 @@ def build_three_page_api() -> FakeApi:
     )
 
 
+def post_limit_api() -> FakeApi:
+    return FakeApi({
+        page: make_page(7001, page, [make_reply(i) for i in ids], reply_count=6, page_count=3)
+        for page, ids in enumerate(((7002, 7003), (7005, 7006), (7007, 7008)), 1)
+    })
+
+
+@pytest.mark.parametrize('limits,expected,page', [
+    ({'until_floor': 1}, [7001], 1),
+    ({'until_post_id': 7001}, [7001], 1),
+    ({'until_floor': 3}, [7001, 7002, 7003], 1),
+    ({'until_post_id': 7004}, [7001, 7002, 7003], 2),
+    ({'until_floor': 4, 'until_post_id': 7008}, [7001, 7002, 7003, 7005], 2),
+    ({'until_floor': 6, 'until_post_id': 7005}, [7001, 7002, 7003, 7005], 2),
+    ({'until_post_id': 7006}, [7001, 7002, 7003, 7005, 7006], 2),
+])
+def test_post_limit_stops_without_prefetch(limits, expected, page):
+    api = post_limit_api()
+    progress = []
+    fetcher = CachedThreadFetcher(api, use_cache=False, page_workers=6,
+                                  page_progress=lambda done, total, stage: progress.append((done, total)))
+    result = fetcher.fetch('7001', **limits)
+    assert [p.id for p in result.posts] == expected
+    assert api.requests == [(7001, n) for n in range(1, page + 1)]
+    assert not result.truncated and not result.failed_pages and not result.retry_note
+    assert f'No.{expected[-1]}' in result.limit_note and f'第 {len(expected)} 楼' in result.limit_note
+    assert result.meta.pages == page and progress[-1] == (page, page)
+    assert result.new_posts == len(expected) and fetcher.page_workers == 6
+
+
+def test_post_limit_counts_unique_posts_and_does_not_shorten_cache(artifacts_dir, monkeypatch):
+    api = post_limit_api()
+    api.pages[2]['Replies'][:0] = [make_reply(7003), make_reply(7003)]
+    fetcher = CachedThreadFetcher(api, cache_dir=artifacts_dir, retry_delay=0)
+    limited = fetcher.fetch('7001', until_floor=4)
+    assert [p.id for p in limited.posts] == [7001, 7002, 7003, 7005]
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    assert cache.pages == 2 and cache.declared_pages == 3
+    assert cache.load_page(2)['posts'][-1]['id'] == 7006
+    api.requests.clear()
+    full = fetcher.fetch('7001')
+    assert [p.id for p in full.posts] == [7001, 7002, 7003, 7005, 7006, 7007, 7008]
+    assert api.requests == [(7001, 1), (7001, 3)] and not full.limit_note
+    reads = []
+    original_load = ThreadCache.load_page
+
+    def read(cache, number):
+        reads.append(number)
+        return original_load(cache, number)
+
+    monkeypatch.setattr(ThreadCache, 'load_page', read)
+    api.requests.clear()
+    again = fetcher.fetch('7001', until_post_id=7005, verify_cached=True)
+    assert api.requests == [(7001, 1)] and max(reads) == 2
+    assert again.posts == limited.posts and not again.truncated
+    assert ThreadCache.load(artifacts_dir, 7001).pages == 3
+    assert fetcher.fetch('7001').posts == full.posts
+    assert api.requests == [(7001, 1), (7001, 1)]
+
+
+@pytest.mark.parametrize('retry', [0, 1])
+def test_post_limit_waits_for_missing_page(monkeypatch, retry):
+    api = post_limit_api()
+    fetch = api.fetch_thread_page
+
+    def flaky(thread_id, page):
+        data = fetch(thread_id, page)
+        if page == 2 and len(api.requests) == 2:
+            raise XdaoError('断线')
+        return data
+
+    monkeypatch.setattr(api, 'fetch_thread_page', flaky)
+    result = CachedThreadFetcher(api, use_cache=False, retry_attempts=retry, retry_delay=0).fetch(
+        '7001', until_floor=4)
+    assert api.requests == [(7001, 1)] + [(7001, 2)] * (retry + 1)
+    assert result.posts[-1].id == (7005 if retry else 7003)
+    assert result.truncated == (not retry)
+    assert result.failed_pages == ([] if retry else [2])
+    assert ('补抓成功' if retry else '断线') in result.retry_note
+
+
+@pytest.mark.parametrize('floor,missing', [(4, False), (5, True)])
+def test_post_limit_checks_only_the_known_prefix_on_overlapping_pages(artifacts_dir, floor, missing):
+    api = post_limit_api()
+    fetcher = make_fetcher(api, artifacts_dir)
+    full = fetcher.fetch(7001)
+    api.pages[2]['Replies'] = [make_reply(7003), make_reply(7005)]
+    api.requests.clear()
+    result = fetcher.fetch(7001, refresh_pages=True, until_floor=floor)
+    assert result.truncated == missing and result.failed_pages == ([2] if missing else [])
+    assert [p.id for p in result.posts] == [p.id for p in full.posts[:3 if missing else 4]]
+    assert ('未达到' in result.limit_note) == missing
+    assert '页数上限' not in result.retry_note
+    if not missing:
+        assert api.requests == [(7001, 1), (7001, 2)]
+        assert fetcher.fetch(7001).posts == full.posts
+
+
+@pytest.mark.parametrize('total', [4, 5])
+def test_post_limit_never_counts_past_an_unconfirmed_former_tail(artifacts_dir, total):
+    api = FakeApi(long_thread_pages(3))
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=6)
+    fetcher.fetch(7001)
+    api.pages = long_thread_pages(total)
+    api.requests.clear()
+    complete = api.pages[3]['Replies']
+    api.pages[3]['Replies'] = complete[:13]
+    partial = fetcher.fetch(7001, until_floor=55)
+    assert partial.truncated and partial.failed_pages == [3] and '未达到' in partial.limit_note
+    assert [p.id for p in partial.posts] == [7001, *range(8000, 8038)]
+    assert '页数上限' not in partial.retry_note and max(p for _, p in api.requests) <= 4
+    api.pages[3]['Replies'] = complete
+    api.requests.clear()
+    fixed = fetcher.fetch(7001, until_floor=55)
+    assert [p.id for p in fixed.posts] == [7001, *range(8000, 8054)]
+    assert not fixed.truncated and api.requests == [(7001, 1), (7001, 3)]
+
+
+def test_post_limit_after_page_100_skips_later_pages_even_with_six_workers():
+    api = FakeApi(long_thread_pages())
+    result = CachedThreadFetcher(api, use_cache=False, page_workers=6).fetch(7001, until_floor=1902)
+    assert api.requests == [(7001, i) for i in range(1, 102)]
+    assert result.posts[-1].id == 9900 and len(result.posts) == 1902 and not result.truncated
+
+
+def test_post_limit_uses_known_prefix_when_homepage_underreports(artifacts_dir):
+    api = FakeApi(long_thread_pages())
+    fetcher = make_fetcher(api, artifacts_dir, page_workers=1)
+    full = fetcher.fetch(7001)
+    cache = ThreadCache.load(artifacts_dir, 7001)
+    snapshot = cache.path.read_bytes(), cache.load_page(1)
+    api.pages[1]['PageCount'] = 100
+    api.requests.clear()
+
+    prefix = fetcher.fetch(7001, until_floor=120)
+    assert prefix.posts == full.posts[:120] and not prefix.truncated
+    assert api.requests == [(7001, 1)]
+
+    short = fetcher.fetch(7001, until_floor=1902)
+    assert short.truncated and short.posts == full.posts[:1901]
+    assert all(s in short.retry_note for s in ('100', '104', '不一致'))
+    assert '页数上限' not in short.retry_note and '未达到' in short.limit_note
+    assert api.requests == [(7001, 1), (7001, 1)]
+    assert (cache.path.read_bytes(), cache.load_page(1)) == snapshot
+
+    with pytest.raises(XdaoError, match='首页只显示 100 页'):
+        fetcher.fetch(7001)
+    api.pages[1]['PageCount'] = 104
+    api.requests.clear()
+    assert fetcher.fetch(7001).posts == full.posts and api.requests == [(7001, 1)]
+
+
+def test_post_limit_ignores_page_count_disagreement_after_reaching_target():
+    api = FakeApi(long_thread_pages())
+    api.pages[1]['PageCount'] = 100
+    fetcher = CachedThreadFetcher(api, use_cache=False, page_workers=6)
+    prefix = fetcher.fetch(7001, until_floor=120)
+    assert [p.id for p in prefix.posts] == [7001, *range(8000, 8119)]
+    assert not prefix.truncated and api.requests == [(7001, n) for n in range(1, 8)]
+
+    api.requests.clear()
+    short = fetcher.fetch(7001, until_floor=1902)
+    assert short.truncated and len(short.posts) == 1901 and '未达到' in short.limit_note
+    assert all(s in short.retry_note for s in ('100', '104', '不一致'))
+    assert api.requests == [(7001, n) for n in range(1, 101)]
+
+
+def test_post_limit_distinguishes_short_thread_from_page_cap():
+    fetcher = CachedThreadFetcher(post_limit_api(), use_cache=False)
+    capped = fetcher.fetch('7001', max_pages=1, until_floor=5)
+    assert capped.truncated and '页数上限' in capped.retry_note and '未达到' in capped.limit_note
+    short = fetcher.fetch('7001', until_post_id=7010)
+    assert not short.truncated and short.posts[-1].id == 7008 and '未达到' in short.limit_note
+    with pytest.raises(XdaoError, match='截止回复号'):
+        fetcher.fetch('7001', until_post_id=6999)
+
+
 # 串号解析
 
 

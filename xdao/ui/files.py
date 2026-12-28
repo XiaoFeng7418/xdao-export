@@ -9,6 +9,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from ..cache import filter_until_thread_id
+from ..post_limit import PostLimit, parse_post_limit
 from ..sites import get_site_adapter, resolve_thread_ref
 from ..sites.base import normalized_page
 from .cache_files import CacheReport, check_cache_dir, clear_download_cache, estimate_cache
@@ -285,6 +286,10 @@ class FileActions:
             messagebox.showwarning("提示", "无法识别第一项的串号。")
             return
 
+        limit = PostLimit(
+            until_floor=parse_post_limit(self.until_floor_var.get(), floor=True),
+            until_post_id=parse_post_limit(self.until_post_id_var.get(), floor=False),
+        )
         self.apply_settings_to_client()
         client = self.client
         adapter = get_site_adapter(ref.site)
@@ -294,7 +299,7 @@ class FileActions:
             try:
                 payload = adapter.fetch_page(client, ref.thread_id, 1)
                 adapter.raise_for_error(payload, ref.thread_id)
-                self._cookie_queue.put(("ok", normalized_page(payload).posts))
+                self._cookie_queue.put(("ok", limit.select(normalized_page(payload).posts)))
             except Exception as exc:
                 self._cookie_queue.put(("fail", str(exc)))
 

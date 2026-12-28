@@ -69,6 +69,8 @@ _CONSOLE_HINT_FLAGS = {
     "--watch-export",
     "--interval",
     "--input",
+    "--until-floor",
+    "--until-post",
     "--verify-cached",
     "--pdfdiag",
     "--pdf-paper",
@@ -299,6 +301,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="串号",
         help="只导出串号不超过此上限的串（含上限），保留清单顺序",
+    )
+    parser.add_argument(
+        "--until-floor",
+        default=None,
+        metavar="楼层",
+        help="每串导出到指定楼层（含该楼，主帖为第 1 楼），填 0 取消。限楼时不能用 --watch。",
+    )
+    parser.add_argument(
+        "--until-post",
+        default=None,
+        metavar="回复号",
+        help="每串导出到指定回复号（含该回复，如 No.50577215），填 0 取消。限楼时不能用 --watch。",
     )
     parser.add_argument(
         "--font-size",
@@ -616,6 +630,27 @@ def _effective_until(args: argparse.Namespace, settings) -> int | None:
     return parse_thread_id(until_thread_text(raw))
 
 
+def _effective_post_limits(args: argparse.Namespace, settings):
+    """普通导出逐项沿用配置。监控要持续追踪新回复，忽略已保存的截止位置。"""
+    from xdao.post_limit import PostLimit, parse_post_limit
+
+    def pick(raw, key: str, flag: str) -> int:
+        if raw is None:
+            raw = 0 if args.watch else getattr(settings, key, 0)
+        try:
+            value = parse_post_limit(raw, floor=key == "until_floor")
+        except ValueError as exc:
+            raise ValueError(f"{flag} 参数有误。{exc}") from exc
+        if args.watch and value:
+            raise ValueError(f"监控需要持续检查新回复，请移除 {flag} 或取消 --watch。")
+        return value
+
+    return PostLimit(
+        until_floor=pick(args.until_floor, "until_floor", "--until-floor"),
+        until_post_id=pick(args.until_post, "until_post_id", "--until-post"),
+    )
+
+
 def _collect_hashes(raw: str | None) -> list[str]:
     if not raw:
         return []
@@ -708,6 +743,7 @@ def run_cli(args: argparse.Namespace) -> int:
     )
     from xdao.exporters import EXPORTERS, ThreadData, choose_writable_dir, create_exporter
     from xdao.human import duration as human_duration
+    from xdao.post_limit import limit_suffix, post_limit_kwargs
     from xdao.settings import AppSettings
     from xdao.watcher import WatchTarget, check_once, notify_result, watch_forever
 
@@ -723,6 +759,11 @@ def run_cli(args: argparse.Namespace) -> int:
         until_thread_id = _effective_until(args, settings)
     except ValueError as exc:
         print(f"--until 参数有误。{exc}", file=sys.stderr)
+        return 2
+    try:
+        limits = _effective_post_limits(args, settings)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
     font_size = _effective_font_size(args, settings)
     page_workers = _effective_page_workers(args, settings)
@@ -833,6 +874,12 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"注意：{cache_note}")
     # 输出配置和命令行合并后实际生效的范围，避免误将限页结果视为全串。
     range_text = f"默认最多 {SAFETY_MAX_PAGES} 页" if max_pages <= 0 else f"最多 {max_pages} 页"
+    if limits.until_floor:
+        range_text += f"，截止楼层 {limits.until_floor}（主帖为第 1 楼）"
+    if limits.until_post_id:
+        range_text += f"，截止回复号 No.{limits.until_post_id}"
+    if limits:
+        range_text += "，逐页抓取，含截止楼，先到即停"
     if until_thread_id is None:
         until_text = "串号不限"
     else:
@@ -975,7 +1022,7 @@ def run_cli(args: argparse.Namespace) -> int:
         try:
             # 抓取器返回实际页数和中断原因，据此区分按上限完成和意外缺页。
             result = fetcher.fetch(
-                raw, max_pages=max_pages, verify_cached=args.verify, site=site
+                raw, max_pages=max_pages, verify_cached=args.verify, site=site, **post_limit_kwargs(limits)
             )
             limited = reached_requested_limit(result, max_pages)
             missing = "" if limited else incomplete_note(result)
@@ -986,6 +1033,7 @@ def run_cli(args: argparse.Namespace) -> int:
                 posts=list(result.posts),
                 site=getattr(result.meta, "site", "xdao"),
                 has_failed_pages=bool(missing),
+                limit_suffix=limit_suffix(limits),
             )
             report = ReportEntry.for_thread(
                 thread, scope, hashes, note=missing,
@@ -994,6 +1042,9 @@ def run_cli(args: argparse.Namespace) -> int:
             summary = f"    {report.post_summary} · {result.reason}"
             print(summary)
             log_lines.append(summary)
+            if note := getattr(result, "limit_note", ""):
+                print(f"    {note}")
+                log_lines.append(f"    {note}")
             if limited:
                 limited_note = f"    已按设置抓取前 {max_pages} 页。"
                 print(limited_note)

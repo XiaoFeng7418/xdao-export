@@ -60,8 +60,13 @@
           <summary data-icon="sliders"><span>高级选项</span><span class="spacer" id="activeOptions"></span><i data-icon="down"></i></summary>
           <div class="stack">
             <div class="pair">
+              <label>截止楼层<input type="text" inputmode="numeric" name="until_floor" placeholder="例如 120" aria-describedby="postLimitHelp"></label>
+              <label>截止回复号<input type="text" inputmode="numeric" name="until_post_id" placeholder="例如 No.12345678" aria-describedby="postLimitHelp"></label>
+            </div>
+            <small id="postLimitHelp">主帖算第 1 楼。每串导出到指定楼层或回复号，包含该楼，再按作者筛选。两项都填时先到先停，留空或填 0 不限。</small>
+            <div class="pair">
               <label>每串最多页数<input type="text" inputmode="numeric" name="max_pages" data-limit="1000000" value="0" placeholder="默认 {{max_pages}} 页"></label>
-              <label>截止串号<input name="until_thread_id" placeholder="含该串，跳过更大串号"></label>
+              <label>截止串号（仅筛清单）<input name="until_thread_id" placeholder="含该串，跳过更大串号"></label>
             </div>
             <small>页数留空或填 0 时，每串最多抓取 {{max_pages}} 页，含首页。</small>
             <label>作者筛选<input name="include_hashes" maxlength="4096" placeholder="饼干用空格或逗号分隔，优先于导出范围"></label>
@@ -157,6 +162,7 @@
           <div class="row"><button type="button" id="loadWatch" class="quiet" data-icon="import">导入</button><button type="button" id="saveWatch" class="quiet" data-icon="download">导出</button></div>
         </div>
         <ul id="targets"></ul>
+        <small>监控不使用截止楼层和截止回复号。</small>
         <div class="pair">
           <label>检查间隔（秒）<input name="watch_interval" type="number" min="15" required value="300"></label>
           <label>通知间隔（秒）<input name="notify_interval" type="number" min="1" required value="900"></label>

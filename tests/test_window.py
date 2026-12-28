@@ -404,6 +404,20 @@ def test_collapsed_range_summary_shows_page_limit_and_errors(app: gui.App) -> No
     assert "最多 0 页" not in app._advanced_toggle_var.get() and "已启用" not in app._advanced_toggle_var.get()
 
 
+def test_post_limit_summary_and_inputs_survive_theme_change(app: gui.App) -> None:
+    app.until_floor_var.set("#3210")
+    assert "#3210" in app._advanced_toggle_var.get()
+    app.until_floor_var.set("")
+    app.until_post_id_var.set("No.12345678")
+    assert "No.12345678" in app._advanced_toggle_var.get()
+    app.until_floor_var.set("#3210")
+    app.toggle_advanced_options()
+    app.switch_theme("dark", persist=False)
+    _settle(app)
+    assert app.until_floor_entry.get() == "#3210" and app.until_post_id_entry.get() == "No.12345678"
+    assert "主帖" in app.range_hint.cget("text") and "先到先停" in app.range_hint.cget("text")
+
+
 def test_settings_focus_follows_keyboard_traversal(compact_app: gui.App) -> None:
     app = compact_app
     canvas = scroll_canvas(app)
@@ -431,7 +445,10 @@ def test_form_reflows_at_large_system_and_app_scale(app: gui.App, system_scale: 
         root.geometry("984x688")
         app.toggle_advanced_options()
         _settle(app)
-        for widget in (app.status_pill, app.format_box, app.image_mode_box, app._font_scale_box):
+        for widget in (
+            app.status_pill, app.format_box, app.image_mode_box, app._font_scale_box,
+            app.until_floor_entry, app.until_post_id_entry,
+        ):
             assert widget.winfo_ismapped(), widget
             assert widget.winfo_width() >= widget.winfo_reqwidth(), widget
         assert app.image_mode_box.winfo_rooty() > app.format_box.winfo_rooty()

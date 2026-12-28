@@ -321,6 +321,79 @@ def test_preview_caps_data_and_filters_author_without_renumbering(desktop, monke
     assert data['posts'][0]['floor'] == 2 and len(data['posts'][0]['text']) == 4001
 
 
+@pytest.fixture
+def post_limit_api(monkeypatch):
+    from tests.test_cache import post_limit_api as make_api
+
+    api = make_api()
+    monkeypatch.setattr(tasks, 'make_client', lambda settings: api)
+    return api
+
+
+@pytest.mark.parametrize('limit', [{'until_floor': 2}, {'until_post_id': 'No.7002'}])
+def test_preview_applies_post_limit_before_filtering_authors(desktop, post_limit_api, limit):
+    result(desktop, 'preview', text='7001', options=dict(limit, include_hashes='userA'))
+    data = join(desktop)['preview']
+    assert post_limit_api.requests == [(7001, 1)]
+    assert data['matched'] == 1
+    assert [(p['floor'], p['id'], p['text']) for p in data['posts']] == [(2, '7002', '回复 7002')]
+    assert not desktop.settings.config_path.exists()
+
+
+def test_post_limit_keeps_large_reply_number_exact_in_web_form(desktop):
+    value = 2**53 + 1
+    desktop.settings.until_post_id = value
+    data = result(desktop, 'init')['settings']
+    assert data['until_post_id'] == str(value)
+    restored = options.validated(desktop.settings, {'until_post_id': data['until_post_id']}, options.EXPORT)
+    assert restored.until_post_id == value
+
+
+@pytest.mark.parametrize('floor,post_id', [('#4', ''), ('', 'No.7005'), (4, 7007), (6, 7005)])
+def test_export_stops_at_first_post_limit_and_can_resume_full_export(desktop, post_limit_api, floor, post_id):
+    desktop.settings.page_workers = 4
+    opts = dict(format_key='txt', filename_template='{id}', use_cache=False, until_thread_id='7001')
+    result(desktop, 'export', text='7002\n7001', options=dict(opts, until_floor=floor, until_post_id=post_id))
+    state = join(desktop)
+    assert state['done'] == state['total'] == 1 and not state['failed'] and not state['incomplete'], state
+    assert '第 4 楼' in state['message'] and 'No.7005' in state['message']
+    assert post_limit_api.requests == [(7001, 1), (7001, 2)]
+    assert desktop.settings.page_workers == 4
+    limited, = desktop.directory.glob('*.txt')
+    text = limited.read_text(encoding='utf-8')
+    assert '楼层数：4' in text and '回复 7005' in text and '回复 7006' not in text
+    assert not list(desktop.directory.glob('导出报告-*.txt'))
+
+    post_limit_api.requests.clear()
+    result(desktop, 'export', text='7001', options=dict(opts, until_floor='', until_post_id='0'))
+    assert not join(desktop)['failed']
+    assert sorted(post_limit_api.requests) == [(7001, 1), (7001, 2), (7001, 3)]
+    full = desktop.directory / '7001.txt'
+    assert '回复 7008' in full.read_text(encoding='utf-8')
+    assert limited != full and limited.read_text(encoding='utf-8') == text
+    saved = result(desktop, 'init')['settings']
+    assert saved['until_floor'] == saved['until_post_id'] == 0
+
+
+def test_missing_post_limit_reports_the_actual_final_floor(desktop, post_limit_api):
+    result(desktop, 'export', text='7001', options=dict(format_key='txt', use_cache=False, until_post_id='No.7004'))
+    state = join(desktop)
+    assert not state['failed'] and not state['incomplete']
+    assert '未找到' in state['message'] and '第 3 楼' in state['message'] and 'No.7003' in state['message']
+    assert post_limit_api.requests == [(7001, 1), (7001, 2)]
+    limited, = desktop.directory.glob('*.txt')
+    text = limited.read_text(encoding='utf-8')
+    assert '回复 7003' in text and '回复 7005' not in text
+
+
+@pytest.mark.parametrize('field', ['until_floor', 'until_post_id'])
+@pytest.mark.parametrize('value', [-1, '2.5', '1e3', True])
+def test_invalid_post_limit_identifies_field_without_starting_export(desktop, post_limit_api, field, value):
+    reply = desktop.command('export', dict(text='7001', options={field: value}))
+    assert reply.get('error') and reply.get('field') == field
+    assert desktop.task is None and not post_limit_api.requests and not desktop.settings.config_path.exists()
+
+
 @pytest.mark.parametrize(('fmt', 'extension'), [('html', 'html'), ('txt', 'txt'), ('markdown', 'md'), ('epub', 'epub')])
 def test_real_offline_export_and_inclusive_cutoff(desktop, monkeypatch, fmt, extension):
     monkeypatch.setattr(tasks.CachedThreadFetcher, 'fetch', fetched)
@@ -662,6 +735,16 @@ def test_watch_list_cutoff_filters_only_new_entries(desktop):
     assert len(state['targets']) == 4
     saved = json.loads(desktop.settings.config_path.read_text(encoding='utf-8'))
     assert [t['url_or_id'] for t in saved['watch_targets']] == ['1009', '1001', '1000', 'https://bog.ac/t/1001']
+
+
+def test_watch_list_warns_and_ignores_post_limits(desktop):
+    state = result(desktop, 'add', text='7001\n7002', options={
+        'until_floor': '#4', 'until_post_id': 'No.7004', 'until_thread_id': '7001',
+    })
+    assert '监控不使用' in state['note'] and '截止楼层' in state['note'] and '截止回复号' in state['note']
+    target, = desktop.settings.watch_targets
+    assert target['url_or_id'] == '7001'
+    assert 'until_floor' not in target and 'until_post_id' not in target
 
 
 @pytest.mark.parametrize('raw', ['1001.5', '1001页', 'https://bog.ac/t/1001.5', '-1', '1' * 4097])

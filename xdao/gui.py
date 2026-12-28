@@ -50,6 +50,7 @@ from .paths import (
     choose_writable_dir as choose_writable_dir,
     ensure_writable as ensure_writable,
 )
+from .post_limit import parse_post_limit
 from .settings import (
     EXPORT_FONT_SIZE_MAX as EXPORT_FONT_SIZE_MAX,
     EXPORT_FONT_SIZE_MIN as EXPORT_FONT_SIZE_MIN,
@@ -133,7 +134,8 @@ def __getattr__(name: str) -> str:
 
 # 截止按串号大小判断，与清单行号无关。
 MAX_PAGES_HINT = f"留空或填 0，最多 {SAFETY_MAX_PAGES} 页。"
-UNTIL_THREAD_ID_HINT = "含截止串号，跳过更大的串号。"
+UNTIL_THREAD_ID_HINT = "串号只筛清单，含截止串号，跳过更大的串号。"
+POST_LIMIT_HINT = "主帖算第 1 楼。每串按楼层（#）或回复号（No.）截止，含目标，先到先停。留空或填 0 不限。"
 MAX_PAGES_UNIT = "页"
 UNTIL_THREAD_ID_UNIT = "（含该串）"
 #: 支持选择图片处理方式的格式。TXT 不提供此选项。
@@ -1282,9 +1284,10 @@ class App(
         # 抓取和导出共用当前批次的取消信号。
         self._export_stop: threading.Event | None = None
         self._last_failed: list[str] = []
-        # 配置了指定饼干、页数上限或截止串号时展开筛选区。更换主题或字号时保留当前状态。
+        # 有筛选条件时展开筛选区。更换主题或字号时保留当前状态。
         self._advanced_options_open = bool(
             self.settings.include_hashes or self.settings.max_pages or self.settings.until_thread_id
+            or self.settings.until_floor or self.settings.until_post_id
         )
         self._error_cursor = "1.0"
         # 保留本次实际使用的导出目录，供完成提示显示。
@@ -1403,7 +1406,13 @@ class App(
             field = "max_pages_entry"
             pages = self.max_pages_limit()
             field = "until_thread_entry"
-            return pages, self.until_thread_id()
+            until = self.until_thread_id()
+            if parent is None:  # 添加监控时只检查清单和页数限制。
+                field = "until_floor_entry"
+                parse_post_limit(self.until_floor_var.get(), floor=True)
+                field = "until_post_id_entry"
+                parse_post_limit(self.until_post_id_var.get(), floor=False)
+            return pages, until
         except ValueError as exc:
             message = str(exc)
         if parent is not None:
@@ -1430,6 +1439,10 @@ class App(
             self.settings.max_pages = self.max_pages_limit()
         with suppress(ValueError):
             self.settings.until_thread_id = _until_thread_text(self.until_thread_var.get())
+        with suppress(ValueError):
+            self.settings.until_floor = parse_post_limit(self.until_floor_var.get(), floor=True)
+        with suppress(ValueError):
+            self.settings.until_post_id = parse_post_limit(self.until_post_id_var.get(), floor=False)
         self.save_settings()
 
     def persist_watch_targets(self) -> bool:

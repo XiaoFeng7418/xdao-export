@@ -407,6 +407,8 @@ def test_needs_console_only_for_command_line_usage():
     for flag in ("--watch", "--no-notify", "--watch-import", "--watch-import-replace", "--watch-export"):
         assert _needs_console([flag]) is True
     assert _needs_console(["--cache-dir=D:\\x"]) is True
+    assert _needs_console(["--until-floor=3"]) is True
+    assert _needs_console(["--until-post", "7001"]) is True
 
 
 def test_attach_parent_console_is_skipped_outside_frozen_build(monkeypatch):
@@ -1314,7 +1316,7 @@ def test_offline_with_check_update_is_refused(monkeypatch, capsys):
     assert "不能一起用" in capsys.readouterr().err
 
 
-# --max-pages 与 --until 导出范围
+# 页数、清单串号与串内截止位置
 
 
 def test_parser_max_pages_accepts_zero_and_rejects_junk():
@@ -1346,6 +1348,8 @@ def test_help_says_the_cutoff_thread_is_included(capsys):
     assert "--max-pages" in out
     assert "--until" in out
     assert "含上限" in out
+    assert "--until-floor" in out and "含该楼" in out
+    assert "--until-post" in out and "含该回复" in out
 
 
 @pytest.mark.parametrize("raw", ["7001.5", "7001页", "https://bog.ac/t/7001.5", "-1"])
@@ -1357,6 +1361,85 @@ def test_invalid_cutoff_stops_before_export(out_dir, monkeypatch, capsys, raw):
     assert main(["7001", "7002", "--until", raw, "-o", str(out_dir)]) == 2
     assert "--until" in capsys.readouterr().err
     assert not calls and not list(out_dir.iterdir())
+
+
+@pytest.mark.parametrize("flag, value, extra", [
+    ("--until-floor", "2.5", []),
+    ("--until-post", "No.bad", []),
+    ("--until-floor", "-1", []),
+    ("--until-post", "-1", []),
+    ("--until-floor", "1", ["--watch"]),
+    ("--until-post", "7002", ["--watch"]),
+])
+def test_invalid_post_limit_stops_before_io(artifacts_dir, monkeypatch, capsys, flag, value, extra):
+    patch_offline(monkeypatch)
+    output = artifacts_dir / "unused"
+    args = ["--input", str(artifacts_dir / "missing.txt"), "-o", str(output)]
+    assert main([*args, flag, value, *extra]) == 2
+    error = capsys.readouterr().err
+    assert flag in error and not output.exists()
+    if extra:
+        assert "--watch" in error
+
+
+@pytest.mark.parametrize("flags, expected", [
+    ([], {"until_floor": 12, "until_post_id": 7010}),
+    (["--until-floor", "#4"], {"until_floor": 4, "until_post_id": 7010}),
+    (["--until-floor", "0", "--until-post", "No.7009"], {"until_post_id": 7009}),
+    (["--until-post", ""], {"until_floor": 12}),
+    (["--until-floor", "", "--until-post", "0"], {}),
+])
+def test_post_limits_apply_per_thread_and_override_saved_fields(artifacts_dir, monkeypatch, flags, expected):
+    exporters, cache = patch_offline(monkeypatch)
+    settings = OfflineSettings()
+    settings.until_floor, settings.until_post_id = 12, 7010
+    monkeypatch.setattr(OfflineSettings, "load", lambda: settings)
+    fetcher, calls = make_recording_fetcher()
+    monkeypatch.setattr(cache, "CachedThreadFetcher", fetcher)
+    monkeypatch.setattr(exporters, "create_exporter", make_writing_exporter())
+    assert main(["7003", "7005", "7001", "--until", "7003", "-o", str(artifacts_dir), *flags]) == 0
+    assert [url for url, _ in calls] == ["7003", "7001"]
+    for _, kwargs in calls:
+        assert {k: v for k, v in kwargs.items() if k.startswith("until_")} == expected
+    assert (settings.until_floor, settings.until_post_id) == (12, 7010)
+
+
+@pytest.mark.parametrize("flags, label", [
+    (["--until-floor", "#4"], "截止楼层 4"),
+    (["--until-post", "No.7004"], "截止回复号 No.7004"),
+])
+def test_post_limit_stops_mid_page_before_author_filter(artifacts_dir, monkeypatch, capsys, flags, label):
+    """使用真实抓取器和 TXT 导出器，确保只保存截止楼和之前的匹配发言。"""
+    patch_offline(monkeypatch)
+    pages = []
+
+    def fetch_page(self, thread_id, page):
+        pages.append(page)
+        replies = [
+            {"id": thread_id + i, "user_hash": "PO" if i >= 3 else "other", "content": f"回复正文{i}"}
+            for i in (page * 2 - 1, page * 2)
+        ]
+        return {
+            "_normalized_page": 1, "id": thread_id, "po_hash": "PO", "title": "测试串",
+            "ReplyCount": 6, "PageCount": 3,
+            "posts": [{"id": thread_id, "user_hash": "PO", "content": "主帖正文"}, *replies],
+        }
+
+    monkeypatch.setattr(OfflineClient, "fetch_thread_page", fetch_page, raising=False)
+    full = artifacts_dir / "测试串.txt"
+    full.write_text("已有全串", encoding="utf-8")
+    args = ["7001", "-f", "txt", "-o", str(artifacts_dir), "--scope", "po", "--page-workers", "4"]
+    assert main([*args, *flags, "--fail-on-partial"]) == 0
+    assert pages == [1, 2]
+    assert full.read_text(encoding="utf-8") == "已有全串"
+    limited, = [path for path in artifacts_dir.glob("*.txt") if path != full]
+    assert "未完整" not in limited.name
+    content = limited.read_text(encoding="utf-8")
+    assert "主帖正文" in content and "回复正文3" in content
+    assert "回复正文1" not in content and "回复正文2" not in content and "回复正文4" not in content
+    for text in (capsys.readouterr().out, (artifacts_dir / "xdao-export.log").read_text(encoding="utf-8")):
+        assert label in text and "逐页抓取" in text
+        assert "第 4 楼" in text and "No.7004" in text
 
 
 def test_until_keeps_the_cutoff_thread_and_skips_the_rest(out_dir, monkeypatch, capsys):
@@ -1708,15 +1791,17 @@ def test_reexport_replaces_an_old_txt_only_when_requested(out_dir, monkeypatch):
     assert main(args) == 0
     assert (old.read_bytes(), old.stat().st_mtime_ns) == original
     settings.until_thread_id = "7001"
+    settings.until_floor, settings.until_post_id = 3, 50577215
     assert main([*args, "--scope", "all", "--no-hashes", "--until", "0", "--max-pages", "0",
-                 "--use-cache", "--no-skip-existing"]) == 0
+                 "--until-floor", "0", "--until-post", "0", "--use-cache", "--no-skip-existing"]) == 0
     content = old.read_text(encoding="utf-8")
     assert "主帖正文" in content and "第一百零一页的回复" in content and "旧版" not in content
     assert settings.skip_existing and settings.until_thread_id == "7001" and settings.scope == "po"
+    assert settings.until_floor == 3 and settings.until_post_id == 50577215
     assert settings.parse_hashes() == ["saved"] and not settings.use_cache
 
 
-def test_reexport_filters_apply_to_both_watch_phases(out_dir, monkeypatch):
+def test_reexport_filters_apply_to_both_watch_phases(out_dir, monkeypatch, capsys):
     from xdao import watcher
 
     patch_offline(monkeypatch)
@@ -1724,6 +1809,7 @@ def test_reexport_filters_apply_to_both_watch_phases(out_dir, monkeypatch):
     settings.scope = "po"
     settings.max_pages = 100
     settings.until_thread_id = "7001"
+    settings.until_floor, settings.until_post_id = 3, 50577215
     settings.parse_hashes = lambda: ["saved"]
     monkeypatch.setattr(OfflineSettings, "load", lambda: settings)
     seen = []
@@ -1739,6 +1825,8 @@ def test_reexport_filters_apply_to_both_watch_phases(out_dir, monkeypatch):
     assert main(["50000001", "--watch", "-o", str(out_dir), "--scope", "all", "--no-hashes",
                  "--until", "0", "--max-pages", "0", "--use-cache"]) == 0
     assert seen == [("all", [], 0, True)] * 2
+    output = capsys.readouterr().out
+    assert "截止楼层" not in output and "截止回复号" not in output
 
 
 def test_skip_existing_flag_reaches_the_exporter(out_dir, monkeypatch):

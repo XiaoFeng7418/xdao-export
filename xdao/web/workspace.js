@@ -1,8 +1,9 @@
+const cutoffFields = ["until_thread_id","until_floor","until_post_id"];
 async function request(action, data = {}) {
   const reply = await window.pywebview.api.desktop(action, data);
   if (reply.error) {
-    const cutoff = $("#export").elements.until_thread_id;
-    if (reply.field === "until_thread_id" && cutoff.value === data.options?.until_thread_id) {
+    const cutoff = cutoffFields.includes(reply.field) && $("#export").elements[reply.field];
+    if (cutoff && cutoff.value === data.options?.[reply.field]) {
       cutoff.setCustomValidity(reply.error);
       showActiveOptions();
       focusRange(cutoff);
@@ -35,6 +36,7 @@ function populate(form, prefs) {
     const value = prefs[input.name];
     if (input.type === "checkbox") input.checked = value;
     else if (input.type === "radio") input.checked = input.value === value;
+    else if (cutoffFields.includes(input.name) && String(value) === "0") input.value = "";
     else input.value = value;
   }
 }
@@ -101,7 +103,8 @@ let retry = null;
 let currentTaskId = null;
 function checkRetryTarget() {
   if (!retry) return;
-  if (retry.text === $("#thread").value && retry.cutoff === $("#export").elements.until_thread_id.value) return;
+  const fields = $("#export").elements;
+  if (retry.text === $("#thread").value && cutoffFields.every(name => retry.options[name] === fields[name].value)) return;
   $("#relogin").hidden = true;
   $("output").textContent = "上次导出 · " + retry.message;
   retry = null;
@@ -211,7 +214,7 @@ async function start(kind) {
       }
       if (!state.running) {
         if (kind === "export" && state.suggest_login && !state.cancelled && !state.failed) {
-          retry = {text:data.text,cutoff:data.options.until_thread_id,message:state.message};
+          retry = {text:data.text,options:data.options,message:state.message};
           $("#relogin").hidden = false;
           checkRetryTarget();
         }
@@ -264,7 +267,7 @@ async function connect() {
   $("#version").textContent = `X岛串导出 · v${initial.version}`;
   showAccount();
   $("#thread").oninput = invalidate;
-  for (const name of ["scope","include_hashes","until_thread_id"]) $(`[name=${name}]`).oninput = invalidate;
+  for (const name of ["scope","include_hashes",...cutoffFields]) $(`[name=${name}]`).oninput = invalidate;
   $("#preferences").onclose = () => populate("#prefs",{...prefs,appearance:mode});
   $("#level").onchange = () => all("#logs li").forEach(filterLog);
   bind("clear",() => $("#logs").replaceChildren());
