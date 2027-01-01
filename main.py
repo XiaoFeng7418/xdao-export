@@ -439,7 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cookie",
         default=None,
         metavar="userhash",
-        help="直接用饼干登录，不读取本机配置",
+        help="本次使用指定饼干，其余偏好仍读取本机配置",
     )
     parser.add_argument(
         "--watch",
