@@ -639,11 +639,72 @@ class CachedThreadFetcher:
         return (len(current) == count and self._post_limit.reached(count + 1, current[-1])
                 and current == [i for ids in cache.page_replies for i in ids][:count])
 
+    def _read_orphan_pages(
+        self, cache: ThreadCache, first: dict, requested_pages: int, *, verify_cached: bool = False,
+    ) -> dict[int, dict]:
+        """首次抓取中断可能尚未保存索引，只续用同一分页快照的连续归一化页。"""
+        cached = {}
+        replies = self._adapter.reply_count(first)
+        pages = self._adapter.page_count(first)
+        original = (self._reply_sources, self._reply_pages, self._seen_posts, self._requested_pages)
+        # 整体校验通过前，扫描不能影响后续补抓的去重和截止位置。
+        self._reply_sources = self._reply_sources.copy()
+        self._reply_pages = self._reply_pages.copy()
+        self._seen_posts = self._seen_posts.copy()
+        try:
+            for number in range(2, requested_pages + 1):
+                check_cancel(self.stop)
+                payload = cache.load_page(number)
+                if not payload or payload.get("_normalized_page") != 1:
+                    break
+                posts = payload.get("posts")
+                # 原始旧缓存未记录请求页号，无法确认文件名对应的分页顺序。
+                if (not isinstance(posts, list) or len(posts) <= 1
+                        or any(not isinstance(post, dict) or post.get("page") != number for post in posts)
+                        or self._adapter.reply_count(payload) != replies
+                        or self._adapter.page_count(payload) != pages):
+                    break
+                try:
+                    self._adapter.raise_for_error(payload, cache.thread_id)
+                    parsed = self._adapter.parse_thread_page(payload, number)
+                except (XdaoError, TypeError, ValueError, KeyError):
+                    break
+                if (not parsed["posts"] or parsed["posts"][0].id != cache.thread_id
+                        or self._incomplete_tail(number, payload, first)
+                        or self._record_replies(number, payload) is not None):
+                    break
+                cached.setdefault(1, first)
+                cached[number] = payload
+                if self._at_post_limit(number, payload):
+                    break
+            previous = self._previous_export
+            if (cached and previous and previous.visible_replies is not None
+                    and replies >= previous.replies and self._requested_pages >= previous.pages):
+                prefix = {i for i, page in self._reply_sources.items() if page <= previous.pages}
+                floors = {str(i) for i in self._reply_sources} | {str(cache.thread_id)}
+                # 孤立页缺少索引，无法确认旧范围时刷新所选页面。
+                if (max(cached) < previous.pages or len(prefix) < previous.visible_replies
+                        or (self._requested_pages == pages and previous.floor_ids
+                            and previous.missing_floors(replies, floors))):
+                    cached.clear()
+            if verify_cached:
+                cached.pop(pages, None)
+        finally:
+            self._reply_sources, self._reply_pages, self._seen_posts, self._requested_pages = original
+        for number, payload in cached.items():
+            if number > 1:
+                self._record_replies(number, payload)
+                self._at_post_limit(number, payload)
+                self._report_pages(number, "cache")
+        return cached
+
     def _read_cached_pages(
         self, cache: ThreadCache, first: dict, pages: int, requested_pages: int,
-        *, refresh_pages: bool = False,
+        *, refresh_pages: bool = False, verify_cached: bool = False,
     ) -> dict[int, dict]:
         """读取所选范围内的有效缓存。保留失效文件，待补抓成功后再替换。"""
+        if not cache.pages and not cache.reply_count and not refresh_pages:
+            return self._read_orphan_pages(cache, first, requested_pages, verify_cached=verify_cached)
         replies = self._adapter.reply_count(first)
         if cache.pages > pages or cache.reply_count > replies:
             # 删帖可能使后面的回复整体前移，即使本次只导首页也要作废旧的连续范围。
@@ -840,7 +901,8 @@ class CachedThreadFetcher:
         self._report_pages(1, "fetch")
         self._growth_page, usual_size, self._growth_gap = self._growing_tail(cache, page_count, reply_count)
         cached_pages = self._read_cached_pages(
-            cache, first, page_count, self._requested_pages, refresh_pages=refresh_pages,
+            cache, first, page_count, self._requested_pages,
+            refresh_pages=refresh_pages, verify_cached=verify_cached,
         ) if self.use_cache else {}
         requested_pages = self._requested_pages
         if cached_pages and len(cached_pages) == requested_pages and cache.reply_count == reply_count:
@@ -1319,6 +1381,7 @@ class CachedThreadFetcher:
         已知楼层的指纹变化计为编辑，首次出现的楼层计为新增。page_count 包含以往
         已知的页数，requested_pages 是本次请求范围，用于区分主动限页和提前中断。
         """
+        check_cancel(self.stop)
         posts: list[Post] = []
         title = ""
         po_hash = ""
@@ -1334,6 +1397,7 @@ class CachedThreadFetcher:
         page_replies = []
 
         for page in sorted(payloads):
+            check_cancel(self.stop)
             payload = payloads[page]
             parsed = self._adapter.parse_thread_page(payload, page)
             if page == 1:
@@ -1349,6 +1413,7 @@ class CachedThreadFetcher:
                 conflicting_pages = max(conflicting_pages, self._adapter.page_count(payload))
             before = len(posts)
             for post in parsed["posts"]:
+                check_cancel(self.stop)
                 key = str(post.id)
                 if key in fingerprints:
                     continue  # 主帖以本次首页为准，避免旧缓存覆盖新指纹。
@@ -1402,9 +1467,11 @@ class CachedThreadFetcher:
         # 未读完新增页面时，保留跨页前的记录，供下次完整抓取时复核旧末页。
         if self._growth_page and (missing or requested_pages < page_count):
             keep_previous = True
+        check_cancel(self.stop)
         if self.use_cache and not keep_previous:
             if previous_reply_count is not None:
                 cache.store_page(1, payloads[1])
+            check_cancel(self.stop)
             cache.reply_count = reply_count
             cache.declared_pages = page_count
             cache.conflicting_pages = conflicting_pages
@@ -1452,6 +1519,7 @@ class CachedThreadFetcher:
         elif self._retried_ok:
             retry_note = f"补抓成功，共恢复 {self._retried_ok} 页。"
 
+        check_cancel(self.stop)
         return CachedThread(
             meta=meta,
             posts=selected,

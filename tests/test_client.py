@@ -1030,6 +1030,54 @@ def test_throttle_keeps_the_full_interval_across_coarse_clock_ticks(monkeypatch)
     assert current == pytest.approx(10.035)
 
 
+@pytest.mark.parametrize(
+    ("failure", "interval", "backoff"),
+    [
+        (TimeoutError(), 2.0, 0.8),
+        (urllib.error.URLError("offline"), 2.0, 0.8),
+        (ConnectionResetError("reset"), 2.0, 0.8),
+        (_http_error(429), 2.0, 0.8),
+        (_http_error(503), 2.0, 0.8),
+        (_http_error(429, retry_after="0"), 2.0, 0.0),
+        (_http_error(503, retry_after="5"), 2.0, 5.0),
+        (TimeoutError(), 0.0, 0.8),
+    ],
+)
+def test_request_retries_share_the_configured_request_interval(
+    monkeypatch, failure, interval, backoff
+) -> None:
+    """每次实际请求都遵守间隔，已有退避时间计入等待，后续请求沿用同一时钟。"""
+    from types import SimpleNamespace
+
+    current = 10.0
+
+    def advance(delay):
+        nonlocal current
+        current += delay
+
+    monkeypatch.setattr(
+        client_module,
+        "time",
+        SimpleNamespace(perf_counter=lambda: current, sleep=advance),
+    )
+    client = XdaoClient(throttle=interval)
+    opener = _ScriptedOpener(
+        failure, _FakeResponse(b"retried", {}), _FakeResponse(b"next", {})
+    )
+    requested_at = []
+
+    def record_request(request, timeout=None):
+        requested_at.append(current)
+        return opener.open(request, timeout=timeout)
+
+    client._opener = SimpleNamespace(open=record_request)
+
+    assert client._request("https://example/thread", retries=1) == b"retried"
+    assert client._request("https://example/next", retries=0) == b"next"
+    retried_at = 10.0 + max(interval, backoff)
+    assert requested_at == pytest.approx([10.0, retried_at, retried_at + interval])
+
+
 def test_throttle_makes_concurrent_callers_wait_their_turn() -> None:
     """四个线程一起进来，实际总耗时仍要凑够三次间隔。"""
     interval = 0.02

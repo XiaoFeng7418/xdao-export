@@ -218,7 +218,6 @@ class XdaoClient:
 
         超时、连接错误、HTTP 429 和 5xx 可重试，其他 HTTP 错误直接抛出。
         """
-        self._throttle()
         merged_headers = {
             "User-Agent": self.user_agent or USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -239,6 +238,7 @@ class XdaoClient:
             for key, value in merged_headers.items():
                 req.add_header(key, value)
             try:
+                self._throttle()
                 with self._opener.open(req, timeout=effective_timeout) as resp:
                     self._last_response_headers = {
                         str(key).lower(): str(value)

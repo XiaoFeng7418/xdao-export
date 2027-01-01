@@ -289,7 +289,8 @@ def test_bog_fetch_reuses_http_retry_after_and_throttling(monkeypatch) -> None:
     assert normalized["id"] == 12345678
     assert requests == ["https://bog.ac/api/threads/12345678/1"] * 2
     assert waits == [3.0]
-    assert throttles == [True]
+    # 首次请求和重试都须经过同一节流入口。
+    assert throttles == [True, True]
 
 
 def test_nmbxd_adapter_keeps_xdao_parsing_and_cache_roundtrip() -> None:

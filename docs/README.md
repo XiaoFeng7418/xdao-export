@@ -19,6 +19,7 @@
 ## 版本与维护记录
 
 - [更新记录](../CHANGELOG.md) · [贡献指南](../CONTRIBUTING.md) · [安全反馈](../SECURITY.md)
+- [v0.27.1 发布说明](releases/RELEASE_NOTES_v0.27.1.md)介绍取消后继续导出与网络重试修复。
 - [v0.27.0 发布说明](releases/RELEASE_NOTES_v0.27.0.md)介绍如何导出到指定楼层或回复号。
 - [v0.26.1 发布说明](releases/RELEASE_NOTES_v0.26.1.md)介绍长串导出进度和工作区取消操作。
 - [v0.26.0 发布说明](releases/RELEASE_NOTES_v0.26.0.md)介绍长串缺页处理、经典版界面和工作区登录。
